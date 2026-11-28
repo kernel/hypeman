@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -53,7 +54,7 @@ func TestPostgresStore(t *testing.T) {
 	query.Del("database")
 	location.Path, location.RawQuery = "/"+database, query.Encode()
 
-	// Instances that start together on a database without the table all come up.
+	// Instances that start together on an empty database all come up.
 	stores := make(chan *PostgresStore, 8)
 	for range cap(stores) {
 		go func() {
@@ -118,6 +119,41 @@ func TestPostgresStore(t *testing.T) {
 	spent, err = first.Spend(ctx, id, time.Now())
 	require.NoError(t, err)
 	require.False(t, spent)
+
+	// A later release adds a file: it is applied once, on top of what is there.
+	// A file that fails changes nothing, the statements before the failure included.
+	schema, err := migrations.ReadFile("migrations/0001_spent_assertions.sql")
+	require.NoError(t, err)
+	later := fstest.MapFS{
+		"migrations/0001_spent_assertions.sql": {Data: schema},
+		"migrations/0002_later.sql":            {Data: []byte(`ALTER TABLE public.hypeman_auth_spent_assertions ADD COLUMN later TEXT`)},
+		"migrations/0003_broken.sql":           {Data: []byte(`CREATE TABLE public.hypeman_auth_half_done (id TEXT); SELECT no_such_function()`)},
+	}
+	require.ErrorContains(t, migrate(ctx, first.db, later), "0003_broken.sql")
+	applied := func() (versions []string) {
+		rows, err := first.db.QueryContext(ctx, `SELECT version FROM public.hypeman_auth_schema_migrations ORDER BY version`)
+		require.NoError(t, err)
+		defer rows.Close()
+		for rows.Next() {
+			var version string
+			require.NoError(t, rows.Scan(&version))
+			versions = append(versions, version)
+		}
+		require.NoError(t, rows.Err())
+		return versions
+	}
+	require.Equal(t, []string{"0001_spent_assertions.sql"}, applied())
+	delete(later, "migrations/0003_broken.sql")
+	require.NoError(t, migrate(ctx, first.db, later))
+	require.NoError(t, migrate(ctx, second.db, later), "nothing is left to apply")
+	require.Equal(t, []string{"0001_spent_assertions.sql", "0002_later.sql"}, applied())
+	_, err = first.db.ExecContext(ctx, `CREATE TABLE public.hypeman_auth_half_done (id TEXT)`)
+	require.NoError(t, err, "the broken file left no table behind")
+	// A release from before the later file still starts and still works.
+	require.NoError(t, migrate(ctx, first.db, migrations))
+	spent, err = first.Spend(ctx, newID(), time.Now().Add(5*time.Minute))
+	require.NoError(t, err)
+	require.True(t, spent)
 
 	_, err = OpenPostgresStore(ctx, "postgres://user:secret-password@%zz")
 	require.Error(t, err)

@@ -3,7 +3,9 @@ package authserver
 import (
 	"context"
 	"database/sql"
+	"embed"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"time"
 
@@ -26,19 +28,21 @@ const (
 	spentRetention = 24 * time.Hour
 	spentCleanup   = 10 * time.Minute
 
-	// The table is named with its schema, so that every instance uses the
-	// same one whatever its role's search path is.
-	spentSchema = `CREATE TABLE IF NOT EXISTS public.hypeman_auth_spent_assertions (
-	id         TEXT PRIMARY KEY,
-	expires_at TIMESTAMPTZ NOT NULL
-)`
-	spentIndex  = `CREATE INDEX IF NOT EXISTS hypeman_auth_spent_assertions_expires_at ON public.hypeman_auth_spent_assertions (expires_at)`
+	// Tables are named with their schema, here and in the migrations, so
+	// that every instance uses the same ones whatever its role's search path is.
 	spentInsert = `INSERT INTO public.hypeman_auth_spent_assertions (id, expires_at) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`
 	// The database's clock decides, so the instances agree on what is old.
 	spentDelete = `DELETE FROM public.hypeman_auth_spent_assertions WHERE expires_at < now() - make_interval(secs => $1)`
-	// spentSchemaLock serializes instances that start together: CREATE ...
-	// IF NOT EXISTS alone can fail when two sessions create the table at once.
-	spentSchemaLock = `SELECT pg_advisory_xact_lock(4801270353920264117)`
+
+	// migrationLock serializes instances that start together. It lasts for
+	// the transaction, so it works through a transaction pooler.
+	migrationLock  = `SELECT pg_advisory_xact_lock(4801270353920264117)`
+	migrationTable = `CREATE TABLE IF NOT EXISTS public.hypeman_auth_schema_migrations (
+	version    TEXT PRIMARY KEY,
+	applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+)`
+	migrationApplied = `SELECT EXISTS (SELECT 1 FROM public.hypeman_auth_schema_migrations WHERE version = $1)`
+	migrationRecord  = `INSERT INTO public.hypeman_auth_schema_migrations (version) VALUES ($1)`
 )
 
 // PostgresStore keeps spent identity tokens in a PostgreSQL table. The insert
@@ -48,7 +52,7 @@ type PostgresStore struct {
 	db *sql.DB
 }
 
-// OpenPostgresStore connects to url and creates the table if it is missing.
+// OpenPostgresStore connects to url and brings the schema up to date.
 func OpenPostgresStore(ctx context.Context, url string) (*PostgresStore, error) {
 	config, err := pgx.ParseConfig(url)
 	if err != nil {
@@ -60,21 +64,55 @@ func OpenPostgresStore(ctx context.Context, url string) (*PostgresStore, error) 
 	db := stdlib.OpenDB(*config)
 	db.SetMaxOpenConns(10)
 	db.SetConnMaxIdleTime(5 * time.Minute)
-	if err := createSpentTable(ctx, db); err != nil {
+	if err := migrate(ctx, db, migrations); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("prepare the replay store: %w", err)
 	}
 	return &PostgresStore{db: db}, nil
 }
 
-func createSpentTable(ctx context.Context, db *sql.DB) error {
+// migrations holds the schema: one file for each change, applied in the
+// order of the names and never edited afterwards. An older instance may still
+// be running while a new file is applied, so a change must leave the schema
+// usable by the release before it.
+//
+//go:embed migrations/*.sql
+var migrations embed.FS
+
+// migrate applies the files the database has no record of and records them,
+// in one transaction: a start that fails leaves the schema as it was.
+func migrate(ctx context.Context, db *sql.DB, files fs.FS) error {
+	entries, err := fs.ReadDir(files, "migrations")
+	if err != nil {
+		return err
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, statement := range []string{spentSchemaLock, spentSchema, spentIndex} {
+	for _, statement := range []string{migrationLock, migrationTable} {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	for _, entry := range entries {
+		version := entry.Name()
+		var applied bool
+		if err := tx.QueryRowContext(ctx, migrationApplied, version).Scan(&applied); err != nil {
+			return err
+		}
+		if applied {
+			continue
+		}
+		statements, err := fs.ReadFile(files, "migrations/"+version)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, string(statements)); err != nil {
+			return fmt.Errorf("migration %s: %w", version, err)
+		}
+		if _, err := tx.ExecContext(ctx, migrationRecord, version); err != nil {
 			return err
 		}
 	}

@@ -108,11 +108,14 @@ a single insert on the primary key: two instances given the same identity token 
 for it. The record holds a hash of the issuer and token ID and the expiry, nothing else, and is
 deleted a day after the identity token expired.
 
-Every instance must use the same database, as the same role. The server creates the table and
-its index at every start unless they exist, and PostgreSQL checks the privileges for that either
-way: the role needs `USAGE` and `CREATE` on the `public` schema and must own the table. For a
-database on another machine use `sslmode=verify-full`: the server acts on the result of the
-insert, and the connection carries a password.
+Every instance must use the same database, as the same role. The schema is a set of numbered SQL
+files built into the server. At start the server applies the ones the database has no record of,
+in one transaction, and records them in `public.hypeman_auth_schema_migrations`; instances that
+start together take turns. The role therefore needs `USAGE` and `CREATE` on the `public` schema
+and must own the tables. A release that adds a file leaves the schema usable by the release
+before it, so instances of both can run during an upgrade. For a database on another machine use
+`sslmode=verify-full`: the server acts on the result of the insert, and the connection carries a
+password.
 
 If the insert fails no token is issued. The identity token is usually still good, but the
 database may have recorded it before the failure showed, so a caller whose retry is answered
