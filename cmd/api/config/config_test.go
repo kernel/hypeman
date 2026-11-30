@@ -229,6 +229,8 @@ func TestLoadCleansDataDir(t *testing.T) {
 }
 
 func TestValidateRejectsEmptyDataDir(t *testing.T) {
+	clearPathEnvOverrides(t)
+
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte("data_dir: \"\"\n"), 0600); err != nil {
 		t.Fatalf("write temp config: %v", err)
