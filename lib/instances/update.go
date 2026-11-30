@@ -286,8 +286,8 @@ func applyUpdatedInstanceEnv(ctx context.Context, log *slog.Logger, instanceID s
 	return nil
 }
 
-// networkRateLimitRevertTimeout bounds restoring previous limits after a failed
-// update, which must run even if the request was canceled.
+// networkRateLimitRevertTimeout bounds the VMM call that restores previous
+// limits after a failed update. The revert runs even if the request was canceled.
 const networkRateLimitRevertTimeout = 10 * time.Second
 
 // applyNetworkBandwidthUpdate reshapes a live instance's network to the given
