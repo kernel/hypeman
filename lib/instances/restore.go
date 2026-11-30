@@ -318,7 +318,11 @@ func (m *manager) restoreInstance(
 	if stored.usesLinuxNetwork() {
 		if err := updateVMMNetworkRateLimits(ctx, hv, stored.NetworkBandwidthDownload, stored.NetworkBandwidthUpload); err != nil {
 			log.ErrorContext(ctx, "failed to apply network rate limits after restore", "instance_id", id, "error", err)
-			hv.Shutdown(ctx)
+			// Not every VMM supports a graceful Shutdown, so kill the restored process.
+			if killErr := m.killHypervisor(context.WithoutCancel(ctx), &Instance{StoredMetadata: *stored}); killErr != nil {
+				log.ErrorContext(ctx, "failed to kill hypervisor after restore failure", "instance_id", id, "error", killErr)
+				return nil, errors.Join(err, killErr)
+			}
 			releaseNetwork()
 			return nil, err
 		}
