@@ -329,8 +329,12 @@ type Config struct {
 func GetDefaultConfigPaths() []string {
 	home, _ := os.UserHomeDir()
 	if runtime.GOOS == "darwin" {
+		// /etc/hypeman is where a system install keeps the config. Tools run
+		// without HOME (metro-api starts hypeman-token with an empty
+		// environment) only find it there.
 		return []string{
 			filepath.Join(home, ".config", "hypeman", "config.yaml"),
+			"/etc/hypeman/config.yaml",
 		}
 	}
 	// Linux: check /etc first, then user config
