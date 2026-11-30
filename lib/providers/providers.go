@@ -8,7 +8,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -57,32 +56,6 @@ func ProvideLogger(p *paths.Paths) *slog.Logger {
 // ProvideContext provides a context with logger attached
 func ProvideContext(log *slog.Logger) context.Context {
 	return logger.AddToContext(context.Background(), log)
-}
-
-// ServerConfig loads the configuration once so dependency initialization uses
-// the same data directory the API locked before startup.
-func ServerConfig() (*config.Config, error) {
-	return loadServerConfig()
-}
-
-var loadServerConfig = sync.OnceValues(func() (*config.Config, error) {
-	cfg, err := config.Load(os.Getenv("CONFIG_PATH"))
-	if err != nil {
-		return nil, fmt.Errorf("load configuration: %w", err)
-	}
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid configuration: %w", err)
-	}
-	return cfg, nil
-})
-
-// ProvideConfig supplies the validated configuration to the dependency graph.
-func ProvideConfig() *config.Config {
-	cfg, err := ServerConfig()
-	if err != nil {
-		panic(err)
-	}
-	return cfg
 }
 
 // ProvidePaths provides the paths abstraction
