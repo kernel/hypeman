@@ -118,20 +118,17 @@ func (m *manager) updateInstance(ctx context.Context, id string, req UpdateInsta
 		defer func() { finishBandwidth(committed) }()
 	}
 
+	saveAtCommit := func(meta *metadata) error {
+		if err := applyExpirationUpdateAtCommit(meta, req, m.nowUTC()); err != nil {
+			return err
+		}
+		return m.saveMetadata(meta)
+	}
 	if len(req.Env) == 0 {
-		if err := applyExpirationUpdateAtCommit(nextMeta, req, m.nowUTC()); err != nil {
+		if err := saveAtCommit(nextMeta); err != nil {
 			return nil, err
 		}
-		if err := m.saveMetadata(nextMeta); err != nil {
-			return nil, fmt.Errorf("save metadata: %w", err)
-		}
 	} else {
-		saveAtCommit := func(meta *metadata) error {
-			if err := applyExpirationUpdateAtCommit(meta, req, m.nowUTC()); err != nil {
-				return err
-			}
-			return m.saveMetadata(meta)
-		}
 		if err := applyUpdatedInstanceEnv(ctx, log, id, nextMeta, prevEnv, nextEnv, saveAtCommit, svc); err != nil {
 			return nil, err
 		}
@@ -307,6 +304,8 @@ func (m *manager) applyNetworkBandwidthUpdate(ctx context.Context, stored *Store
 
 	prevDownload, prevUpload := stored.NetworkBandwidthDownload, stored.NetworkBandwidthUpload
 	reserved := false
+	// Network capacity is admitted on max(download, upload), so only the increase
+	// in that max needs reserving; passing it as the download value does that.
 	if increase := max(downloadBps, uploadBps) - max(prevDownload, prevUpload); increase > 0 && m.resourceValidator != nil {
 		if err := m.resourceValidator.ReserveAllocation(ctx, stored.Id, 0, 0, increase, 0, 0, 0, false); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInsufficientResources, err)
