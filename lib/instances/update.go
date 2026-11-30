@@ -2,12 +2,14 @@ package instances
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
 	"time"
 
 	"github.com/kernel/hypeman/lib/egressproxy"
+	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/logger"
 )
 
@@ -77,11 +79,26 @@ func (m *manager) updateInstance(ctx context.Context, id string, req UpdateInsta
 		nextMeta.RestartPolicy = cloneRestartPolicy(req.RestartPolicy)
 		nextMeta.RestartStatus = restartStatusAfterPolicyUpdate(nextMeta.RestartStatus)
 	}
+	if req.NetworkBandwidthDownload != nil {
+		nextMeta.NetworkBandwidthDownload = *req.NetworkBandwidthDownload
+	}
+	if req.NetworkBandwidthUpload != nil {
+		nextMeta.NetworkBandwidthUpload = *req.NetworkBandwidthUpload
+	}
+	if m.resourceValidator != nil {
+		defer m.resourceValidator.FinishAllocation(id)
+	}
+	revertBandwidth, err := m.applyNetworkBandwidthUpdate(ctx, &meta.StoredMetadata, inst.State, nextMeta.NetworkBandwidthDownload, nextMeta.NetworkBandwidthUpload)
+	if err != nil {
+		return nil, err
+	}
 	if len(req.Env) == 0 {
 		if err := applyExpirationUpdateAtCommit(nextMeta, req, m.nowUTC()); err != nil {
+			revertBandwidth()
 			return nil, err
 		}
 		if err := m.saveMetadata(nextMeta); err != nil {
+			revertBandwidth()
 			return nil, fmt.Errorf("save metadata: %w", err)
 		}
 
@@ -104,12 +121,14 @@ func (m *manager) updateInstance(ctx context.Context, id string, req UpdateInsta
 	}
 
 	if err := validateCredentialEnvBindings(nextMeta.Credentials, nextEnv); err != nil {
+		revertBandwidth()
 		return nil, err
 	}
 
 	svc := m.getEgressProxyIfExists()
 	if svc == nil {
 		log.ErrorContext(ctx, "egress proxy service unavailable for credential update", "instance_id", id)
+		revertBandwidth()
 		return nil, fmt.Errorf("egress proxy service unavailable")
 	}
 
@@ -120,6 +139,7 @@ func (m *manager) updateInstance(ctx context.Context, id string, req UpdateInsta
 		return m.saveMetadata(meta)
 	}
 	if err := applyUpdatedInstanceEnv(ctx, log, id, nextMeta, prevEnv, nextEnv, saveAtCommit, svc); err != nil {
+		revertBandwidth()
 		return nil, err
 	}
 
@@ -172,8 +192,12 @@ func resolveExpirationUpdate(meta *metadata, req UpdateInstanceRequest, now time
 }
 
 func validateUpdateInstanceRequest(meta *metadata, req UpdateInstanceRequest) error {
-	if len(req.Env) == 0 && req.AutoStandby == nil && req.HealthCheck == nil && !req.RestartPolicySet && req.TTL == nil && req.ExpiresAt == nil {
-		return fmt.Errorf("%w: request must include env, auto_standby, health_check, restart_policy, ttl, and/or expires_at", ErrInvalidRequest)
+	bandwidthSet := req.NetworkBandwidthDownload != nil || req.NetworkBandwidthUpload != nil
+	if len(req.Env) == 0 && req.AutoStandby == nil && req.HealthCheck == nil && !req.RestartPolicySet && req.TTL == nil && req.ExpiresAt == nil && !bandwidthSet {
+		return fmt.Errorf("%w: request must include env, auto_standby, health_check, restart_policy, network, ttl, and/or expires_at", ErrInvalidRequest)
+	}
+	if bandwidthSet && (meta == nil || !meta.NetworkEnabled) {
+		return fmt.Errorf("%w: instance has no network to update bandwidth on", ErrInvalidRequest)
 	}
 	if req.TTL != nil && req.ExpiresAt != nil {
 		return fmt.Errorf("%w: ttl and expires_at are mutually exclusive", ErrInvalidRequest)
@@ -259,5 +283,67 @@ func applyUpdatedInstanceEnv(ctx context.Context, log *slog.Logger, instanceID s
 		return fmt.Errorf("save metadata: %w", err)
 	}
 
+	return nil
+}
+
+// applyNetworkBandwidthUpdate reshapes a live instance's network to the given
+// limits and returns a func that restores the previous limits. Stopped and
+// standby instances pick up the persisted limits on their next start or restore.
+// An increase on a live instance is reserved against host network capacity;
+// the caller releases the reservation with FinishAllocation.
+func (m *manager) applyNetworkBandwidthUpdate(ctx context.Context, stored *StoredMetadata, state State, downloadBps, uploadBps int64) (func(), error) {
+	noop := func() {}
+	prevDownload, prevUpload := stored.NetworkBandwidthDownload, stored.NetworkBandwidthUpload
+	if downloadBps == prevDownload && uploadBps == prevUpload {
+		return noop, nil
+	}
+	switch state {
+	case StateStopped, StateStandby:
+		return noop, nil
+	case StateRunning, StateInitializing, StatePaused:
+	default:
+		return nil, fmt.Errorf("%w: cannot update bandwidth in state %s", ErrInvalidState, state)
+	}
+
+	increase := max(downloadBps, uploadBps) - max(prevDownload, prevUpload)
+	if increase > 0 && m.resourceValidator != nil {
+		if err := m.resourceValidator.ReserveAllocation(ctx, stored.Id, 0, 0, increase, 0, 0, 0, false); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInsufficientResources, err)
+		}
+	}
+
+	revert := func() {
+		if err := m.setNetworkRateLimits(ctx, stored, prevDownload, prevUpload); err != nil {
+			logger.FromContext(ctx).WarnContext(ctx, "failed to restore previous network rate limits", "instance_id", stored.Id, "error", err)
+		}
+	}
+	if err := m.setNetworkRateLimits(ctx, stored, downloadBps, uploadBps); err != nil {
+		revert()
+		return nil, fmt.Errorf("update network rate limits: %w", err)
+	}
+	return revert, nil
+}
+
+func (m *manager) setNetworkRateLimits(ctx context.Context, stored *StoredMetadata, downloadBps, uploadBps int64) error {
+	if err := m.networkManager.UpdateRateLimits(ctx, stored.Id, downloadBps, uploadBps); err != nil {
+		return err
+	}
+	hv, err := m.getHypervisor(stored.SocketPath, stored.HypervisorType)
+	if err != nil {
+		return fmt.Errorf("create hypervisor client: %w", err)
+	}
+	return updateVMMNetworkRateLimits(ctx, hv, downloadBps, uploadBps)
+}
+
+// updateVMMNetworkRateLimits updates limits enforced inside the VMM, for
+// hypervisors that have them.
+func updateVMMNetworkRateLimits(ctx context.Context, hv hypervisor.Hypervisor, downloadBps, uploadBps int64) error {
+	updater, ok := hv.(hypervisor.NetworkRateLimitUpdater)
+	if !ok {
+		return nil
+	}
+	if err := updater.UpdateNetworkRateLimits(ctx, downloadBps, uploadBps); err != nil && !errors.Is(err, hypervisor.ErrNotSupported) {
+		return err
+	}
 	return nil
 }

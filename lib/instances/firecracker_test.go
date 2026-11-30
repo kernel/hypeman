@@ -463,6 +463,87 @@ func TestFirecrackerNetworkLifecycle(t *testing.T) {
 	require.Error(t, err, "network allocation should be removed on delete")
 }
 
+// TestFirecrackerUpdateNetworkBandwidth changes bandwidth on a running
+// instance and on a standby one, which must carry through restore of a snapshot
+// taken with the old Firecracker limiters.
+func TestFirecrackerUpdateNetworkBandwidth(t *testing.T) {
+	t.Parallel()
+	requireFirecrackerIntegrationPrereqs(t)
+
+	mgr, tmpDir := setupTestManagerForFirecracker(t)
+	ctx := context.Background()
+	p := paths.New(tmpDir)
+
+	imageManager, err := images.NewManager(p, 1, nil)
+	require.NoError(t, err)
+	createNginxImageAndWait(t, ctx, p, imageManager)
+	require.NoError(t, system.NewManager(p).EnsureSystemFiles(ctx))
+	require.NoError(t, mgr.networkManager.Initialize(ctx, nil))
+	require.NoError(t, mgr.networkManager.SetupHTB(ctx, 125_000_000))
+
+	inst, err := mgr.CreateInstance(ctx, CreateInstanceRequest{
+		Name:                     "fc-bw",
+		Image:                    integrationTestImageRef(t, "docker.io/library/nginx:alpine"),
+		Size:                     2 * 1024 * 1024 * 1024,
+		OverlaySize:              5 * 1024 * 1024 * 1024,
+		Vcpus:                    1,
+		NetworkEnabled:           true,
+		NetworkBandwidthDownload: 10_000_000,
+		NetworkBandwidthUpload:   5_000_000,
+		Hypervisor:               hypervisor.TypeFirecracker,
+	})
+	require.NoError(t, err)
+	id := inst.Id
+	t.Cleanup(func() { _ = mgr.DeleteInstance(context.Background(), id) })
+	_, err = waitForInstanceState(ctx, mgr, id, StateRunning, integrationTestTimeout(20*time.Second))
+	require.NoError(t, err)
+	tapName := network.GenerateTAPName(id)
+
+	download, upload := int64(20_000_000), int64(8_000_000)
+	inst, err = mgr.UpdateInstance(ctx, id, UpdateInstanceRequest{
+		NetworkBandwidthDownload: &download,
+		NetworkBandwidthUpload:   &upload,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, download, inst.NetworkBandwidthDownload)
+	assert.Equal(t, upload, inst.NetworkBandwidthUpload)
+	assert.Equal(t, uint64(download), tapTBFRate(t, tapName))
+
+	inst, err = mgr.StandbyInstance(ctx, id, StandbyInstanceRequest{})
+	require.NoError(t, err)
+	require.Equal(t, StateStandby, inst.State)
+
+	download = 30_000_000
+	inst, err = mgr.UpdateInstance(ctx, id, UpdateInstanceRequest{NetworkBandwidthDownload: &download})
+	require.NoError(t, err)
+	assert.Equal(t, StateStandby, inst.State)
+	assert.Equal(t, download, inst.NetworkBandwidthDownload)
+	assert.Equal(t, upload, inst.NetworkBandwidthUpload)
+
+	_, err = mgr.RestoreInstance(ctx, id)
+	require.NoError(t, err)
+	_, err = waitForInstanceState(ctx, mgr, id, StateRunning, integrationTestTimeout(20*time.Second))
+	require.NoError(t, err)
+	assert.Eventually(t, func() bool {
+		return tapTBFRate(t, tapName) == uint64(download)
+	}, 5*time.Second, 50*time.Millisecond, "restored TAP download limit")
+}
+
+// tapTBFRate returns the rate of the TBF qdisc on the TAP, or zero if none.
+func tapTBFRate(t *testing.T, tapName string) uint64 {
+	t.Helper()
+	tap, err := netlink.LinkByName(tapName)
+	require.NoError(t, err)
+	qdiscs, err := netlink.QdiscList(tap)
+	require.NoError(t, err)
+	for _, q := range qdiscs {
+		if tbf, ok := q.(*netlink.Tbf); ok {
+			return tbf.Rate
+		}
+	}
+	return 0
+}
+
 func TestFirecrackerForkFromRunningNetwork(t *testing.T) {
 	t.Parallel()
 	requireFirecrackerIntegrationPrereqs(t)

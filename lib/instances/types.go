@@ -310,6 +310,9 @@ type UpdateInstanceRequest struct {
 	RestartPolicySet bool                  // True when restart policy was present in the update request
 	TTL              *time.Duration        // Relative lifetime from when the update is committed; zero disables expiration
 	ExpiresAt        *time.Time            // Absolute expiration time; mutually exclusive with TTL
+
+	NetworkBandwidthDownload *int64 // Replaces the download rate limit in bytes/sec when non-nil
+	NetworkBandwidthUpload   *int64 // Replaces the upload rate limit in bytes/sec when non-nil
 }
 
 // ForkInstanceRequest is the domain request for forking an instance.

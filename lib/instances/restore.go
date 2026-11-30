@@ -313,6 +313,16 @@ func (m *manager) restoreInstance(
 		releaseNetwork()
 		return nil, err
 	}
+	// The snapshot carries the VMM's network limiters from when it was taken;
+	// bring them in line with limits updated while in standby.
+	if stored.usesLinuxNetwork() {
+		if err := updateVMMNetworkRateLimits(ctx, hv, stored.NetworkBandwidthDownload, stored.NetworkBandwidthUpload); err != nil {
+			log.ErrorContext(ctx, "failed to apply network rate limits after restore", "instance_id", id, "error", err)
+			hv.Shutdown(ctx)
+			releaseNetwork()
+			return nil, err
+		}
+	}
 	// A macOS guest allocates no host network here, so there is none to release.
 	if stored.MacOS != nil {
 		if err := m.invalidateMacOSCheckpoint(id); err != nil {

@@ -852,7 +852,8 @@ func (m *manager) unpinNeighbors(port netlink.Link) error {
 	return nil
 }
 
-// applyDownloadRateLimit applies download (external→VM) rate limiting using TBF on TAP egress.
+// applyDownloadRateLimit sets download (external→VM) rate limiting using TBF on TAP egress,
+// replacing any existing limit.
 func (m *manager) applyDownloadRateLimit(ctx context.Context, tapName string, rateLimitBps int64) error {
 	rateStr := formatTcRate(rateLimitBps)
 
@@ -866,7 +867,7 @@ func (m *manager) applyDownloadRateLimit(ctx context.Context, tapName string, ra
 		burstBytes = 1540 // Minimum burst for standard MTU
 	}
 
-	cmd := exec.Command("tc", "qdisc", "add", "dev", tapName, "root", "tbf",
+	cmd := exec.Command("tc", "qdisc", "replace", "dev", tapName, "root", "tbf",
 		"rate", rateStr,
 		"burst", fmt.Sprintf("%d", burstBytes),
 		"latency", "50ms")
@@ -880,21 +881,20 @@ func (m *manager) applyDownloadRateLimit(ctx context.Context, tapName string, ra
 	output, err := cmd.CombinedOutput()
 	tcEnd(err)
 	if err != nil {
-		return fmt.Errorf("tc qdisc add tbf: %w (output: %s)", err, string(output))
+		return fmt.Errorf("tc qdisc replace tbf: %w (output: %s)", err, string(output))
 	}
 
 	return nil
 }
 
 // removeRateLimit removes any rate limiting from a TAP device.
-func (m *manager) removeRateLimit(tapName string) error {
+func (m *manager) removeRateLimit(tapName string) {
 	cmd := exec.Command("tc", "qdisc", "del", "dev", tapName, "root")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		AmbientCaps: []uintptr{unix.CAP_NET_ADMIN},
 	}
 	// Ignore errors - qdisc may not exist
 	cmd.Run()
-	return nil
 }
 
 // setupBridgeHTB sets up HTB qdisc on bridge for upload (VM→external) fair sharing.
@@ -1052,6 +1052,48 @@ func (m *manager) addVMClass(ctx context.Context, bridgeName, tapName string, ra
 	}
 
 	return "", fmt.Errorf("tc class add failed after %d attempts: %w", maxAttempts, lastErr)
+}
+
+// setUploadRateLimit changes the TAP's HTB class on the bridge in place, adds
+// one if the TAP has none, or removes it when rateBps is zero. Returns the class
+// ID in use afterwards.
+func (m *manager) setUploadRateLimit(ctx context.Context, bridgeName, tapName string, rateBps, ceilBps int64) (string, error) {
+	tapLink, err := netlink.LinkByName(tapName)
+	if err != nil {
+		return "", fmt.Errorf("get TAP link: %w", err)
+	}
+	tapIndex := tapLink.Attrs().Index
+	if rateBps <= 0 {
+		return "", m.removeVMClass(ctx, bridgeName, tapIndex)
+	}
+
+	filters, err := listBridgeFilters(bridgeName)
+	if err != nil {
+		return "", err
+	}
+	for _, filter := range filters {
+		if filter.rtIif != tapIndex {
+			continue
+		}
+		classID, ok := minorClassID(filter.flowID)
+		if !ok {
+			continue
+		}
+		if ceilBps < rateBps {
+			ceilBps = rateBps
+		}
+		cmd := exec.Command("tc", "class", "change", "dev", bridgeName, "parent", htbRootClassID,
+			"classid", filter.flowID, "htb", "rate", formatTcRate(rateBps), "ceil", formatTcRate(ceilBps), "prio", "1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			AmbientCaps: []uintptr{unix.CAP_NET_ADMIN},
+		}
+		if output, err := cmd.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("tc class change: %w (output: %s)", err, strings.TrimSpace(string(output)))
+		}
+		return classID, nil
+	}
+
+	return m.addVMClass(ctx, bridgeName, tapName, rateBps, ceilBps)
 }
 
 type bridgeFilter struct {

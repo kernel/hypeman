@@ -1120,15 +1120,34 @@ func (s *ApiService) UpdateInstance(ctx context.Context, request oapi.UpdateInst
 		}
 		ttl = &parsedTTL
 	}
+	var bandwidthDownload, bandwidthUpload *int64
+	if request.Body.Network != nil {
+		bandwidthDownload, err = parseUpdateBandwidth(request.Body.Network.BandwidthDownload)
+		if err != nil {
+			return oapi.UpdateInstance400JSONResponse{
+				Code:    "invalid_bandwidth_download",
+				Message: fmt.Sprintf("invalid bandwidth_download: %v", err),
+			}, nil
+		}
+		bandwidthUpload, err = parseUpdateBandwidth(request.Body.Network.BandwidthUpload)
+		if err != nil {
+			return oapi.UpdateInstance400JSONResponse{
+				Code:    "invalid_bandwidth_upload",
+				Message: fmt.Sprintf("invalid bandwidth_upload: %v", err),
+			}, nil
+		}
+	}
 
 	result, err := s.InstanceManager.UpdateInstance(ctx, inst.Id, instances.UpdateInstanceRequest{
-		Env:              env,
-		AutoStandby:      autoStandby,
-		HealthCheck:      healthCheck,
-		RestartPolicy:    restartPolicy,
-		RestartPolicySet: request.Body.RestartPolicy != nil,
-		TTL:              ttl,
-		ExpiresAt:        request.Body.ExpiresAt,
+		Env:                      env,
+		AutoStandby:              autoStandby,
+		HealthCheck:              healthCheck,
+		RestartPolicy:            restartPolicy,
+		RestartPolicySet:         request.Body.RestartPolicy != nil,
+		TTL:                      ttl,
+		ExpiresAt:                request.Body.ExpiresAt,
+		NetworkBandwidthDownload: bandwidthDownload,
+		NetworkBandwidthUpload:   bandwidthUpload,
 	})
 	if err != nil {
 		switch {
@@ -1145,6 +1164,11 @@ func (s *ApiService) UpdateInstance(ctx context.Context, request oapi.UpdateInst
 		case errors.Is(err, instances.ErrInstanceExpired):
 			return oapi.UpdateInstance409JSONResponse{
 				Code:    "instance_expired",
+				Message: err.Error(),
+			}, nil
+		case errors.Is(err, instances.ErrInsufficientResources):
+			return oapi.UpdateInstance409JSONResponse{
+				Code:    "insufficient_resources",
 				Message: err.Error(),
 			}, nil
 		case errors.Is(err, instances.ErrInvalidExpiresAt):
@@ -1410,6 +1434,20 @@ func toOAPISnapshotPolicy(policy instances.SnapshotPolicy) oapi.SnapshotPolicy {
 		out.StandbyCompressionDelay = &delay
 	}
 	return out
+}
+
+func parseUpdateBandwidth(value *string) (*int64, error) {
+	if value == nil {
+		return nil, nil
+	}
+	bw, err := resources.ParseBandwidth(*value)
+	if err != nil {
+		return nil, err
+	}
+	if bw <= 0 {
+		return nil, fmt.Errorf("must be greater than zero")
+	}
+	return &bw, nil
 }
 
 func parseTTL(value string) (time.Duration, error) {

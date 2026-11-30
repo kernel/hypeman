@@ -530,6 +530,21 @@ components:
           $ref: "#/components/schemas/HealthCheck"
         restart_policy:
           $ref: "#/components/schemas/RestartPolicy"
+        network:
+          type: object
+          description: |
+            Network bandwidth limits to update. Omitted fields keep their current value.
+            Running and paused instances are reshaped immediately; stopped and standby
+            instances apply the new limits on their next start or restore.
+          properties:
+            bandwidth_download:
+              type: string
+              description: Download bandwidth limit (external→VM, e.g., "1Gbps", "125MB/s").
+              example: "1Gbps"
+            bandwidth_upload:
+              type: string
+              description: Upload bandwidth limit (VM→external, e.g., "1Gbps", "125MB/s").
+              example: "1Gbps"
         ttl:
           type: string
           description: Relative lifetime from when this update is committed, in Go duration format. Use "0s" to disable automatic expiration. Mutually exclusive with expires_at.
@@ -3002,7 +3017,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         409:
-          description: Invalid state or instance expiration deadline already passed
+          description: Invalid state, instance expiration deadline already passed, or insufficient network capacity
           content:
             application/json:
               schema:
