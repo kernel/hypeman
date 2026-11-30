@@ -98,7 +98,7 @@ Hypeman is configured via YAML config files.
 
 | Component | Config File |
 |-----------|-------------|
-| Server | `/etc/hypeman/config.yaml` (Linux) or `~/.config/hypeman/config.yaml` (macOS) |
+| Server | `/etc/hypeman/config.yaml` (Linux) or `~/.config/hypeman/config.yaml`, then `/etc/hypeman/config.yaml` (macOS) |
 | CLI | `~/.config/hypeman/cli.yaml` |
 
 
