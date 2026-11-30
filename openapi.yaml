@@ -533,9 +533,11 @@ components:
         network:
           type: object
           description: |
-            Network bandwidth limits to update. Omitted fields keep their current value.
-            Running and paused instances are reshaped immediately; stopped and standby
-            instances apply the new limits on their next start or restore.
+            Network bandwidth limits to update. Omitted fields keep their current value,
+            and values must be greater than zero. Running, initializing and paused
+            instances are reshaped immediately; stopped and standby instances apply the
+            new limits on their next start or restore. Other states return 409, as does
+            an increase the host's network capacity can't admit.
           properties:
             bandwidth_download:
               type: string

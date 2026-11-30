@@ -39,6 +39,12 @@ func TestValidateUpdateInstanceRequest(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidRequest)
 	})
 
+	t.Run("rejects non-positive bandwidth", func(t *testing.T) {
+		zero := int64(0)
+		err := validateUpdateInstanceRequest(&metadata{StoredMetadata: StoredMetadata{NetworkEnabled: true}}, UpdateInstanceRequest{NetworkBandwidthUpload: &zero})
+		require.ErrorIs(t, err, ErrInvalidRequest)
+	})
+
 	t.Run("allows disabling expiration", func(t *testing.T) {
 		ttl := time.Duration(0)
 		err := validateUpdateInstanceRequest(baseMeta, UpdateInstanceRequest{TTL: &ttl})
