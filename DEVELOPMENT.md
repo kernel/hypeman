@@ -238,6 +238,7 @@ sudo chown $USER:$USER /var/lib/hypeman
 
 The API takes an exclusive lock on `<data_dir>/.hypeman.lock` before loading guest state.
 Leave this file in place across restarts; the OS releases the lock when the process exits.
+On Linux, `sudo lslocks` shows the process holding it.
 Stop the old API process before upgrading or downgrading, because older versions do not take this lock.
 The lock file must be private to the user the API runs as. If startup rejects it, for example after running the API as another user (`make dev` runs it as root on Linux), stop the API, then delete the file or restore its owner and mode `0600`.
 
