@@ -186,6 +186,10 @@ type StoredMetadata struct {
 	// Persisted so server restarts can recover delayed or interrupted jobs.
 	PendingStandbyCompression *PendingStandbyCompression
 
+	// Network limits in effect when the standby snapshot was taken, or nil if
+	// unknown. Restore re-applies the current limits to the VMM only when they differ.
+	SnapshotNetworkLimits *NetworkLimits
+
 	// Automatic standby policy driven by host-observed inbound TCP activity.
 	AutoStandby *autostandby.Policy
 
@@ -383,6 +387,12 @@ type SnapshotPolicy struct {
 type PendingStandbyCompression struct {
 	Policy    snapshot.SnapshotCompressionConfig
 	NotBefore time.Time
+}
+
+// NetworkLimits is a pair of network rate limits in bytes/sec.
+type NetworkLimits struct {
+	Download int64
+	Upload   int64
 }
 
 // AttachVolumeRequest is the domain request for attaching a volume (used for API compatibility)
