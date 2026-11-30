@@ -35,8 +35,8 @@ func lockPrivateFile(fd int) error {
 	if err := unix.Fstat(fd, &st); err != nil {
 		return err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0077 != 0 || st.Uid != uint32(os.Geteuid()) {
-		return errors.New("lock file must be a private regular file owned by the daemon user")
+	if uid := uint32(os.Geteuid()); st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0077 != 0 || st.Uid != uid {
+		return fmt.Errorf("lock file must be a private regular file owned by uid %d, found mode %#o owned by uid %d", uid, st.Mode, st.Uid)
 	}
 	err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
 	if errors.Is(err, unix.EWOULDBLOCK) {

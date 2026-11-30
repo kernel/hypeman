@@ -39,14 +39,17 @@ func TestServerRefusesSecondWriterBeforeStartup(t *testing.T) {
 
 	path := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(path, dataDirLockName), nil, 0600))
+	// If the lock is not honored, fail storage initialization before the network starts.
+	require.NoError(t, os.WriteFile(filepath.Join(path, "system"), nil, 0600))
 	lockTestFile(t, path)
 	alias := filepath.Join(t.TempDir(), "same-data")
 	require.NoError(t, os.Symlink(path, alias))
 	runLockTestChild(t, alias)
 	entries, err := os.ReadDir(path)
 	require.NoError(t, err)
-	require.Len(t, entries, 1, "the second API must not initialize or recover anything")
+	require.Len(t, entries, 2, "the second API must not initialize or recover anything")
 	require.Equal(t, dataDirLockName, entries[0].Name())
+	require.Equal(t, "system", entries[1].Name())
 }
 
 func TestServerKeepsStorageDirectoryLockedUntilExit(t *testing.T) {
@@ -88,6 +91,17 @@ func TestDataDirLockRejectsPublicLockFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(name, nil, 0600))
 	require.NoError(t, os.Chmod(name, 0644))
 	require.ErrorContains(t, lockDataDir(dir), "private regular file")
+}
+
+func TestDataDirLockRejectsLockFileOwnedByAnotherUser(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("changing the owner of a file requires root")
+	}
+	dir := t.TempDir()
+	name := filepath.Join(dir, dataDirLockName)
+	require.NoError(t, os.WriteFile(name, nil, 0600))
+	require.NoError(t, os.Chown(name, 65534, -1))
+	require.ErrorContains(t, lockDataDir(dir), "found mode 0100600 owned by uid 65534")
 }
 
 func TestDataDirLockRejectsSymlink(t *testing.T) {
