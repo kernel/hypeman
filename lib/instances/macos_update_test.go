@@ -44,11 +44,13 @@ func TestMacOSUpdateExpirationAndRestartPolicy(t *testing.T) {
 
 func TestMacOSUpdateRejectsUnsupportedFields(t *testing.T) {
 	stored := StoredMetadata{MacOS: testMacImage().MacOS}
+	bandwidth := int64(1_000_000)
 	for _, req := range []UpdateInstanceRequest{
 		{Env: map[string]string{"TOKEN": "value"}},
 		{AutoStandby: &autostandby.Policy{Enabled: true}},
 		{HealthCheck: &healthcheck.Policy{Type: healthcheck.TypeTCP, TCP: &healthcheck.TCPCheck{Port: 80}}},
 		{RestartPolicySet: true, RestartPolicy: &restartpolicy.Policy{Policy: restartpolicy.PolicyOnFailure}},
+		{NetworkBandwidthUpload: &bandwidth},
 	} {
 		require.ErrorIs(t, checkMacOSUpdate(&stored, req), ErrInvalidRequest)
 		require.NoError(t, checkMacOSUpdate(&StoredMetadata{}, req), "Linux admission is unchanged")

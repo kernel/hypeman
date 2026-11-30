@@ -30,7 +30,19 @@ func TestValidateUpdateInstanceRequest(t *testing.T) {
 		err := validateUpdateInstanceRequest(baseMeta, UpdateInstanceRequest{})
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrInvalidRequest)
-		assert.Contains(t, err.Error(), "env, auto_standby, health_check, restart_policy, ttl, and/or expires_at")
+		assert.Contains(t, err.Error(), "env, auto_standby, health_check, restart_policy, network, ttl, and/or expires_at")
+	})
+
+	t.Run("rejects bandwidth on an instance without network", func(t *testing.T) {
+		bw := int64(1_000_000)
+		err := validateUpdateInstanceRequest(baseMeta, UpdateInstanceRequest{NetworkBandwidthDownload: &bw})
+		require.ErrorIs(t, err, ErrInvalidRequest)
+	})
+
+	t.Run("rejects non-positive bandwidth", func(t *testing.T) {
+		zero := int64(0)
+		err := validateUpdateInstanceRequest(&metadata{StoredMetadata: StoredMetadata{NetworkEnabled: true}}, UpdateInstanceRequest{NetworkBandwidthUpload: &zero})
+		require.ErrorIs(t, err, ErrInvalidRequest)
 	})
 
 	t.Run("allows disabling expiration", func(t *testing.T) {

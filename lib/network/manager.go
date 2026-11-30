@@ -20,6 +20,8 @@ type Manager interface {
 	// Instance allocation operations (called by instance manager)
 	CreateAllocation(ctx context.Context, req AllocateRequest) (*NetworkConfig, error)
 	RecreateAllocation(ctx context.Context, instanceID string, downloadBps, uploadBps int64) error
+	// UpdateRateLimits replaces the bandwidth limits on an instance's existing TAP.
+	UpdateRateLimits(ctx context.Context, instanceID string, downloadBps, uploadBps int64) error
 	ReleaseAllocation(ctx context.Context, alloc *Allocation) error
 	// ReleaseByInstanceID is a best-effort cleanup fallback when the full Allocation
 	// can't be derived (e.g. metadata read failed). Deletes the TAP device using the
@@ -66,6 +68,10 @@ type manager struct {
 	tcMu               sync.Mutex // Serializes shared bridge tc mutations.
 	neighMu            sync.Mutex // Serializes pinning and unpinning guest neighbor entries.
 	metrics            *Metrics
+
+	rateLimitGenMu sync.Mutex
+	rateLimitGen   uint64            // Last issued rate-limit generation.
+	rateLimitGens  map[string]uint64 // Latest rate-limit generation per instance.
 }
 
 type pendingAllocation struct {

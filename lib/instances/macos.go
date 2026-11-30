@@ -131,7 +131,7 @@ func checkMacOSUpdate(stored *StoredMetadata, req UpdateInstanceRequest) error {
 		return nil
 	}
 	// Env is fixed at create: the guest reads it at boot, never at standby restore.
-	if len(req.Env) != 0 || req.AutoStandby != nil {
+	if len(req.Env) != 0 || req.AutoStandby != nil || req.NetworkBandwidthDownload != nil || req.NetworkBandwidthUpload != nil {
 		return fmt.Errorf("%w: macOS updates support expiration, exec health checks and VM restart policy only", ErrInvalidRequest)
 	}
 	if err := validateMacOSHealthCheck(req.HealthCheck, stored.GuestAgentEnabled()); err != nil {

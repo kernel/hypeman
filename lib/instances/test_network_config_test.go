@@ -228,7 +228,15 @@ func cleanupStaleTestNetworks(routes []hostRoute) {
 	testNetworkGuardCleanupOnce.Do(func() {
 		lockPath := filepath.Join(os.TempDir(), "hypeman-test-network-cleanup.lock")
 		err := tryWithTestFileLock(lockPath, func() error {
-			cleanupStaleLinkDownRoutes(routes)
+			var leases map[string]subnetLease
+			if err := withTestSubnetLock(func() error {
+				var err error
+				leases, err = loadSubnetLeases()
+				return err
+			}); err != nil {
+				return err
+			}
+			cleanupStaleLinkDownRoutes(routes, leases)
 			// Sweep iptables rules for test bridges that no longer exist. Once a
 			// bridge is fully deleted its route is gone too, so linkdown cleanup
 			// above can't catch these — they would otherwise leak forever.
@@ -383,9 +391,14 @@ func listHostRoutes() ([]hostRoute, error) {
 	return routes, nil
 }
 
-func cleanupStaleLinkDownRoutes(routes []hostRoute) {
+func cleanupStaleLinkDownRoutes(routes []hostRoute, leases map[string]subnetLease) {
 	for _, route := range routes {
 		if !route.linkDown {
+			continue
+		}
+		// A running test's bridge is link-down whenever none of its VMs has a
+		// TAP up, such as while its only VM is in standby.
+		if lease, ok := leases[route.cidr]; ok && lease.BridgeName == route.device && processAlive(lease.PID) {
 			continue
 		}
 		if !isTestCIDR(route.cidr) {

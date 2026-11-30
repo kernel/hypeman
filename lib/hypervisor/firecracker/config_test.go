@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -35,6 +36,18 @@ func TestToDriveConfigs(t *testing.T) {
 	assert.False(t, drives[1].IsRootDevice)
 	assert.False(t, drives[1].IsReadOnly)
 	assert.Nil(t, drives[1].RateLimiter)
+}
+
+// Firecracker leaves an omitted limiter unchanged, so a removed limit must be
+// sent as a zero-size bucket.
+func TestToNetworkInterfaceUpdate(t *testing.T) {
+	body, err := json.Marshal(toNetworkInterfaceUpdate(1_000_000, 0))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+		"iface_id": "eth0",
+		"rx_rate_limiter": {"bandwidth": {"size": 1000000, "refill_time": 1000}},
+		"tx_rate_limiter": {"bandwidth": {"size": 0, "refill_time": 0}}
+	}`, string(body))
 }
 
 func TestToNetworkInterfaces(t *testing.T) {
