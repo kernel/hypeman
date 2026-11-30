@@ -613,6 +613,9 @@ func expandHomePath(path string) string {
 // Validate checks configuration values for correctness.
 // Returns an error if any configuration value is invalid.
 func (c *Config) Validate() error {
+	if c.DataDir == "" {
+		return fmt.Errorf("data_dir must not be empty")
+	}
 	for i, secret := range c.JwtVerificationSecrets {
 		if secret == "" {
 			return fmt.Errorf("jwt_verification_secrets entry %d must not be empty", i)

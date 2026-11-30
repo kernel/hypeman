@@ -211,6 +211,41 @@ func TestLoadExpandsHomePathsFromEnv(t *testing.T) {
 	}
 }
 
+func TestLoadCleansDataDir(t *testing.T) {
+	t.Setenv("DATA_DIR", "/srv/link/../hypeman/")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("{}\n"), 0600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if want := "/srv/hypeman"; cfg.DataDir != want {
+		t.Fatalf("expected data_dir to be cleaned to %q, got %q", want, cfg.DataDir)
+	}
+}
+
+func TestValidateRejectsEmptyDataDir(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("data_dir: \"\"\n"), 0600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.DataDir != "" {
+		t.Fatalf("expected empty data_dir to stay empty, got %q", cfg.DataDir)
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "data_dir must not be empty") {
+		t.Fatalf("expected empty data_dir validation error, got %v", err)
+	}
+}
+
 func TestValidateRejectsInvalidMetricsPort(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Metrics.Port = 0
