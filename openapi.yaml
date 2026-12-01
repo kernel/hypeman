@@ -211,8 +211,9 @@ components:
       properties:
         enabled:
           type: boolean
-          description: Whether automatic standby is enabled for this instance.
-          default: false
+          description: |
+            Whether automatic standby is enabled for this instance. A policy created
+            without it is disabled.
           example: true
         idle_timeout:
           type: string
