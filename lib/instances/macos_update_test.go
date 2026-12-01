@@ -47,7 +47,7 @@ func TestMacOSUpdateRejectsUnsupportedFields(t *testing.T) {
 	bandwidth := int64(1_000_000)
 	for _, req := range []UpdateInstanceRequest{
 		{Env: map[string]string{"TOKEN": "value"}},
-		{AutoStandby: &autostandby.Policy{Enabled: true}},
+		{AutoStandby: &autostandby.PolicyUpdate{Enabled: new(true)}},
 		{HealthCheck: &healthcheck.Policy{Type: healthcheck.TypeTCP, TCP: &healthcheck.TCPCheck{Port: 80}}},
 		{RestartPolicySet: true, RestartPolicy: &restartpolicy.Policy{Policy: restartpolicy.PolicyOnFailure}},
 		{NetworkBandwidthUpload: &bandwidth},

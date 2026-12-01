@@ -1082,7 +1082,7 @@ func (s *ApiService) UpdateInstance(ctx context.Context, request oapi.UpdateInst
 	if request.Body.Env != nil {
 		env = *request.Body.Env
 	}
-	autoStandby, err := toDomainAutoStandbyPolicy(request.Body.AutoStandby)
+	autoStandby, err := toDomainAutoStandbyUpdate(request.Body.AutoStandby)
 	if err != nil {
 		return oapi.UpdateInstance400JSONResponse{
 			Code:    "invalid_auto_standby",

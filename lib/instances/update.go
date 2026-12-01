@@ -8,6 +8,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/kernel/hypeman/lib/autostandby"
 	"github.com/kernel/hypeman/lib/egressproxy"
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/logger"
@@ -40,11 +41,13 @@ func (m *manager) updateInstance(ctx context.Context, id string, req UpdateInsta
 	if err != nil {
 		return nil, fmt.Errorf("get instance: %w", err)
 	}
-	normalizedAutoStandby, err := normalizeAutoStandbyPolicy(req.AutoStandby)
-	if err != nil {
-		return nil, err
+	var nextAutoStandby *autostandby.Policy
+	if req.AutoStandby != nil {
+		nextAutoStandby, err = normalizeAutoStandbyPolicy(req.AutoStandby.Apply(meta.AutoStandby))
+		if err != nil {
+			return nil, err
+		}
 	}
-	req.AutoStandby = normalizedAutoStandby
 	normalizedHealthCheck, err := normalizeHealthCheckPolicy(req.HealthCheck)
 	if err != nil {
 		return nil, err
@@ -69,7 +72,7 @@ func (m *manager) updateInstance(ctx context.Context, id string, req UpdateInsta
 	}
 	nextMeta := deepCopyMetadata(meta)
 	if req.AutoStandby != nil {
-		nextMeta.AutoStandby = cloneAutoStandbyPolicy(req.AutoStandby)
+		nextMeta.AutoStandby = nextAutoStandby
 	}
 	if req.HealthCheck != nil {
 		nextMeta.HealthCheck = cloneHealthCheckPolicy(req.HealthCheck)
