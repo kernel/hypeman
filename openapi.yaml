@@ -211,8 +211,9 @@ components:
       properties:
         enabled:
           type: boolean
-          description: Whether automatic standby is enabled for this instance.
-          default: false
+          description: |
+            Whether automatic standby is enabled for this instance. A policy created
+            without it is disabled.
           example: true
         idle_timeout:
           type: string
@@ -526,6 +527,10 @@ components:
             OUTBOUND_OPENAI_KEY: new-rotated-key-456
         auto_standby:
           $ref: "#/components/schemas/AutoStandbyPolicy"
+          description: |
+            Fields to change on the auto-standby policy. Omitted fields keep their
+            current value, and an empty list clears that list. A disabled policy keeps
+            its idle timeout and ignore lists, so re-enabling it only needs `enabled: true`.
         health_check:
           $ref: "#/components/schemas/HealthCheck"
         restart_policy:
