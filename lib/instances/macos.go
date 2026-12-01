@@ -275,7 +275,7 @@ func (s *StoredMetadata) usesLinuxNetwork() bool {
 	return s.NetworkEnabled && s.MacOS == nil
 }
 
-// applyMacOSNetwork sets the template MAC on a networked macOS guest, assigns its
+// applyMacOSNetwork sets a networked macOS guest's own MAC, assigns its
 // address if it has none, and returns its network config. No Linux TAP is allocated.
 // Other instances get nil.
 func (m *manager) applyMacOSNetwork(stored *StoredMetadata) (*network.NetworkConfig, error) {
