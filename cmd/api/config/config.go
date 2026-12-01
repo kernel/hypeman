@@ -607,7 +607,10 @@ func Load(configPath string) (*Config, error) {
 }
 
 func (c *Config) expandPathFields() {
-	c.DataDir = expandHomePath(c.DataDir)
+	if c.DataDir != "" {
+		// Direct lookups of data_dir must agree with filepath.Join's handling of "..".
+		c.DataDir = filepath.Clean(expandHomePath(c.DataDir))
+	}
 	c.Build.SecretsDir = expandHomePath(c.Build.SecretsDir)
 	c.Build.DockerSocket = expandHomePath(c.Build.DockerSocket)
 	c.Registry.CACertFile = expandHomePath(c.Registry.CACertFile)
@@ -631,6 +634,9 @@ func expandHomePath(path string) string {
 // Validate checks configuration values for correctness.
 // Returns an error if any configuration value is invalid.
 func (c *Config) Validate() error {
+	if c.DataDir == "" {
+		return fmt.Errorf("data_dir must not be empty")
+	}
 	for i, secret := range c.JwtVerificationSecrets {
 		if secret == "" {
 			return fmt.Errorf("jwt_verification_secrets entry %d must not be empty", i)

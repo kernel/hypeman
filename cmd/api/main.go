@@ -177,6 +177,9 @@ func run() error {
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
+	if err := lockDataDir(cfg.DataDir); err != nil {
+		return fmt.Errorf("lock data directory %q: %w", cfg.DataDir, err)
+	}
 
 	// Configure GPU profile cache TTL
 	devices.SetGPUProfileCacheTTL(cfg.GPU.ProfileCacheTTL)
@@ -234,7 +237,7 @@ func run() error {
 	// Initialize app with wire
 	appInitializationStarted := time.Now()
 	slog.Info("initializing application dependencies")
-	app, cleanup, err := initializeApp()
+	app, cleanup, err := initializeApp(cfg)
 	if err != nil {
 		return fmt.Errorf("initialize application: %w", err)
 	}
