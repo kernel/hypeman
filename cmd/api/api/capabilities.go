@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
-	"github.com/kernel/hypeman/lib/images"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/oapi"
@@ -26,6 +25,7 @@ const (
 	featureLogs             = "logs"
 	featureDevices          = "devices"
 	featureRosettaEmulation = "rosetta-emulation"
+	featureMacOSImages      = "macos-machine-images"
 )
 
 // apiVersion is the API contract version from the embedded OpenAPI document.
@@ -58,7 +58,7 @@ func (s *ApiService) GetCapabilities(ctx context.Context, _ oapi.GetCapabilities
 	// was constructed from — launches still route through the wrapped manager,
 	// so a hardcoded fallback would misreport a Firecracker/QEMU default as
 	// cloud-hypervisor. Only an empty (unconfigured) value normalizes to the
-	// compile-time default, mirroring lib/instances.NewManagerWithConfigE.
+	// compile-time default, mirroring lib/instances.NewManagerWithConfig.
 	defaultRuntime := hypervisor.Type(s.Config.Hypervisor.Default)
 	if defaultRuntime == "" {
 		defaultRuntime = hypervisor.TypeCloudHypervisor
@@ -133,13 +133,11 @@ func (s *ApiService) GetCapabilities(ctx context.Context, _ oapi.GetCapabilities
 		},
 		Runtimes: runtimes,
 		Network:  *networkCaps,
-		Images: oapi.CapabilitiesImages{
-			Platforms:       imagePlatforms(runtime.GOARCH, emulation),
-			DefaultPlatform: images.HostPlatformString(),
-		},
+		Images:   hostImageCapabilities(runtime.GOOS, runtime.GOARCH, emulation, s.Config.MacOSOnly),
 		Features: serverFeatures(runtime.GOOS, emulation),
 	}
 
+	resp.Features = append(resp.Features, machineImageFeatures(runtime.GOOS, runtime.GOARCH)...)
 	return oapi.GetCapabilities200JSONResponse(resp), nil
 }
 
@@ -208,6 +206,29 @@ func imagePlatforms(goarch string, emulation bool) []string {
 		platforms = append(platforms, "linux/amd64")
 	}
 	return platforms
+}
+
+func hostImageCapabilities(goos, goarch string, emulation, macOSOnly bool) oapi.CapabilitiesImages {
+	caps := oapi.CapabilitiesImages{
+		Platforms:       imagePlatforms(goarch, emulation),
+		DefaultPlatform: "linux/" + goarch,
+	}
+	if goos == "darwin" && goarch == "arm64" {
+		if macOSOnly {
+			caps.Platforms = []string{"darwin/arm64"}
+			caps.DefaultPlatform = "darwin/arm64"
+		} else {
+			caps.Platforms = append(caps.Platforms, "darwin/arm64")
+		}
+	}
+	return caps
+}
+
+func machineImageFeatures(goos, goarch string) []string {
+	if goos != "darwin" || goarch != "arm64" {
+		return nil
+	}
+	return []string{featureMacOSImages}
 }
 
 // serverFeatures builds the server-level feature ID list: API surfaces that

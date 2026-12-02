@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -21,7 +21,6 @@ import (
 	"github.com/kernel/hypeman/lib/paths"
 	"github.com/kernel/hypeman/lib/resources"
 	"github.com/kernel/hypeman/lib/system"
-	"github.com/kernel/hypeman/lib/uffdpager"
 	"github.com/kernel/hypeman/lib/volumes"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -46,7 +45,7 @@ type Manager interface {
 	StandbyInstance(ctx context.Context, id string, req StandbyInstanceRequest) (*Instance, error)
 	RestoreInstance(ctx context.Context, id string) (*Instance, error)
 	RestoreSnapshot(ctx context.Context, id string, snapshotID string, req RestoreSnapshotRequest) (*Instance, error)
-	StopInstance(ctx context.Context, id string) (*Instance, error)
+	StopInstance(ctx context.Context, id string, req StopInstanceRequest) (*Instance, error)
 	StartInstance(ctx context.Context, id string, req StartInstanceRequest) (*Instance, error)
 	UpdateInstance(ctx context.Context, id string, req UpdateInstanceRequest) (*Instance, error)
 	StreamInstanceLogs(ctx context.Context, id string, tail int, follow bool, source LogSource) (<-chan string, error)
@@ -88,9 +87,8 @@ type ResourceLimits struct {
 // ManagerConfig holds non-resource manager behavior settings.
 type ManagerConfig struct {
 	MacOSOnly                         bool
+	MacOSGuestSubnet                  netip.Prefix // pool for macOS guest networks; zero uses DefaultMacOSGuestSubnet
 	LifecycleEventBufferSize          int
-	FirecrackerSnapshotMemoryBackend  string
-	FirecrackerUFFDCacheMaxBytes      int64
 	MaxConcurrentRestoresByHypervisor map[hypervisor.Type]int
 }
 
@@ -107,13 +105,6 @@ var restoreSlotPools sync.Map // map[restoreSlotPoolKey]chan struct{}
 func (c ManagerConfig) Normalize() ManagerConfig {
 	if c.LifecycleEventBufferSize <= 0 {
 		c.LifecycleEventBufferSize = defaultLifecycleEventBufferSize
-	}
-	c.FirecrackerSnapshotMemoryBackend = strings.ToLower(strings.TrimSpace(c.FirecrackerSnapshotMemoryBackend))
-	if c.FirecrackerSnapshotMemoryBackend == "" {
-		c.FirecrackerSnapshotMemoryBackend = uffdpager.BackendFile
-	}
-	if c.FirecrackerUFFDCacheMaxBytes <= 0 {
-		c.FirecrackerUFFDCacheMaxBytes = 4 << 30
 	}
 	if c.MaxConcurrentRestoresByHypervisor == nil {
 		c.MaxConcurrentRestoresByHypervisor = map[hypervisor.Type]int{
@@ -177,6 +168,9 @@ type manager struct {
 	instanceLocks             sync.Map          // map[string]*sync.RWMutex - per-instance locks
 	forkMetadataMu            sync.Mutex
 	macOSBootMu               sync.Mutex // Serialize admission for preserved Mac identities.
+	macOSGuestSubnet          netip.Prefix
+	macOSAddressMu            sync.Mutex
+	macOSPendingAddresses     map[string]netip.Addr // assigned to creates not yet saved
 	macOSOnly                 bool
 	bootMarkerScans           sync.Map      // map[string]time.Time next allowed boot-marker rescan
 	hypervisorStateCache      sync.Map      // map[string]hypervisorStateCacheEntry - last observed hypervisor state per instance
@@ -236,12 +230,10 @@ type manager struct {
 	vfioTermGrace time.Duration
 
 	// Hypervisor support
-	vmStarters                       map[hypervisor.Type]hypervisor.VMStarter
-	defaultHypervisor                hypervisor.Type // Default hypervisor type when not specified in request
-	guestMemoryPolicy                guestmemory.Policy
-	firecrackerSnapshotMemoryBackend string
-	firecrackerUFFDPager             *uffdpager.Supervisor
-	restoreSlotsByHypervisor         map[hypervisor.Type]chan struct{}
+	vmStarters               map[hypervisor.Type]hypervisor.VMStarter
+	defaultHypervisor        hypervisor.Type // Default hypervisor type when not specified in request
+	guestMemoryPolicy        guestmemory.Policy
+	restoreSlotsByHypervisor map[hypervisor.Type]chan struct{}
 }
 
 // platformStarters is populated by platform-specific init functions.
@@ -256,16 +248,6 @@ func NewManager(p *paths.Paths, imageManager images.Manager, systemManager syste
 
 // NewManagerWithConfig creates a new instances manager with additional manager settings.
 func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemManager system.Manager, networkManager network.Manager, deviceManager devices.Manager, volumeManager volumes.Manager, limits ResourceLimits, defaultHypervisor hypervisor.Type, snapshotDefaults SnapshotPolicy, managerConfig ManagerConfig, meter metric.Meter, tracer trace.Tracer, memoryPolicy ...guestmemory.Policy) Manager {
-	m, err := NewManagerWithConfigE(p, imageManager, systemManager, networkManager, deviceManager, volumeManager, limits, defaultHypervisor, snapshotDefaults, managerConfig, meter, tracer, memoryPolicy...)
-	if err != nil {
-		panic(err)
-	}
-	return m
-}
-
-// NewManagerWithConfigE creates a new instances manager and returns startup
-// errors for optional host services such as the Firecracker UFFD pager.
-func NewManagerWithConfigE(p *paths.Paths, imageManager images.Manager, systemManager system.Manager, networkManager network.Manager, deviceManager devices.Manager, volumeManager volumes.Manager, limits ResourceLimits, defaultHypervisor hypervisor.Type, snapshotDefaults SnapshotPolicy, managerConfig ManagerConfig, meter metric.Meter, tracer trace.Tracer, memoryPolicy ...guestmemory.Policy) (Manager, error) {
 	// Validate and default the hypervisor type
 	if defaultHypervisor == "" {
 		defaultHypervisor = hypervisor.TypeCloudHypervisor
@@ -279,46 +261,37 @@ func NewManagerWithConfigE(p *paths.Paths, imageManager images.Manager, systemMa
 	managerConfig = managerConfig.Normalize()
 
 	// Initialize VM starters from platform-specific init functions
-	rawStarters := make(map[hypervisor.Type]hypervisor.VMStarter, len(platformStarters))
+	vmStarters := make(map[hypervisor.Type]hypervisor.VMStarter, len(platformStarters))
 	for hvType, starter := range platformStarters {
-		rawStarters[hvType] = starter
-	}
-	firecrackerUFFDPager, err := configurePlatformStarters(context.Background(), p, rawStarters, managerConfig)
-	if err != nil {
-		return nil, err
-	}
-	vmStarters := make(map[hypervisor.Type]hypervisor.VMStarter, len(rawStarters))
-	for hvType, starter := range rawStarters {
 		vmStarters[hvType] = hypervisor.WrapVMStarter(hvType, starter)
 	}
 
 	m := &manager{
-		paths:                            p,
-		macOSOnly:                        managerConfig.MacOSOnly,
-		imageManager:                     imageManager,
-		systemManager:                    systemManager,
-		networkManager:                   networkManager,
-		deviceManager:                    deviceManager,
-		volumeManager:                    volumeManager,
-		limits:                           limits,
-		instanceLocks:                    sync.Map{},
-		bootMarkerScans:                  sync.Map{},
-		hostTopology:                     detectHostTopology(), // Detect and cache host topology
-		vmStarters:                       vmStarters,
-		defaultHypervisor:                defaultHypervisor,
-		now:                              time.Now,
-		writeFile:                        os.WriteFile,
-		meter:                            meter,
-		tracer:                           tracer,
-		guestMemoryPolicy:                policy,
-		firecrackerSnapshotMemoryBackend: managerConfig.FirecrackerSnapshotMemoryBackend,
-		firecrackerUFFDPager:             firecrackerUFFDPager,
-		restoreSlotsByHypervisor:         sharedRestoreSlotsByHypervisor(managerConfig.MaxConcurrentRestoresByHypervisor),
-		snapshotDefaults:                 snapshotDefaults,
-		compressionJobs:                  make(map[string]*compressionJob),
-		nativeCodecPaths:                 make(map[string]string),
-		lifecycleEvents:                  newLifecycleSubscribersWithBufferSize(managerConfig.LifecycleEventBufferSize),
-		guestAgentReadyProbe:             probeGuestAgentReady,
+		paths:                    p,
+		macOSOnly:                managerConfig.MacOSOnly,
+		macOSGuestSubnet:         managerConfig.MacOSGuestSubnet,
+		imageManager:             imageManager,
+		systemManager:            systemManager,
+		networkManager:           networkManager,
+		deviceManager:            deviceManager,
+		volumeManager:            volumeManager,
+		limits:                   limits,
+		instanceLocks:            sync.Map{},
+		bootMarkerScans:          sync.Map{},
+		hostTopology:             detectHostTopology(), // Detect and cache host topology
+		vmStarters:               vmStarters,
+		defaultHypervisor:        defaultHypervisor,
+		now:                      time.Now,
+		writeFile:                os.WriteFile,
+		meter:                    meter,
+		tracer:                   tracer,
+		guestMemoryPolicy:        policy,
+		restoreSlotsByHypervisor: sharedRestoreSlotsByHypervisor(managerConfig.MaxConcurrentRestoresByHypervisor),
+		snapshotDefaults:         snapshotDefaults,
+		compressionJobs:          make(map[string]*compressionJob),
+		nativeCodecPaths:         make(map[string]string),
+		lifecycleEvents:          newLifecycleSubscribersWithBufferSize(managerConfig.LifecycleEventBufferSize),
+		guestAgentReadyProbe:     probeGuestAgentReady,
 	}
 	m.deleteSnapshotFn = m.deleteSnapshot
 
@@ -335,8 +308,13 @@ func NewManagerWithConfigE(p *paths.Paths, imageManager images.Manager, systemMa
 	if err := m.recoverPendingStandbyCompressionJobs(context.Background()); err != nil {
 		logger.FromContext(context.Background()).WarnContext(context.Background(), "failed to recover pending standby compression jobs", "error", err)
 	}
+	// An interrupted macOS restore can leave the previous disk parked in staging. Failure
+	// is logged here; each restore retries recovery for its own instance before swapping.
+	if err := m.recoverMacOSRestoreStaging(""); err != nil {
+		logger.FromContext(context.Background()).ErrorContext(context.Background(), "macOS restore staging recovery failed", "error", err)
+	}
 
-	return m, nil
+	return m
 }
 
 // SetResourceValidator sets the resource validator for aggregate limit checking.
@@ -626,10 +604,11 @@ func (m *manager) StandbyInstance(ctx context.Context, id string, req StandbyIns
 		}
 	}
 	inst, err := m.standbyInstance(ctx, id, req, false)
-	if err == nil {
-		m.notifyLifecycleEvent(ctx, LifecycleEventStandby, inst)
+	if err != nil {
+		return nil, m.recoverSourceAfterFailedStandby(ctx, inst, err)
 	}
-	return inst, err
+	m.notifyLifecycleEvent(ctx, LifecycleEventStandby, inst)
+	return inst, nil
 }
 
 // RestoreInstance restores an instance from standby
@@ -642,6 +621,19 @@ func (m *manager) RestoreInstance(ctx context.Context, id string) (*Instance, er
 		return nil, err
 	}
 	if current.State == StateRunning || current.State == StateInitializing {
+		// A running macOS guest has consumed its checkpoint. One still on disk means an
+		// earlier resume failed before removing it, so finish that resume now.
+		if current.MacOS != nil && current.HasSnapshot {
+			// Initializing without a control socket is a shim still loading the VM. It has
+			// not resumed, so the checkpoint it will consume must stay.
+			if current.State == StateInitializing && !m.macOSSocketAnswers(ctx, current) {
+				return nil, fmt.Errorf("%w: macOS restore is still loading the VM; retry shortly", ErrInvalidState)
+			}
+			if err := m.finishMacOSResume(id); err != nil {
+				return nil, fmt.Errorf("finish resumed restore: %w", err)
+			}
+			return m.currentInstanceWithoutHydration(ctx, id)
+		}
 		return current, nil
 	}
 	if current.State == StatePaused {
@@ -649,11 +641,21 @@ func (m *manager) RestoreInstance(ctx context.Context, id string) (*Instance, er
 		if err != nil {
 			return nil, fmt.Errorf("create hypervisor client: %w", err)
 		}
+		if current.MacOS != nil {
+			if err := m.invalidateMacOSCheckpoint(id); err != nil {
+				return nil, err
+			}
+		}
 		if err := hv.Resume(ctx); err != nil {
 			m.invalidateCachedHypervisorState(id)
 			return nil, fmt.Errorf("resume paused vm: %w", err)
 		}
 		m.storeCachedHypervisorState(id, hypervisor.StateRunning)
+		if current.MacOS != nil {
+			if err := m.finishMacOSResume(id); err != nil {
+				return nil, fmt.Errorf("finish resumed restore: %w", err)
+			}
+		}
 		current, err = m.currentInstanceWithoutHydration(ctx, id)
 		if err != nil {
 			return nil, err
@@ -679,8 +681,8 @@ func (m *manager) RestoreSnapshot(ctx context.Context, id string, snapshotID str
 	return inst, err
 }
 
-// StopInstance gracefully stops a running instance
-func (m *manager) StopInstance(ctx context.Context, id string) (*Instance, error) {
+// StopInstance stops a running instance, gracefully unless req.Force is set
+func (m *manager) StopInstance(ctx context.Context, id string, req StopInstanceRequest) (*Instance, error) {
 	lock := m.getInstanceLock(id)
 	lock.Lock()
 	defer lock.Unlock()
@@ -701,7 +703,7 @@ func (m *manager) StopInstance(ctx context.Context, id string) (*Instance, error
 	if err := m.markRestartManualStopLocked(ctx, id); err != nil {
 		return nil, err
 	}
-	inst, err := m.stopInstance(ctx, id)
+	inst, err := m.stopInstance(ctx, id, req)
 	if err == nil {
 		m.notifyLifecycleEvent(ctx, LifecycleEventStop, inst)
 	}
@@ -722,6 +724,14 @@ func (m *manager) StartInstance(ctx context.Context, id string, req StartInstanc
 			return nil, err
 		}
 		if current.State == StateRunning || current.State == StateInitializing {
+			// The API can exit after a clone boots and before its rekey finishes. Finish it
+			// here, or the clone keeps its source's SSH host keys.
+			if current.IdentityRekeyPending {
+				if err := m.rekeyMacOSCloneOnStart(ctx, &current.StoredMetadata); err != nil {
+					return nil, err
+				}
+				return m.currentInstanceWithoutHydration(ctx, id)
+			}
 			return current, nil
 		}
 	}
@@ -848,7 +858,7 @@ func (m *manager) getInstanceWithMinIDPrefix(ctx context.Context, idOrName strin
 
 	// 2. Resolve exact name or ID prefix from metadata only, then hydrate the
 	// single matched instance.
-	meta, err := m.findInstanceMetadataByNameOrIDPrefix(idOrName, minPrefixLength)
+	meta, err := m.findInstanceMetadataByNameOrIDPrefix(ctx, idOrName, minPrefixLength)
 	if err != nil {
 		return nil, err
 	}

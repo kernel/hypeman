@@ -99,6 +99,7 @@ func (m *manager) createInstance(
 	if err := validateExpiresAt(req.ExpiresAt, m.nowUTC()); err != nil {
 		return nil, err
 	}
+	req.Platform = DefaultPlatform(m.macOSOnly, req.Platform)
 	if req.GPU != nil && req.GPU.Profile != "" && !devices.Capabilities().SupportsVGPU {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, devices.ErrVGPUNotSupportedOnMacOS)
 	}
@@ -213,7 +214,7 @@ func (m *manager) createInstance(
 	if overlaySize == 0 {
 		overlaySize = 10 * 1024 * 1024 * 1024 // 10GB default
 	}
-	// Validate overlay size against max. A macOS boot disk is sized by its image.
+	// Validate overlay size against max. A macOS guest reserves a fixed allowance instead.
 	if imageInfo.MacOS == nil && overlaySize > m.limits.MaxOverlaySize {
 		return nil, fmt.Errorf("overlay size %d exceeds maximum allowed size %d", overlaySize, m.limits.MaxOverlaySize)
 	}
@@ -389,6 +390,9 @@ func (m *manager) createInstance(
 		log.ErrorContext(ctx, "failed to create directories", "instance_id", id, "error", err)
 		return nil, fmt.Errorf("ensure directories: %w", err)
 	}
+	if err := m.prepareMacOSCreateIdentity(stored); err != nil {
+		return nil, err
+	}
 
 	if gpuProfile != "" {
 		log.InfoContext(ctx, "claiming vGPU", "instance_id", id, "profile", gpuProfile)
@@ -421,7 +425,7 @@ func (m *manager) createInstance(
 
 	// 13. Create overlay disk with specified size
 	log.DebugContext(ctx, "creating overlay disk", "instance_id", id, "size_bytes", stored.OverlaySize)
-	if err := m.createBootDisk(stored, imageInfo); err != nil {
+	if err := m.createBootDisk(ctx, stored, imageInfo); err != nil {
 		log.ErrorContext(ctx, "failed to create overlay disk", "instance_id", id, "error", err)
 		return nil, fmt.Errorf("create overlay disk: %w", err)
 	}
@@ -468,8 +472,13 @@ func (m *manager) createInstance(
 		})
 	}
 
-	if macOSNetwork := applyMacOSNetwork(stored); macOSNetwork != nil {
+	macOSNetwork, err := m.applyMacOSNetwork(stored)
+	if err != nil {
+		return nil, err
+	}
+	if macOSNetwork != nil {
 		netConfig = macOSNetwork
+		cu.Add(func() { m.forgetMacOSAddress(id) })
 	}
 
 	// 15. Validate and attach volumes
@@ -837,6 +846,14 @@ func (m *manager) startAndBootVM(
 	vmConfig, err := m.buildHypervisorConfig(ctx, inst, imageInfo, netConfig)
 	if err != nil {
 		return fmt.Errorf("build vm config: %w", err)
+	}
+
+	if stored.MacOS != nil {
+		// Clear the stop receipt right before the guest can write to its disk. A start
+		// that fails earlier leaves the disk untouched and keeps the receipt.
+		if err := m.clearMacOSStopReceipt(stored); err != nil {
+			return err
+		}
 	}
 
 	// Start VM (handles process start, configuration, and boot)

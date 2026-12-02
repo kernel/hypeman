@@ -243,27 +243,13 @@ type VMStarter interface {
 	// - Cloud Hypervisor: starts process, calls Restore API
 	// - QEMU: would start with -incoming or -loadvm flags (not yet implemented)
 	// Returns the process ID and a Hypervisor client. The VM is in paused state after restore.
-	RestoreVM(ctx context.Context, p *paths.Paths, version string, socketPath string, snapshotPath string, opts RestoreOptions) (pid int, hv Hypervisor, err error)
+	RestoreVM(ctx context.Context, p *paths.Paths, version string, socketPath string, snapshotPath string) (pid int, hv Hypervisor, err error)
 
 	// PrepareFork allows hypervisors to prepare forked instance state.
 	// For snapshot-based forks, implementations can rewrite snapshot config with
 	// fork identity (paths, vsock, network). Hypervisors that don't support fork
 	// should return ErrNotSupported.
 	PrepareFork(ctx context.Context, req ForkPrepareRequest) (ForkPrepareResult, error)
-}
-
-type SnapshotMemoryBackend string
-
-const (
-	SnapshotMemoryBackendFile SnapshotMemoryBackend = "file"
-	SnapshotMemoryBackendUFFD SnapshotMemoryBackend = "uffd"
-)
-
-type RestoreOptions struct {
-	SnapshotMemoryBackend     SnapshotMemoryBackend
-	SnapshotMemoryBackingPath string
-	SnapshotMemoryCacheKey    string
-	SnapshotMemorySessionID   string
 }
 
 // ForkNetworkConfig contains network identity fields for fork preparation.
@@ -421,11 +407,14 @@ type Capabilities struct {
 	// SupportsDiskResize indicates if live disk resizing (/vm.resize-disk) is available.
 	// Cloud Hypervisor v50.0+ only.
 	SupportsDiskResize bool
+}
 
-	// UsesDetachableSnapshotMemoryPager indicates restores can be backed by an
-	// external snapshot-memory pager that a running VM can later be detached
-	// from (populate remaining pages, then release the session).
-	UsesDetachableSnapshotMemoryPager bool
+// NetworkRateLimitUpdater is implemented by hypervisors that enforce network
+// bandwidth limits inside the VMM in addition to host-side TAP shaping.
+type NetworkRateLimitUpdater interface {
+	// UpdateNetworkRateLimits replaces the limits on the VM's network interface.
+	// A zero limit removes the limit in that direction.
+	UpdateNetworkRateLimits(ctx context.Context, downloadBps, uploadBps int64) error
 }
 
 // VsockDialer provides vsock connectivity to a guest VM.
@@ -486,4 +475,26 @@ func NewClient(hvType Type, socketPath string) (Hypervisor, error) {
 		return nil, err
 	}
 	return WrapHypervisor(hvType, client), nil
+}
+
+// VMMStateReleaser drops what a hypervisor type caches for a socket whose VMM
+// has exited, such as a pooled client or the last balloon target.
+type VMMStateReleaser func(socketPath string)
+
+// vmmStateReleasers maps hypervisor types that cache per-socket state to their releasers.
+var vmmStateReleasers = make(map[Type]VMMStateReleaser)
+
+// RegisterVMMStateReleaser registers the releaser for a hypervisor type that
+// caches state per socket.
+func RegisterVMMStateReleaser(t Type, releaser VMMStateReleaser) {
+	vmmStateReleasers[t] = releaser
+}
+
+// ReleaseVMMState drops any state cached for socketPath, closing a cached
+// client. Call it only once the VMM behind socketPath is confirmed gone.
+// Hypervisor types that cache nothing ignore it.
+func ReleaseVMMState(hvType Type, socketPath string) {
+	if release, ok := vmmStateReleasers[hvType]; ok {
+		release(socketPath)
+	}
 }

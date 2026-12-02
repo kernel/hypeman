@@ -97,6 +97,16 @@ func (m *manager) startInstance(
 		}()
 	}
 
+	// A cold start takes the host's current guest agent.
+	if err := m.installMacOSAgentDisk(ctx, stored); err != nil {
+		log.ErrorContext(ctx, "failed to refresh macOS agent disk", "instance_id", id, "error", err)
+		return nil, fmt.Errorf("refresh macOS agent disk: %w", err)
+	}
+	if err := m.installMacOSConfigDisk(ctx, stored); err != nil {
+		log.ErrorContext(ctx, "failed to write macOS config disk", "instance_id", id, "error", err)
+		return nil, err
+	}
+
 	// 3. Get image info (needed for buildHypervisorConfig).
 	imageInfo, err := m.resolveBootImage(ctx, stored)
 	if err != nil {
@@ -108,7 +118,10 @@ func (m *manager) startInstance(
 	defer cu.Clean()
 
 	// 4. Allocate fresh network if network enabled
-	netConfig := applyMacOSNetwork(stored)
+	netConfig, err := m.applyMacOSNetwork(stored)
+	if err != nil {
+		return nil, fmt.Errorf("assign macOS guest network: %w", err)
+	}
 	if stored.usesLinuxNetwork() {
 		log.DebugContext(ctx, "allocating network for start", "instance_id", id, "network", "default")
 		networkCtx, networkSpanEnd := m.startLifecycleStep(ctx, "allocate_network",
@@ -149,6 +162,11 @@ func (m *manager) startInstance(
 			cu.Add(func() {
 				m.unregisterEgressProxyInstance(ctx, id)
 			})
+		}
+	}
+	if stored.MacOS != nil {
+		if err := m.checkMacOSMACAvailable(ctx, stored); err != nil {
+			return nil, err
 		}
 	}
 
@@ -225,6 +243,10 @@ func (m *manager) startInstance(
 
 	// Success - release cleanup stack (prevent cleanup)
 	cu.Release()
+
+	if err := m.rekeyMacOSCloneOnStart(ctx, stored); err != nil {
+		return nil, err
+	}
 
 	// 7. Update metadata (set PID, StartedAt). Boot markers were cleared at
 	// the top of this function, so we are in Initializing until they hydrate.

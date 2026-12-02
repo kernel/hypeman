@@ -2,15 +2,25 @@ package middleware
 
 import (
 	"context"
+	"crypto/elliptic"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/kernel/hypeman/lib/accesstoken/accesstokentest"
+	"github.com/kernel/hypeman/lib/jwtauth"
 	"github.com/kernel/hypeman/lib/scopes"
+	"github.com/kernel/hypeman/lib/tokenrevocation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -52,7 +62,7 @@ func TestJwtAuth_RejectsRegistryTokens(t *testing.T) {
 	})
 
 	// Wrap with JwtAuth middleware
-	handler := JwtAuth(testJWTSecret)(nextHandler)
+	handler := JwtAuth(newTestVerifier(t, testJWTSecret), nil)(nextHandler)
 
 	t.Run("valid user token is accepted", func(t *testing.T) {
 		userToken := generateUserToken(t, "user-123")
@@ -214,7 +224,7 @@ func TestJwtAuth_TokenEndpointBypass(t *testing.T) {
 		w.Write([]byte("token endpoint reached"))
 	})
 
-	handler := JwtAuth(testJWTSecret)(nextHandler)
+	handler := JwtAuth(newTestVerifier(t, testJWTSecret), nil)(nextHandler)
 
 	t.Run("token endpoint passes through without auth", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/v2/token?scope=repository:builds/abc:push", nil)
@@ -248,7 +258,7 @@ func TestJwtAuth_RegistryPathAcceptsUserTokens(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	handler := JwtAuth(testJWTSecret)(nextHandler)
+	handler := JwtAuth(newTestVerifier(t, testJWTSecret), nil)(nextHandler)
 
 	t.Run("regular user token is accepted for registry write path", func(t *testing.T) {
 		token := generateUserToken(t, "user-registry-write")
@@ -279,12 +289,49 @@ func TestJwtAuth_RegistryPathAcceptsUserTokens(t *testing.T) {
 	})
 }
 
+// The registry holds an access token to its permissions. A token signed with
+// the server's secret pushes and pulls whatever its permissions, as before.
+func TestJwtAuth_RegistryPermissions(t *testing.T) {
+	server := accesstokentest.NewServer(t)
+	verifier := newTestVerifier(t, testJWTSecret).WithAccessTokens(server.Verifier(t))
+	handler := JwtAuth(verifier, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	accessToken := func(scope string) string {
+		return server.Token(t, accesstokentest.Claims("federation:ci", scope), nil)
+	}
+	const ok, denied = http.StatusOK, http.StatusForbidden
+	for _, tt := range []struct {
+		name, token      string
+		pull, push, drop int
+	}{
+		{"secret token with full access", generateUserToken(t, "user"), ok, ok, ok},
+		{"secret token scoped to other resources", generateScopedToken(t, "user", []string{"instance:read"}), ok, ok, ok},
+		{"access token with image:read", accessToken("image:read"), ok, denied, denied},
+		{"access token with image:write", accessToken("image:write"), denied, ok, denied},
+		{"access token with image:delete", accessToken("image:delete"), denied, denied, ok},
+		{"access token with the wildcard", accessToken("*"), ok, ok, ok},
+		{"access token scoped to other resources", accessToken("instance:read"), denied, denied, denied},
+	} {
+		for method, want := range map[string]int{http.MethodGet: tt.pull, http.MethodPut: tt.push, http.MethodDelete: tt.drop} {
+			req := httptest.NewRequest(method, "/v2/test-image/manifests/latest", nil)
+			req.Header.Set("Authorization", "Bearer "+tt.token)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			assert.Equal(t, want, rr.Code, "%s: %s", tt.name, method)
+			if want == denied {
+				assert.Contains(t, rr.Body.String(), `"code":"DENIED"`)
+			}
+		}
+	}
+}
+
 func TestJwtAuth_RegistryUnauthorizedResponse(t *testing.T) {
 	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	handler := JwtAuth(testJWTSecret)(nextHandler)
+	handler := JwtAuth(newTestVerifier(t, testJWTSecret), nil)(nextHandler)
 
 	t.Run("registry 401 includes WWW-Authenticate header", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/v2/builds/abc123/manifests/latest", nil)
@@ -321,7 +368,7 @@ func TestJwtAuth_RequiresAuthorization(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	handler := JwtAuth(testJWTSecret)(nextHandler)
+	handler := JwtAuth(newTestVerifier(t, testJWTSecret), nil)(nextHandler)
 
 	t.Run("missing authorization header is rejected", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/instances", nil)
@@ -409,7 +456,7 @@ func TestJwtAuth_ScopedPermissions(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	handler := JwtAuth(testJWTSecret)(nextHandler)
+	handler := JwtAuth(newTestVerifier(t, testJWTSecret), nil)(nextHandler)
 
 	t.Run("legacy token without permissions has full access", func(t *testing.T) {
 		token := generateUserToken(t, "user-123")
@@ -496,7 +543,7 @@ func newBearerAuthInput(t *testing.T, token string) *openapi3filter.Authenticati
 }
 
 func TestOapiAuthenticationFunc_ScopedPermissions(t *testing.T) {
-	authFunc := OapiAuthenticationFunc(testJWTSecret)
+	authFunc := OapiAuthenticationFunc(newTestVerifier(t, testJWTSecret), nil)
 
 	t.Run("legacy token without permissions has full access", func(t *testing.T) {
 		token := generateUserToken(t, "user-100")
@@ -567,9 +614,131 @@ func TestValidateTokens_RejectEmptySecret(t *testing.T) {
 	}).SignedString([]byte(""))
 	require.NoError(t, err)
 
-	_, err = validateUserToken(forged, "")
+	_, err = validateUserToken(context.Background(), forged, &jwtauth.Verifier{}, nil)
 	assert.Error(t, err)
 
-	_, err = validateRegistryToken(forged, "", "/v2/", http.MethodGet)
+	_, err = validateRegistryToken(context.Background(), forged, &jwtauth.Verifier{}, nil, "/v2/", http.MethodGet)
 	assert.Error(t, err)
+}
+
+func TestRevokedTokensAreRejected(t *testing.T) {
+	revokedToken := generateUserToken(t, "revoked-user")
+	activeToken := generateUserToken(t, "active-user")
+	revokedRegistryToken := generateRegistryToken(t, "build-revoked")
+	revoked, err := tokenrevocation.New([]string{
+		tokenrevocation.Hash(revokedToken),
+		tokenrevocation.Hash(revokedRegistryToken),
+	})
+	require.NoError(t, err)
+
+	handler := JwtAuth(newTestVerifier(t, testJWTSecret), revoked)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	serve := func(path, authHeader string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", authHeader)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	t.Run("JwtAuth rejects revoked user token", func(t *testing.T) {
+		assert.Equal(t, http.StatusUnauthorized, serve("/instances", "Bearer "+revokedToken).Code)
+		assert.Equal(t, http.StatusOK, serve("/instances", "Bearer "+activeToken).Code)
+	})
+
+	t.Run("JwtAuth rejects revoked tokens on registry paths", func(t *testing.T) {
+		basic := func(token string) string {
+			return "Basic " + base64.StdEncoding.EncodeToString([]byte(token+":"))
+		}
+		assert.Equal(t, http.StatusUnauthorized, serve("/v2/builds/build-revoked/manifests/latest", basic(revokedRegistryToken)).Code)
+		assert.Equal(t, http.StatusUnauthorized, serve("/v2/", "Bearer "+revokedToken).Code)
+		assert.Equal(t, http.StatusOK, serve("/v2/", "Bearer "+activeToken).Code)
+	})
+
+	t.Run("OapiAuthenticationFunc rejects revoked user token", func(t *testing.T) {
+		authFunc := OapiAuthenticationFunc(newTestVerifier(t, testJWTSecret), revoked)
+		assert.Error(t, authFunc(context.Background(), newBearerAuthInput(t, revokedToken)))
+		assert.NoError(t, authFunc(context.Background(), newBearerAuthInput(t, activeToken)))
+	})
+}
+
+// An authorization server's access token authenticates like a token signed
+// with the server's secret: its scope is the permissions list, and its
+// subject is the user.
+func TestJwtAuth_AccessTokens(t *testing.T) {
+	server := accesstokentest.NewServer(t)
+	verifier := newTestVerifier(t, testJWTSecret).WithAccessTokens(server.Verifier(t))
+	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-User-ID", GetUserIDFromContext(r.Context()))
+		w.Header().Set("X-Full-Access", fmt.Sprint(scopes.HasFullAccess(r.Context())))
+		w.Header().Set("X-Instance-Read", fmt.Sprint(scopes.HasScope(r.Context(), scopes.InstanceRead)))
+		w.Header().Set("X-Instance-Write", fmt.Sprint(scopes.HasScope(r.Context(), scopes.InstanceWrite)))
+		w.WriteHeader(http.StatusOK)
+	})
+	revoked := server.Token(t, accesstokentest.Claims("revoked", "*"), nil)
+	digest := sha256.Sum256([]byte(revoked))
+	revocations, err := tokenrevocation.New([]string{hex.EncodeToString(digest[:])})
+	require.NoError(t, err)
+	handler := JwtAuth(verifier, revocations)(nextHandler)
+	serve := func(path, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	rr := serve("/instances", server.Token(t, accesstokentest.Claims("federation:ci", "instance:read"), nil))
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.Equal(t, "federation:ci", rr.Header().Get("X-User-ID"))
+	assert.Equal(t, "false", rr.Header().Get("X-Full-Access"))
+	assert.Equal(t, "true", rr.Header().Get("X-Instance-Read"))
+	assert.Equal(t, "false", rr.Header().Get("X-Instance-Write"))
+
+	// Full access is the wildcard scope, never the absence of a scope.
+	rr = serve("/instances", server.Token(t, accesstokentest.Claims("admin", "*"), nil))
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.Equal(t, "true", rr.Header().Get("X-Full-Access"))
+	unscoped := accesstokentest.Claims("user", "")
+	delete(unscoped, "scope")
+	rr = serve("/instances", server.Token(t, unscoped, nil))
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.Equal(t, "false", rr.Header().Get("X-Full-Access"))
+	assert.Equal(t, "false", rr.Header().Get("X-Instance-Read"))
+
+	// The registry accepts it with the scope the request needs.
+	rr = serve("/v2/test-image/manifests/latest", server.Token(t, accesstokentest.Claims("federation:ci", "image:read"), nil))
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.Equal(t, "federation:ci", rr.Header().Get("X-User-ID"))
+
+	// The other token with the same ECDSA signature is revoked with it.
+	separator := strings.LastIndexByte(revoked, '.')
+	signature, err := base64.RawURLEncoding.DecodeString(revoked[separator+1:])
+	require.NoError(t, err)
+	s := new(big.Int).SetBytes(signature[32:])
+	new(big.Int).Sub(elliptic.P256().Params().N, s).FillBytes(signature[32:])
+	revokedTwin := revoked[:separator+1] + base64.RawURLEncoding.EncodeToString(signature)
+	_, err = server.Verifier(t).Verify(context.Background(), revokedTwin)
+	require.NoError(t, err, "it must verify, otherwise the test proves nothing")
+
+	for name, token := range map[string]string{
+		"revoked":      revoked,
+		"revoked twin": revokedTwin,
+		"other audience": func() string {
+			claims := accesstokentest.Claims("user", "*")
+			claims["aud"] = "other"
+			return server.Token(t, claims, nil)
+		}(),
+		"builder subject": server.Token(t, accesstokentest.Claims("builder-abc", "*"), nil),
+		"signed with the secret": func() string {
+			token := jwt.NewWithClaims(jwt.SigningMethodHS256, accesstokentest.Claims("admin", "*"))
+			token.Header["typ"] = "at+jwt"
+			raw, err := token.SignedString([]byte(testJWTSecret))
+			require.NoError(t, err)
+			return raw
+		}(),
+	} {
+		assert.Equal(t, http.StatusUnauthorized, serve("/instances", token).Code, name)
+	}
 }

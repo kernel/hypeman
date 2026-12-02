@@ -115,31 +115,6 @@ func (p *Paths) FirecrackerBinary(version, arch string) string {
 	return filepath.Join(p.dataDir, "system", "binaries", "firecracker", version, arch, "firecracker")
 }
 
-// UFFDDir returns the root directory for Firecracker UFFD pager state.
-func (p *Paths) UFFDDir() string {
-	return filepath.Join(p.dataDir, "uffd")
-}
-
-func (p *Paths) UFFDPagerDir(versionKey string) string {
-	return filepath.Join(p.UFFDDir(), versionKey)
-}
-
-func (p *Paths) UFFDControlSocket(versionKey string) string {
-	return filepath.Join(p.UFFDPagerDir(versionKey), "control.sock")
-}
-
-func (p *Paths) UFFDPagerPID(versionKey string) string {
-	return filepath.Join(p.UFFDPagerDir(versionKey), "pager.pid")
-}
-
-func (p *Paths) UFFDPagerLog(versionKey string) string {
-	return filepath.Join(p.UFFDPagerDir(versionKey), "pager.log")
-}
-
-func (p *Paths) UFFDSessionsDir(versionKey string) string {
-	return filepath.Join(p.UFFDPagerDir(versionKey), "sessions")
-}
-
 // Image path methods
 
 // ImageContentDir returns the directory for content-addressed image data.
@@ -251,12 +226,47 @@ func (p *Paths) InstanceOverlay(id string) string {
 	return filepath.Join(p.InstanceDir(id), "overlay.raw")
 }
 
-// MacOSBootDiskFile is a macOS guest's complete raw boot disk, cloned from its image.
-const MacOSBootDiskFile = "boot.raw"
+// MacOSBootDiskFile is a macOS guest's writable ASIF overlay, the top of its boot
+// disk chain. The read-only layers below it are cloned from its image.
+const MacOSBootDiskFile = "boot.asif"
 
 // InstanceMacOSBootDisk returns the path to a macOS guest's boot disk.
 func (p *Paths) InstanceMacOSBootDisk(id string) string {
 	return filepath.Join(p.InstanceDir(id), MacOSBootDiskFile)
+}
+
+// MacOSAuxStorageFile is a macOS guest's copy of its image's auxiliary storage.
+const MacOSAuxStorageFile = "mac-aux.img"
+
+// MacOSAgentDiskFile is a macOS guest's copy of the read-only guest agent disk.
+const MacOSAgentDiskFile = "agent.img"
+
+// InstanceMacOSAgentDisk returns the path to a macOS guest's guest agent disk.
+func (p *Paths) InstanceMacOSAgentDisk(id string) string {
+	return filepath.Join(p.InstanceDir(id), MacOSAgentDiskFile)
+}
+
+// MacOSConfigDiskFile is the read-only disk that carries a macOS guest's env.
+const MacOSConfigDiskFile = "config.iso"
+
+// InstanceMacOSConfigDisk returns the path to a macOS guest's config disk.
+func (p *Paths) InstanceMacOSConfigDisk(id string) string {
+	return filepath.Join(p.InstanceDir(id), MacOSConfigDiskFile)
+}
+
+// SystemMacOSAgentDisk returns the path to the guest agent disk built for an agent
+// version, from which macOS guests take their copies.
+func (p *Paths) SystemMacOSAgentDisk(version string) string {
+	return filepath.Join(p.DataDir(), "system", "macos-agent", version+".img")
+}
+
+// RestoreStagingDir holds a macOS restore in progress inside its instance directory,
+// so deleting the instance also deletes any staging it left behind.
+const RestoreStagingDir = "restore-staging"
+
+// InstanceRestoreStaging returns the path to an instance's restore staging directory.
+func (p *Paths) InstanceRestoreStaging(id string) string {
+	return filepath.Join(p.InstanceDir(id), RestoreStagingDir)
 }
 
 // InstanceConfigDisk returns the path to instance config disk.
@@ -285,6 +295,11 @@ func (p *Paths) InstanceSocket(id string, socketName string) string {
 func (p *Paths) InstanceVsockSocket(id string) string {
 	return filepath.Join(p.InstanceDir(id), "vsock.sock")
 }
+
+// InstanceJailDirName is the per-instance directory a jailed VMM's chroot lives
+// under. It is a runtime artifact: snapshot and fork copies skip it, and restore
+// rebuilds it from the instance's own files.
+const InstanceJailDirName = "jail"
 
 // InstanceLogs returns the path to instance logs directory.
 func (p *Paths) InstanceLogs(id string) string {
@@ -535,4 +550,10 @@ func (p *Paths) BuildSourceDir(id string) string {
 // BuildConfig returns the path to the build config file (passed to builder VM).
 func (p *Paths) BuildConfig(id string) string {
 	return filepath.Join(p.BuildDir(id), "config.json")
+}
+
+// OAuthKeysDir returns the directory holding the last key set fetched from
+// each configured authorization server.
+func (p *Paths) OAuthKeysDir() string {
+	return filepath.Join(p.dataDir, "oauth", "keys")
 }

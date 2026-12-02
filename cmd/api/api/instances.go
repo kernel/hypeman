@@ -63,7 +63,8 @@ func (s *ApiService) ListInstances(ctx context.Context, request oapi.ListInstanc
 func (s *ApiService) CreateInstance(ctx context.Context, request oapi.CreateInstanceRequestObject) (oapi.CreateInstanceResponseObject, error) {
 	log := logger.FromContext(ctx)
 
-	macOSCreate, err := s.isMacOSImage(ctx, request.Body.Image)
+	platform := instances.DefaultPlatform(s.Config != nil && s.Config.MacOSOnly, derefString(request.Body.Platform))
+	macOSCreate, err := s.isMacOSImage(ctx, request.Body.Image, platform)
 	if err != nil {
 		log.ErrorContext(ctx, "failed to look up image for create", "error", err, "image", request.Body.Image)
 		return oapi.CreateInstance500JSONResponse{Code: "internal_error", Message: "failed to look up image"}, nil
@@ -337,7 +338,7 @@ func (s *ApiService) CreateInstance(ctx context.Context, request oapi.CreateInst
 		Name:                     request.Body.Name,
 		Image:                    request.Body.Image,
 		Size:                     size,
-		Platform:                 derefString(request.Body.Platform),
+		Platform:                 platform,
 		HotplugSize:              hotplugSize,
 		OverlaySize:              overlaySize,
 		Vcpus:                    vcpus,
@@ -796,7 +797,7 @@ func (s *ApiService) ForkInstance(ctx context.Context, request oapi.ForkInstance
 	return oapi.ForkInstance201JSONResponse(instanceToOAPI(*result)), nil
 }
 
-// StopInstance gracefully stops a running instance
+// StopInstance stops a running instance, gracefully unless force is set
 // The id parameter can be an instance ID, name, or ID prefix
 // Note: Resolution is handled by ResolveResource middleware
 func (s *ApiService) StopInstance(ctx context.Context, request oapi.StopInstanceRequestObject) (oapi.StopInstanceResponseObject, error) {
@@ -809,7 +810,12 @@ func (s *ApiService) StopInstance(ctx context.Context, request oapi.StopInstance
 	}
 	log := logger.FromContext(ctx)
 
-	result, err := s.InstanceManager.StopInstance(ctx, inst.Id)
+	stopReq := instances.StopInstanceRequest{}
+	if request.Body != nil && request.Body.Force != nil {
+		stopReq.Force = *request.Body.Force
+	}
+
+	result, err := s.InstanceManager.StopInstance(ctx, inst.Id, stopReq)
 	if err != nil {
 		switch {
 		case errors.Is(err, instances.ErrInvalidState):
@@ -1076,7 +1082,7 @@ func (s *ApiService) UpdateInstance(ctx context.Context, request oapi.UpdateInst
 	if request.Body.Env != nil {
 		env = *request.Body.Env
 	}
-	autoStandby, err := toDomainAutoStandbyPolicy(request.Body.AutoStandby)
+	autoStandby, err := toDomainAutoStandbyUpdate(request.Body.AutoStandby)
 	if err != nil {
 		return oapi.UpdateInstance400JSONResponse{
 			Code:    "invalid_auto_standby",
@@ -1114,15 +1120,34 @@ func (s *ApiService) UpdateInstance(ctx context.Context, request oapi.UpdateInst
 		}
 		ttl = &parsedTTL
 	}
+	var bandwidthDownload, bandwidthUpload *int64
+	if request.Body.Network != nil {
+		bandwidthDownload, err = parseUpdateBandwidth(request.Body.Network.BandwidthDownload)
+		if err != nil {
+			return oapi.UpdateInstance400JSONResponse{
+				Code:    "invalid_bandwidth_download",
+				Message: fmt.Sprintf("invalid bandwidth_download: %v", err),
+			}, nil
+		}
+		bandwidthUpload, err = parseUpdateBandwidth(request.Body.Network.BandwidthUpload)
+		if err != nil {
+			return oapi.UpdateInstance400JSONResponse{
+				Code:    "invalid_bandwidth_upload",
+				Message: fmt.Sprintf("invalid bandwidth_upload: %v", err),
+			}, nil
+		}
+	}
 
 	result, err := s.InstanceManager.UpdateInstance(ctx, inst.Id, instances.UpdateInstanceRequest{
-		Env:              env,
-		AutoStandby:      autoStandby,
-		HealthCheck:      healthCheck,
-		RestartPolicy:    restartPolicy,
-		RestartPolicySet: request.Body.RestartPolicy != nil,
-		TTL:              ttl,
-		ExpiresAt:        request.Body.ExpiresAt,
+		Env:                      env,
+		AutoStandby:              autoStandby,
+		HealthCheck:              healthCheck,
+		RestartPolicy:            restartPolicy,
+		RestartPolicySet:         request.Body.RestartPolicy != nil,
+		TTL:                      ttl,
+		ExpiresAt:                request.Body.ExpiresAt,
+		NetworkBandwidthDownload: bandwidthDownload,
+		NetworkBandwidthUpload:   bandwidthUpload,
 	})
 	if err != nil {
 		switch {
@@ -1139,6 +1164,11 @@ func (s *ApiService) UpdateInstance(ctx context.Context, request oapi.UpdateInst
 		case errors.Is(err, instances.ErrInstanceExpired):
 			return oapi.UpdateInstance409JSONResponse{
 				Code:    "instance_expired",
+				Message: err.Error(),
+			}, nil
+		case errors.Is(err, instances.ErrInsufficientResources):
+			return oapi.UpdateInstance409JSONResponse{
+				Code:    "insufficient_resources",
 				Message: err.Error(),
 			}, nil
 		case errors.Is(err, instances.ErrInvalidExpiresAt):
@@ -1404,6 +1434,20 @@ func toOAPISnapshotPolicy(policy instances.SnapshotPolicy) oapi.SnapshotPolicy {
 		out.StandbyCompressionDelay = &delay
 	}
 	return out
+}
+
+func parseUpdateBandwidth(value *string) (*int64, error) {
+	if value == nil {
+		return nil, nil
+	}
+	bw, err := resources.ParseBandwidth(*value)
+	if err != nil {
+		return nil, err
+	}
+	if bw <= 0 {
+		return nil, fmt.Errorf("must be greater than zero")
+	}
+	return &bw, nil
 }
 
 func parseTTL(value string) (time.Duration, error) {

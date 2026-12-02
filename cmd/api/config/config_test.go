@@ -67,37 +67,8 @@ func TestDefaultConfigIncludesMetricsSettings(t *testing.T) {
 	if cfg.Instances.LifecycleEventBufferSize != 256 {
 		t.Fatalf("expected default instances.lifecycle_event_buffer_size to be 256, got %d", cfg.Instances.LifecycleEventBufferSize)
 	}
-	if cfg.Hypervisor.FirecrackerSnapshotMemoryBackend != "file" {
-		t.Fatalf("expected default firecracker snapshot backend to be file, got %q", cfg.Hypervisor.FirecrackerSnapshotMemoryBackend)
-	}
-	if cfg.Hypervisor.FirecrackerUFFDCacheMaxBytes != "4294967296" {
-		t.Fatalf("expected default firecracker uffd cache size to be 4294967296, got %q", cfg.Hypervisor.FirecrackerUFFDCacheMaxBytes)
-	}
 	if cfg.Hypervisor.FirecrackerMaxConcurrentRestores != 32 {
 		t.Fatalf("expected default firecracker max concurrent restores to be 32, got %d", cfg.Hypervisor.FirecrackerMaxConcurrentRestores)
-	}
-}
-
-func TestValidateFirecrackerSnapshotMemoryBackend(t *testing.T) {
-	cfg := defaultConfig()
-	cfg.Hypervisor.FirecrackerSnapshotMemoryBackend = "UFFD"
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("expected UFFD backend to validate, got %v", err)
-	}
-	if cfg.Hypervisor.FirecrackerSnapshotMemoryBackend != "uffd" {
-		t.Fatalf("expected backend to normalize to uffd, got %q", cfg.Hypervisor.FirecrackerSnapshotMemoryBackend)
-	}
-
-	cfg = defaultConfig()
-	cfg.Hypervisor.FirecrackerSnapshotMemoryBackend = "bad"
-	if err := cfg.Validate(); err == nil {
-		t.Fatalf("expected invalid firecracker snapshot backend validation error")
-	}
-
-	cfg = defaultConfig()
-	cfg.Hypervisor.FirecrackerUFFDCacheMaxBytes = "not-a-size"
-	if err := cfg.Validate(); err == nil {
-		t.Fatalf("expected invalid firecracker uffd cache size validation error")
 	}
 }
 
@@ -240,6 +211,43 @@ func TestLoadExpandsHomePathsFromEnv(t *testing.T) {
 	}
 }
 
+func TestLoadCleansDataDir(t *testing.T) {
+	t.Setenv("DATA_DIR", "/srv/link/../hypeman/")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("{}\n"), 0600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if want := "/srv/hypeman"; cfg.DataDir != want {
+		t.Fatalf("expected data_dir to be cleaned to %q, got %q", want, cfg.DataDir)
+	}
+}
+
+func TestValidateRejectsEmptyDataDir(t *testing.T) {
+	clearPathEnvOverrides(t)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("data_dir: \"\"\n"), 0600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.DataDir != "" {
+		t.Fatalf("expected empty data_dir to stay empty, got %q", cfg.DataDir)
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "data_dir must not be empty") {
+		t.Fatalf("expected empty data_dir validation error, got %v", err)
+	}
+}
+
 func TestValidateRejectsInvalidMetricsPort(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Metrics.Port = 0
@@ -247,6 +255,41 @@ func TestValidateRejectsInvalidMetricsPort(t *testing.T) {
 	err := cfg.Validate()
 	if err == nil {
 		t.Fatalf("expected validation error for invalid metrics port")
+	}
+}
+
+func TestValidateFallbackEAB(t *testing.T) {
+	const zeroSSL = "https://acme.zerossl.com/v2/DV90"
+	tests := []struct {
+		name              string
+		ca, kid, mac      string
+		wantErrorContains string
+	}{
+		{name: "unset"},
+		{name: "fallback without EAB", ca: zeroSSL},
+		{name: "fallback with EAB", ca: zeroSSL, kid: "kid", mac: "mac"},
+		{name: "key ID only", ca: zeroSSL, kid: "kid", wantErrorContains: "must be set together"},
+		{name: "MAC key only", ca: zeroSSL, mac: "mac", wantErrorContains: "must be set together"},
+		{name: "EAB without fallback", kid: "kid", mac: "mac", wantErrorContains: "requires acme.fallback_ca"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.ACME.FallbackCA = tt.ca
+			cfg.ACME.FallbackEABKeyID = tt.kid
+			cfg.ACME.FallbackEABMACKey = tt.mac
+
+			err := cfg.Validate()
+			if tt.wantErrorContains == "" {
+				if err != nil {
+					t.Fatalf("unexpected validation error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErrorContains) {
+				t.Fatalf("expected error containing %q, got %v", tt.wantErrorContains, err)
+			}
+		})
 	}
 }
 
@@ -358,6 +401,24 @@ func TestLoadUsesConfiguredLifecycleEventBufferSize(t *testing.T) {
 
 	if cfg.Instances.LifecycleEventBufferSize != 384 {
 		t.Fatalf("expected instances.lifecycle_event_buffer_size from config file, got %d", cfg.Instances.LifecycleEventBufferSize)
+	}
+}
+
+func TestLoadReadsRevokedTokenHashes(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	hash := strings.Repeat("ab", 32)
+	if err := os.WriteFile(cfgPath, []byte("revoked_token_hashes:\n  - "+hash+"\n"), 0600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+
+	if len(cfg.RevokedTokenHashes) != 1 || cfg.RevokedTokenHashes[0] != hash {
+		t.Fatalf("expected revoked_token_hashes from config file, got %v", cfg.RevokedTokenHashes)
 	}
 }
 
@@ -603,5 +664,18 @@ func TestValidateBuildersConfig(t *testing.T) {
 	}
 	if cfg.Builders.IdleTTLDuration != 24*time.Hour {
 		t.Fatalf("expected parsed idle ttl 24h, got %s", cfg.Builders.IdleTTLDuration)
+	}
+}
+
+func TestValidateMacOSSubnetCIDR(t *testing.T) {
+	if err := defaultConfig().Validate(); err != nil {
+		t.Fatalf("expected the default macOS guest pool to validate, got %v", err)
+	}
+	for _, pool := range []string{"", "nonsense", "fd00::/64", "192.168.128.0/30", "10.100.4.0/24"} {
+		cfg := defaultConfig()
+		cfg.Network.MacOSSubnetCIDR = pool
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected macOS guest pool %q to be rejected", pool)
+		}
 	}
 }

@@ -42,10 +42,15 @@ func (m *manager) forkInstance(ctx context.Context, id string, req ForkInstanceR
 	if err != nil {
 		return nil, "", false, err
 	}
-	if err := m.admitGuestOperation(&meta.StoredMetadata, "fork"); err != nil {
+	if err := m.admitGuestOperation(&meta.StoredMetadata); err != nil {
 		return nil, "", false, err
 	}
 	source := m.toInstance(ctx, meta)
+	// A macOS clone copies the source's disk and aux, so it is taken only from a
+	// gracefully stopped source, as stopped snapshots are.
+	if meta.MacOS != nil && (source.State != StateStopped || !meta.StopGraceful) {
+		return nil, "", false, fmt.Errorf("%w: macOS fork requires a gracefully stopped source (state %s)", ErrInvalidState, source.State)
+	}
 	targetState, err := resolveForkTargetState(req.TargetState, source.State)
 	if err != nil {
 		return nil, "", false, err
@@ -66,8 +71,8 @@ func (m *manager) forkInstance(ctx context.Context, id string, req ForkInstanceR
 
 		log.InfoContext(ctx, "fork from running requested; transitioning source to standby",
 			"source_instance_id", id, "hypervisor", source.HypervisorType)
-		if _, err := m.standbyInstance(ctx, id, StandbyInstanceRequest{}, true); err != nil {
-			return nil, "", false, fmt.Errorf("standby source instance: %w", err)
+		if inst, err := m.standbyInstance(ctx, id, StandbyInstanceRequest{}, true); err != nil {
+			return nil, "", false, m.recoverSourceAfterFailedStandby(ctx, inst, fmt.Errorf("standby source instance: %w", err))
 		}
 
 		forked, _, forkErr := m.forkInstanceFromStoppedOrStandby(ctx, id, req, true)
@@ -227,8 +232,7 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 			return nil, false, err
 		}
 	}
-	targetState, err := resolveForkTargetState(req.TargetState, source.State)
-	if err != nil {
+	if _, err := resolveForkTargetState(req.TargetState, source.State); err != nil {
 		return nil, false, err
 	}
 	if err := validateForkVolumeSafety(stored.Volumes); err != nil {
@@ -242,7 +246,7 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 	if existsByMetadata {
 		return nil, false, fmt.Errorf("%w: instance name '%s' already exists", ErrAlreadyExists, req.Name)
 	}
-	if stored.NetworkEnabled {
+	if stored.usesLinuxNetwork() {
 		exists, err := m.networkManager.NameExists(ctx, req.Name, "")
 		if err != nil {
 			return nil, false, fmt.Errorf("check instance name availability: %w", err)
@@ -290,12 +294,6 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 	forkMeta.ExitCode = nil
 	forkMeta.ExitMessage = ""
 	forkMeta.RestartStatus = restartpolicy.Status{}
-	forkMeta.FirecrackerUFFDSessionID = ""
-	forkMeta.FirecrackerUFFDPagerVersion = ""
-	forkMeta.FirecrackerUseUFFDOnNextRestore = useFirecrackerUFFDOnNextRestore(forkMeta.HypervisorType, source.State == StateStandby, targetState)
-	if source.State != StateStandby {
-		forkMeta.FirecrackerSnapshotCacheKey = ""
-	}
 	// Forks are new instances; phase accounting must not inherit the source's
 	// cumulative durations. The first transition into the fork's runtime
 	// phase (Standby for snapshot forks, Stopped for stopped forks) will be
@@ -328,6 +326,9 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 		// and for standby instances restore allocates if identity is empty.
 		forkMeta.IP = ""
 		forkMeta.MAC = ""
+	}
+	if err := prepareMacOSClone(&forkMeta); err != nil {
+		return nil, false, err
 	}
 
 	restoreNeedsSourceLock := false
@@ -410,7 +411,7 @@ func (m *manager) saveForkMetadata(ctx context.Context, meta *metadata) error {
 		retErr = fmt.Errorf("%w: instance name '%s' already exists", ErrAlreadyExists, name)
 		return retErr
 	}
-	if meta.NetworkEnabled {
+	if meta.usesLinuxNetwork() {
 		exists, err := m.networkManager.NameExists(holdCtx, name, "")
 		if err != nil {
 			retErr = fmt.Errorf("check instance name availability: %w", err)
@@ -420,6 +421,10 @@ func (m *manager) saveForkMetadata(ctx context.Context, meta *metadata) error {
 			retErr = fmt.Errorf("%w: instance name '%s' already exists in network", ErrAlreadyExists, name)
 			return retErr
 		}
+	}
+	if err := m.assignMacOSCloneMAC(&meta.StoredMetadata); err != nil {
+		retErr = err
+		return retErr
 	}
 	if err := m.saveMetadata(meta); err != nil {
 		retErr = fmt.Errorf("save fork metadata: %w", err)
@@ -525,8 +530,6 @@ func (m *manager) applyForkTargetState(ctx context.Context, forkID string, targe
 				return nil, fmt.Errorf("load stopped fork metadata: %w", err)
 			}
 			meta.StoredMetadata.VsockCID = generateVsockCID(forkID)
-			meta.StoredMetadata.FirecrackerSnapshotCacheKey = ""
-			clearFirecrackerUFFDRestoreState(&meta.StoredMetadata)
 			if err := m.saveMetadata(meta); err != nil {
 				return nil, fmt.Errorf("save stopped fork metadata: %w", err)
 			}
@@ -539,7 +542,7 @@ func (m *manager) applyForkTargetState(ctx context.Context, forkID string, targe
 			inst, err := m.standbyInstance(ctx, forkID, StandbyInstanceRequest{}, false)
 			return returnWithReadiness(inst, err, false)
 		case StateStopped:
-			inst, err := m.stopInstance(ctx, forkID)
+			inst, err := m.stopInstance(ctx, forkID, StopInstanceRequest{})
 			return returnWithReadiness(inst, err, false)
 		}
 	}

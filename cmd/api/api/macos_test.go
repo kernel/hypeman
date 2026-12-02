@@ -2,8 +2,6 @@ package api
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,14 +16,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMacOSOnlyRejectsBuildersAndIngress(t *testing.T) {
+func TestMacOSOnlyRejectsBuilders(t *testing.T) {
 	s := &ApiService{Config: &config.Config{MacOSOnly: true}}
 	build, err := s.CreateBuild(context.Background(), oapi.CreateBuildRequestObject{})
 	require.NoError(t, err)
 	require.IsType(t, oapi.CreateBuild501JSONResponse{}, build)
-	ingress, err := s.CreateIngress(context.Background(), oapi.CreateIngressRequestObject{})
-	require.NoError(t, err)
-	require.IsType(t, oapi.CreateIngress501JSONResponse{}, ingress)
 }
 
 func TestMacOSExecRejectedBeforeWebsocketUpgrade(t *testing.T) {
@@ -87,6 +82,38 @@ func TestLinuxCreateDefaultsMatchSchema(t *testing.T) {
 	require.Equal(t, linuxDefaultSize, props["size"].Value.Default)
 	require.Equal(t, linuxDefaultOverlaySize, props["overlay_size"].Value.Default)
 	require.EqualValues(t, linuxDefaultVcpus, props["vcpus"].Value.Default)
+}
+
+func TestMacOSCreateDefaultsToDarwinPlatform(t *testing.T) {
+	useMacOSHost(t)
+	darwin := "darwin/arm64"
+	for _, tc := range []struct {
+		name     string
+		cfg      *config.Config
+		images   images.Manager
+		body     string
+		platform *string
+	}{
+		{"macOS-only server", &config.Config{MacOSOnly: true}, nil, `{"name":"macos","image":"registry.example/macos/app:latest"}`, nil},
+		{"uncached darwin image", &config.Config{}, missingMacOSImageManager{}, `{"name":"macos","image":"registry.example/macos/app:latest","platform":"darwin/arm64"}`, &darwin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := newCaptureCreateManager(nil)
+			service := &ApiService{InstanceManager: manager, ImageManager: tc.images, Config: tc.cfg}
+			ctx, status := recordCreateBody(t, tc.body)
+			require.Equal(t, http.StatusOK, status)
+			size, overlay, vcpus := linuxDefaultSize, linuxDefaultOverlaySize, linuxDefaultVcpus
+			_, err := service.CreateInstance(ctx, oapi.CreateInstanceRequestObject{Body: &oapi.CreateInstanceRequest{
+				Name: "macos", Image: "registry.example/macos/app:latest", Platform: tc.platform,
+				Size: &size, OverlaySize: &overlay, Vcpus: &vcpus,
+			}})
+			require.NoError(t, err)
+			require.Equal(t, "darwin/arm64", manager.lastReq.Platform)
+			require.Zero(t, manager.lastReq.Size)
+			require.Zero(t, manager.lastReq.OverlaySize)
+			require.Zero(t, manager.lastReq.Vcpus)
+		})
+	}
 }
 
 func TestMacOSCreateIgnoresInjectedLinuxDefaults(t *testing.T) {
@@ -178,36 +205,8 @@ func (macOSImageManager) GetImage(context.Context, string) (*images.Image, error
 	return &images.Image{Platform: "darwin/arm64", MacOS: &images.MacOSImage{}}, nil
 }
 
-type macOSIngressTargetManager struct {
-	instances.Manager
-	inst *instances.Instance
-	err  error
-}
+type missingMacOSImageManager struct{ images.Manager }
 
-func (m macOSIngressTargetManager) GetInstance(context.Context, string) (*instances.Instance, error) {
-	return m.inst, m.err
-}
-
-func TestIngressRejectsMacOSTargets(t *testing.T) {
-	useMacOSHost(t)
-	rule := oapi.IngressRule{Match: oapi.IngressMatch{Hostname: "app.example.test"}, Target: oapi.IngressTarget{Instance: "mac", Port: 8080}}
-	macos := &instances.Instance{StoredMetadata: instances.StoredMetadata{MacOS: &images.MacOSImage{}}}
-	s := &ApiService{InstanceManager: macOSIngressTargetManager{inst: macos}}
-	require.Contains(t, s.macOSIngressTargetReason(context.Background(), []oapi.IngressRule{rule}), "macOS")
-
-	linux := &instances.Instance{}
-	s = &ApiService{InstanceManager: macOSIngressTargetManager{inst: linux}}
-	require.Empty(t, s.macOSIngressTargetReason(context.Background(), []oapi.IngressRule{rule}))
-
-	s = &ApiService{InstanceManager: macOSIngressTargetManager{err: errors.New("lookup failed")}}
-	require.NotEmpty(t, s.macOSIngressTargetReason(context.Background(), []oapi.IngressRule{rule}), "an unverifiable target is refused")
-
-	s = &ApiService{InstanceManager: macOSIngressTargetManager{err: fmt.Errorf("lookup: %w", instances.ErrNotFound)}}
-	require.Empty(t, s.macOSIngressTargetReason(context.Background(), []oapi.IngressRule{rule}), "the ingress manager reports a missing target as 400")
-
-	pattern := rule
-	pattern.Match.Hostname = "{instance}.example.test"
-	pattern.Target.Instance = "{instance}"
-	s = &ApiService{InstanceManager: macOSIngressTargetManager{err: errors.New("lookup failed")}}
-	require.Empty(t, s.macOSIngressTargetReason(context.Background(), []oapi.IngressRule{pattern}), "pattern targets resolve per request, where the resolver refuses macOS guests")
+func (missingMacOSImageManager) GetImage(context.Context, string) (*images.Image, error) {
+	return nil, images.ErrNotFound
 }

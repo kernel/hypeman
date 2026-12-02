@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -57,21 +58,6 @@ func ProvideContext(log *slog.Logger) context.Context {
 	return logger.AddToContext(context.Background(), log)
 }
 
-// ProvideConfig provides the application configuration.
-// Panics if configuration is invalid (prevents startup with bad config).
-// Config path can be specified via CONFIG_PATH env var or defaults to platform-specific locations.
-func ProvideConfig() *config.Config {
-	configPath := os.Getenv("CONFIG_PATH")
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		panic(fmt.Sprintf("failed to load configuration: %v", err))
-	}
-	if err := cfg.Validate(); err != nil {
-		panic(fmt.Sprintf("invalid configuration: %v", err))
-	}
-	return cfg
-}
-
 // ProvidePaths provides the paths abstraction
 func ProvidePaths(cfg *config.Config) *paths.Paths {
 	return paths.New(cfg.DataDir)
@@ -102,6 +88,7 @@ func ProvideDeviceManager(p *paths.Paths) devices.Manager {
 // ProvideInstanceManager provides the instance manager
 func ProvideInstanceManager(p *paths.Paths, cfg *config.Config, imageManager images.Manager, systemManager system.Manager, networkManager network.Manager, deviceManager devices.Manager, volumeManager volumes.Manager) (instances.Manager, error) {
 	firecracker.SetCustomBinaryPath(cfg.Hypervisor.FirecrackerBinaryPath)
+	firecracker.SetJailerConfig(firecracker.JailerConfig(cfg.Hypervisor.FirecrackerJailer))
 	if err := cloudhypervisor.SetDefaultVersion(cfg.Hypervisor.CloudHypervisorDefaultVersion); err != nil {
 		return nil, fmt.Errorf("invalid cloud-hypervisor default version: %w", err)
 	}
@@ -140,20 +127,19 @@ func ProvideInstanceManager(p *paths.Paths, cfg *config.Config, imageManager ima
 		ReclaimEnabled:     cfg.Hypervisor.Memory.ReclaimEnabled,
 		VZBalloonRequired:  cfg.Hypervisor.Memory.VZBalloonRequired,
 	}
-	var firecrackerUFFDCacheMaxBytes datasize.ByteSize
-	if err := firecrackerUFFDCacheMaxBytes.UnmarshalText([]byte(cfg.Hypervisor.FirecrackerUFFDCacheMaxBytes)); err != nil {
-		return nil, fmt.Errorf("failed to parse hypervisor.firecracker_uffd_cache_max_bytes %q: %w", cfg.Hypervisor.FirecrackerUFFDCacheMaxBytes, err)
+	macOSGuestSubnet, err := netip.ParsePrefix(cfg.Network.MacOSSubnetCIDR)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse network.macos_subnet_cidr %q: %w", cfg.Network.MacOSSubnetCIDR, err)
 	}
 	managerConfig := instances.ManagerConfig{
-		MacOSOnly:                        cfg.MacOSOnly,
-		LifecycleEventBufferSize:         cfg.Instances.LifecycleEventBufferSize,
-		FirecrackerSnapshotMemoryBackend: cfg.Hypervisor.FirecrackerSnapshotMemoryBackend,
-		FirecrackerUFFDCacheMaxBytes:     int64(firecrackerUFFDCacheMaxBytes),
+		MacOSOnly:                cfg.MacOSOnly,
+		MacOSGuestSubnet:         macOSGuestSubnet,
+		LifecycleEventBufferSize: cfg.Instances.LifecycleEventBufferSize,
 		MaxConcurrentRestoresByHypervisor: map[hypervisor.Type]int{
 			hypervisor.TypeFirecracker: cfg.Hypervisor.FirecrackerMaxConcurrentRestores,
 		},
 	}
-	return instances.NewManagerWithConfigE(p, imageManager, systemManager, networkManager, deviceManager, volumeManager, limits, defaultHypervisor, snapshotDefaults, managerConfig, meter, tracer, memoryPolicy)
+	return instances.NewManagerWithConfig(p, imageManager, systemManager, networkManager, deviceManager, volumeManager, limits, defaultHypervisor, snapshotDefaults, managerConfig, meter, tracer, memoryPolicy), nil
 }
 
 func snapshotDefaultsFromConfig(cfg *config.Config) instances.SnapshotPolicy {
@@ -369,6 +355,9 @@ func ProvideIngressManager(p *paths.Paths, cfg *config.Config, instanceManager i
 			Email:                 cfg.ACME.Email,
 			DNSProvider:           dnsProvider,
 			CA:                    cfg.ACME.CA,
+			FallbackCA:            cfg.ACME.FallbackCA,
+			FallbackEABKeyID:      cfg.ACME.FallbackEABKeyID,
+			FallbackEABMACKey:     cfg.ACME.FallbackEABMACKey,
 			DNSPropagationTimeout: cfg.ACME.DNSPropagationTimeout,
 			DNSResolvers:          cfg.ACME.DNSResolvers,
 			AllowedDomains:        cfg.ACME.AllowedDomains,
@@ -378,6 +367,7 @@ func ProvideIngressManager(p *paths.Paths, cfg *config.Config, instanceManager i
 			Hostname:     cfg.API.Hostname,
 			Port:         apiPort,
 			TLS:          cfg.API.TLS,
+			ListenPorts:  cfg.API.ListenPorts,
 			RedirectHTTP: cfg.API.RedirectHTTP,
 		},
 	}
@@ -435,6 +425,7 @@ func ProvideBuildManager(p *paths.Paths, cfg *config.Config, instanceManager ins
 		DefaultTimeout:      cfg.Build.Timeout,
 		RegistrySecret:      cfg.JwtSecret, // Use same secret for registry tokens
 		DockerSocket:        cfg.Build.DockerSocket,
+		Retention:           cfg.Build.RetentionDuration,
 	}
 
 	// Configure secret provider (use NoOpSecretProvider as fallback to avoid nil panics)

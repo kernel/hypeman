@@ -219,6 +219,18 @@ func (h *tracingHypervisor) Resume(ctx context.Context) (err error) {
 	return h.next.Resume(ctx)
 }
 
+func (h *tracingHypervisor) ValidateSnapshotSupport(ctx context.Context) (err error) {
+	validator, ok := h.next.(SnapshotSupportValidator)
+	if !ok {
+		return ErrNotSupported
+	}
+	ctx, span := startTraceSpan(ctx, h.tracer, "hypervisor.validate_snapshot_support",
+		h.spanAttrs(attribute.String("operation", "validate_snapshot_support"))...,
+	)
+	defer func() { finishTraceSpan(span, err) }()
+	return validator.ValidateSnapshotSupport(ctx)
+}
+
 func (h *tracingHypervisor) Snapshot(ctx context.Context, destPath string) (err error) {
 	ctx, span := startTraceSpan(ctx, h.tracer, "hypervisor.snapshot",
 		h.spanAttrs(
@@ -271,6 +283,22 @@ func (h *tracingHypervisor) GetTargetGuestMemoryBytes(ctx context.Context) (_ in
 	return h.next.GetTargetGuestMemoryBytes(ctx)
 }
 
+func (h *tracingHypervisor) UpdateNetworkRateLimits(ctx context.Context, downloadBps, uploadBps int64) (err error) {
+	updater, ok := h.next.(NetworkRateLimitUpdater)
+	if !ok {
+		return ErrNotSupported
+	}
+	ctx, span := startTraceSpan(ctx, h.tracer, "hypervisor.update_network_rate_limits",
+		h.spanAttrs(
+			attribute.String("operation", "update_network_rate_limits"),
+			attribute.Int64("download_bps", downloadBps),
+			attribute.Int64("upload_bps", uploadBps),
+		)...,
+	)
+	defer func() { finishTraceSpan(span, err) }()
+	return updater.UpdateNetworkRateLimits(ctx, downloadBps, uploadBps)
+}
+
 func (s *tracingVMStarter) SocketName() string {
 	return s.next.SocketName()
 }
@@ -306,7 +334,7 @@ func (s *tracingVMStarter) StartVM(ctx context.Context, p *paths.Paths, version 
 	return pid, hv, err
 }
 
-func (s *tracingVMStarter) RestoreVM(ctx context.Context, p *paths.Paths, version string, socketPath string, snapshotPath string, opts RestoreOptions) (pid int, hv Hypervisor, err error) {
+func (s *tracingVMStarter) RestoreVM(ctx context.Context, p *paths.Paths, version string, socketPath string, snapshotPath string) (pid int, hv Hypervisor, err error) {
 	ctx, span := startTraceSpan(ctx, s.tracer, "hypervisor.restore_vm",
 		attribute.String("hypervisor", string(s.hvType)),
 		attribute.String("operation", "restore_vm"),
@@ -317,7 +345,7 @@ func (s *tracingVMStarter) RestoreVM(ctx context.Context, p *paths.Paths, versio
 		}
 		finishTraceSpan(span, err)
 	}()
-	pid, hv, err = s.next.RestoreVM(ctx, p, version, socketPath, snapshotPath, opts)
+	pid, hv, err = s.next.RestoreVM(ctx, p, version, socketPath, snapshotPath)
 	return pid, hv, err
 }
 

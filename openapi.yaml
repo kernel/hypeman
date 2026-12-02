@@ -211,8 +211,9 @@ components:
       properties:
         enabled:
           type: boolean
-          description: Whether automatic standby is enabled for this instance.
-          default: false
+          description: |
+            Whether automatic standby is enabled for this instance. A policy created
+            without it is disabled.
           example: true
         idle_timeout:
           type: string
@@ -526,10 +527,31 @@ components:
             OUTBOUND_OPENAI_KEY: new-rotated-key-456
         auto_standby:
           $ref: "#/components/schemas/AutoStandbyPolicy"
+          description: |
+            Fields to change on the auto-standby policy. Omitted fields keep their
+            current value, and an empty list clears that list. A disabled policy keeps
+            its idle timeout and ignore lists, so re-enabling it only needs `enabled: true`.
         health_check:
           $ref: "#/components/schemas/HealthCheck"
         restart_policy:
           $ref: "#/components/schemas/RestartPolicy"
+        network:
+          type: object
+          description: |
+            Network bandwidth limits to update. Omitted fields keep their current value,
+            and values must be greater than zero. Running, initializing and paused
+            instances are reshaped immediately; stopped and standby instances apply the
+            new limits on their next start or restore. Other states return 409, as does
+            an increase the host's network capacity can't admit.
+          properties:
+            bandwidth_download:
+              type: string
+              description: Download bandwidth limit (external→VM, e.g., "1Gbps", "125MB/s").
+              example: "1Gbps"
+            bandwidth_upload:
+              type: string
+              description: Upload bandwidth limit (VM→external, e.g., "1Gbps", "125MB/s").
+              example: "1Gbps"
         ttl:
           type: string
           description: Relative lifetime from when this update is committed, in Go duration format. Use "0s" to disable automatic expiration. Mutually exclusive with expires_at.
@@ -850,6 +872,19 @@ components:
         compression:
           description: Compression settings to use for this snapshot. Overrides instance and server defaults.
           $ref: "#/components/schemas/SnapshotCompressionConfig"
+
+    StopInstanceRequest:
+      type: object
+      properties:
+        force:
+          type: boolean
+          default: false
+          description: |
+            Power the VM off without asking the guest to shut down. Use when the
+            guest state will be discarded, for example before restoring a snapshot.
+            A forced stop of a macOS guest is never graceful, so it cannot be used
+            for a stopped snapshot or fork until the guest is booted and stopped
+            gracefully again.
 
     StandbyInstanceRequest:
       type: object
@@ -2989,7 +3024,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         409:
-          description: Invalid state or instance expiration deadline already passed
+          description: Invalid state, instance expiration deadline already passed, or insufficient network capacity
           content:
             application/json:
               schema:
@@ -3560,7 +3595,7 @@ paths:
   
   /instances/{id}/stop:
     post:
-      summary: Stop instance (graceful shutdown)
+      summary: Stop instance (graceful shutdown, or forced power-off)
       operationId: stopInstance
       security:
         - bearerAuth: []
@@ -3571,6 +3606,12 @@ paths:
           schema:
             type: string
           description: Instance ID or name
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StopInstanceRequest"
       responses:
         200:
           description: Instance stopped
@@ -3889,6 +3930,9 @@ paths:
         Places a hold that prevents the auto-standby controller from putting the
         instance into standby before `hold_until`, and cancels any queued
         auto-standby attempt.
+
+        A hold lasts the policy's `idle_timeout`, capped by the server's
+        `auto_standby.max_hold` setting (10s by default).
 
         Each hold replaces the instance's previous hold, so `hold_until` always
         reflects the most recent call. Holding again after the policy's
@@ -4683,6 +4727,25 @@ paths:
                 dockerfile:
                   type: string
                   description: Dockerfile content. Required if not included in the source tarball.
+                registry_credentials:
+                  type: string
+                  format: password
+                  maxLength: 65536
+                  writeOnly: true
+                  description: |
+                    JSON object mapping exact registry hosts (no scheme or path) to
+                    objects with required username/password strings and optional RFC3339
+                    expires_at. At most 16 registries; credentials
+                    cannot override Hypeman's local output registry. No CR/LF in values.
+                    Held in host memory for at most 30 minutes from submission, or the
+                    earliest expires_at, including queue time. Passed to the ephemeral
+                    builder's Docker auth config over vsock, never saved in host build
+                    metadata/config, and removed at build completion/cancellation.
+                    Requires an updated builder image. No automatic refresh or restart
+                    recovery: resubmit interrupted/expired builds with fresh credentials.
+                    Credentialed builds pull directly in BuildKit rather than populating
+                    the shared base-image mirror. Omit or use {} for existing behavior.
+                  example: '{"registry.example":{"username":"AWS","password":"<temporary-token>"}}'
                 base_image_digest:
                   type: string
                   description: Optional pinned base image digest

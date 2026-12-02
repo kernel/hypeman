@@ -20,12 +20,21 @@
 # Required - used to sign and verify API tokens
 jwt_secret: dev-secret-change-me
 
+# Optional - additional verification-only keys for JWT rotation. New tokens are
+# still signed with jwt_secret. Restart after changes; see docs/jwt-rotation.md.
+# jwt_verification_secrets:
+#   - "<previous-or-next-secret>"
+
 # Data directory - use macOS conventions
+# Stop guests and the API before moving the directory or repointing a symlink in its path.
 # Note: ~ is NOT expanded; use full path or let the install script fill this in
 data_dir: ~/Library/Application Support/hypeman
 
 # Server configuration
 port: "4973"
+
+# Native macOS guests are opt-in; this default retains Linux guests on VZ.
+macos_only: false
 
 # =============================================================================
 # Hypervisor Configuration (IMPORTANT FOR MACOS)
@@ -62,8 +71,12 @@ hypervisor:
 # - No TAP devices, user-created bridges, or iptables rules are needed
 # - The following settings are IGNORED on macOS because VZ owns the network:
 #   network.bridge_name, subnet_cidr, subnet_gateway, uplink_interface
+# - macOS guests do not use the shared NAT. Each gets its own vmnet network, a /29
+#   from network.macos_subnet_cidr, and keeps its address through stop and standby.
+#   Keep the pool clear of the shared NAT subnet and of networks the host uses.
 network:
   dns_server: 8.8.8.8
+  macos_subnet_cidr: 192.168.128.0/20
 
 # =============================================================================
 # Logging
@@ -127,6 +140,8 @@ build:
   docker_socket: /var/run/docker.sock
   max_concurrent_source_builds: 2
   timeout: 600
+  # retention: 2h  # keep finished builds this long (GC may lag by up to 10m)
+  #                # sources are deleted when a build finishes
 
 # =============================================================================
 # Resource Limits (same as Linux)

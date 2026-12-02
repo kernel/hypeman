@@ -1,7 +1,9 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +12,8 @@ import (
 	"time"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/go-viper/mapstructure/v2"
+	"github.com/kernel/hypeman/lib/accesstoken"
 	"github.com/kernel/hypeman/lib/snapshot"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/env"
@@ -67,6 +71,8 @@ type NetworkConfig struct {
 	DNSServer               string `koanf:"dns_server"`
 	UploadBurstMultiplier   int    `koanf:"upload_burst_multiplier"`
 	DownloadBurstMultiplier int    `koanf:"download_burst_multiplier"`
+	// MacOSSubnetCIDR is the pool macOS guest networks come from: one /29 per guest.
+	MacOSSubnetCIDR string `koanf:"macos_subnet_cidr"`
 }
 
 // CaddyConfig holds Caddy reverse-proxy / ingress settings.
@@ -83,6 +89,9 @@ type ACMEConfig struct {
 	Email                 string `koanf:"email"`
 	DNSProvider           string `koanf:"dns_provider"`
 	CA                    string `koanf:"ca"`
+	FallbackCA            string `koanf:"fallback_ca"`
+	FallbackEABKeyID      string `koanf:"fallback_eab_key_id"`
+	FallbackEABMACKey     string `koanf:"fallback_eab_mac_key"`
 	DNSPropagationTimeout string `koanf:"dns_propagation_timeout"`
 	DNSResolvers          string `koanf:"dns_resolvers"`
 	AllowedDomains        string `koanf:"allowed_domains"`
@@ -93,6 +102,7 @@ type ACMEConfig struct {
 type APIConfig struct {
 	Hostname     string `koanf:"hostname"`
 	TLS          bool   `koanf:"tls"`
+	ListenPorts  []int  `koanf:"listen_ports"`
 	RedirectHTTP bool   `koanf:"redirect_http"`
 }
 
@@ -146,11 +156,13 @@ type ImagesConfig struct {
 
 // BuildConfig holds source-to-image build system settings.
 type BuildConfig struct {
-	MaxConcurrentSourceBuilds int    `koanf:"max_concurrent_source_builds"`
-	BuilderImage              string `koanf:"builder_image"`
-	Timeout                   int    `koanf:"timeout"`
-	SecretsDir                string `koanf:"secrets_dir"`
-	DockerSocket              string `koanf:"docker_socket"`
+	MaxConcurrentSourceBuilds int           `koanf:"max_concurrent_source_builds"`
+	BuilderImage              string        `koanf:"builder_image"`
+	Timeout                   int           `koanf:"timeout"`
+	SecretsDir                string        `koanf:"secrets_dir"`
+	DockerSocket              string        `koanf:"docker_socket"`
+	Retention                 string        `koanf:"retention"` // how long finished builds are kept
+	RetentionDuration         time.Duration `koanf:"-"`         // parsed by Validate
 }
 
 // BuildersConfig holds builder resource settings.
@@ -172,6 +184,10 @@ type AutoStandbyConfig struct {
 	// MaxConcurrent caps how many auto-standby operations (VM pause + memory
 	// snapshot write) run at once per host.
 	MaxConcurrent int `koanf:"max_concurrent"`
+	// MaxHold caps how long an auto-standby hold lasts. A hold only needs to
+	// cover connection setup, not the instance's whole idle timeout.
+	MaxHold         string        `koanf:"max_hold"`
+	MaxHoldDuration time.Duration `koanf:"-"` // parsed by Validate
 }
 
 // RegistryConfig holds OCI registry settings.
@@ -211,26 +227,23 @@ type CapacityConfig struct {
 
 // HypervisorConfig holds hypervisor settings.
 type HypervisorConfig struct {
-	Default                          string                          `koanf:"default"`
-	CloudHypervisorDefaultVersion    string                          `koanf:"cloud_hypervisor_default_version"`
-	FirecrackerBinaryPath            string                          `koanf:"firecracker_binary_path"`
-	FirecrackerSnapshotMemoryBackend string                          `koanf:"firecracker_snapshot_memory_backend"`
-	FirecrackerUFFDCacheMaxBytes     string                          `koanf:"firecracker_uffd_cache_max_bytes"`
-	FirecrackerMaxConcurrentRestores int                             `koanf:"firecracker_max_concurrent_restores"`
-	FirecrackerUFFDGraduation        FirecrackerUFFDGraduationConfig `koanf:"firecracker_uffd_graduation"`
-	Memory                           HypervisorMemoryConfig          `koanf:"memory"`
+	Default                          string                  `koanf:"default"`
+	CloudHypervisorDefaultVersion    string                  `koanf:"cloud_hypervisor_default_version"`
+	FirecrackerBinaryPath            string                  `koanf:"firecracker_binary_path"`
+	FirecrackerMaxConcurrentRestores int                     `koanf:"firecracker_max_concurrent_restores"`
+	FirecrackerJailer                FirecrackerJailerConfig `koanf:"firecracker_jailer"`
+	Memory                           HypervisorMemoryConfig  `koanf:"memory"`
 }
 
-// FirecrackerUFFDGraduationConfig controls the background controller that
-// detaches running UFFD-backed VMs from their snapshot memory pager once they
-// have soaked, so long-lived VMs stop depending on a pager and old pager
-// versions retire. Disabled by default and only active on the uffd backend.
-type FirecrackerUFFDGraduationConfig struct {
-	Enabled           bool   `koanf:"enabled"`
-	MinSessionAge     string `koanf:"min_session_age"`
-	MaxConcurrent     int    `koanf:"max_concurrent"`
-	ScanInterval      string `koanf:"scan_interval"`
-	CompletionTimeout string `koanf:"completion_timeout"`
+// FirecrackerJailerConfig runs firecracker VMs under the firecracker jailer as a
+// dedicated uid/gid. Off by default.
+type FirecrackerJailerConfig struct {
+	Enabled bool `koanf:"enabled"`
+	// BinaryPath overrides the jailer embedded with each firecracker version.
+	// Required when firecracker_binary_path is set.
+	BinaryPath string `koanf:"binary_path"`
+	UID        int    `koanf:"uid"`
+	GID        int    `koanf:"gid"`
 }
 
 // HypervisorMemoryConfig holds guest memory management settings.
@@ -283,6 +296,17 @@ type Config struct {
 	Version       string `koanf:"version"`
 	MacOSOnly     bool   `koanf:"macos_only"` // Experimental: omit Linux boot downloads and reject Linux creates.
 
+	// JwtVerificationSecrets accepts additional keys without using them to sign tokens.
+	JwtVerificationSecrets []string `koanf:"jwt_verification_secrets"`
+
+	// RevokedTokenHashes lists hex SHA-256 digests of API tokens to reject
+	// even though they are signed with JwtSecret and not yet expired.
+	RevokedTokenHashes []string `koanf:"revoked_token_hashes"`
+
+	// OAuth names the authorization servers whose access tokens are accepted
+	// as API tokens, and the audiences those tokens must be issued for.
+	OAuth accesstoken.Config `koanf:"oauth"`
+
 	Network          NetworkConfig          `koanf:"network"`
 	Caddy            CaddyConfig            `koanf:"caddy"`
 	ACME             ACMEConfig             `koanf:"acme"`
@@ -309,8 +333,12 @@ type Config struct {
 func GetDefaultConfigPaths() []string {
 	home, _ := os.UserHomeDir()
 	if runtime.GOOS == "darwin" {
+		// /etc/hypeman is where a system install keeps the config. Tools run
+		// without HOME (metro-api starts hypeman-token with an empty
+		// environment) only find it there.
 		return []string{
 			filepath.Join(home, ".config", "hypeman", "config.yaml"),
+			"/etc/hypeman/config.yaml",
 		}
 	}
 	// Linux: check /etc first, then user config
@@ -337,6 +365,7 @@ func defaultConfig() *Config {
 			DNSServer:               "1.1.1.1",
 			UploadBurstMultiplier:   4,
 			DownloadBurstMultiplier: 4,
+			MacOSSubnetCIDR:         "192.168.128.0/20",
 		},
 
 		Caddy: CaddyConfig{
@@ -351,6 +380,9 @@ func defaultConfig() *Config {
 			Email:                 "",
 			DNSProvider:           "",
 			CA:                    "",
+			FallbackCA:            "",
+			FallbackEABKeyID:      "",
+			FallbackEABMACKey:     "",
 			DNSPropagationTimeout: "",
 			DNSResolvers:          "",
 			AllowedDomains:        "",
@@ -407,6 +439,7 @@ func defaultConfig() *Config {
 			Timeout:                   600,
 			SecretsDir:                "",
 			DockerSocket:              "/var/run/docker.sock",
+			Retention:                 "2h",
 		},
 
 		Builders: BuildersConfig{
@@ -422,6 +455,7 @@ func defaultConfig() *Config {
 
 		AutoStandby: AutoStandbyConfig{
 			MaxConcurrent: 16,
+			MaxHold:       "10s",
 		},
 
 		Registry: RegistryConfig{
@@ -459,16 +493,7 @@ func defaultConfig() *Config {
 			Default:                          "firecracker",
 			CloudHypervisorDefaultVersion:    "",
 			FirecrackerBinaryPath:            "",
-			FirecrackerSnapshotMemoryBackend: "file",
-			FirecrackerUFFDCacheMaxBytes:     "4294967296",
 			FirecrackerMaxConcurrentRestores: 32,
-			FirecrackerUFFDGraduation: FirecrackerUFFDGraduationConfig{
-				Enabled:           false,
-				MinSessionAge:     "10m",
-				MaxConcurrent:     1,
-				ScanInterval:      "1m",
-				CompletionTimeout: "10m",
-			},
 			Memory: HypervisorMemoryConfig{
 				Enabled:            false,
 				KernelPageInitMode: "hardened",
@@ -548,9 +573,18 @@ func Load(configPath string) (*Config, error) {
 	// The "__" delimiter maps double-underscore in env var names to nested
 	// koanf key separators: CADDY__LISTEN_ADDRESS → caddy.listen_address.
 	// Single underscores are preserved: JWT_SECRET → jwt_secret (top-level).
+	var verificationSecrets []string
+	if value := os.Getenv("JWT_VERIFICATION_SECRETS"); value != "" {
+		if err := json.Unmarshal([]byte(value), &verificationSecrets); err != nil || verificationSecrets == nil {
+			return nil, fmt.Errorf("JWT_VERIFICATION_SECRETS must be a JSON array of strings")
+		}
+	}
 	envProvider := env.ProviderWithValue("", "__", func(key string, value string) (string, interface{}) {
 		if value == "" {
 			return "", nil
+		}
+		if key == "JWT_VERIFICATION_SECRETS" {
+			return "jwt_verification_secrets", verificationSecrets
 		}
 		return strings.ToLower(key), value
 	})
@@ -561,17 +595,32 @@ func Load(configPath string) (*Config, error) {
 	if err := k.Unmarshal("", &cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
+	// Decode the oauth block again, rejecting unknown keys: a misspelled key
+	// would otherwise be dropped and leave the block meaning something else.
+	cfg.OAuth = accesstoken.Config{}
+	if err := k.UnmarshalWithConf("oauth", &cfg.OAuth, koanf.UnmarshalConf{DecoderConfig: &mapstructure.DecoderConfig{
+		TagName:          "koanf",
+		WeaklyTypedInput: true,
+		ErrorUnused:      true,
+		Result:           &cfg.OAuth,
+	}}); err != nil {
+		return nil, fmt.Errorf("invalid oauth config: %w", err)
+	}
 	cfg.expandPathFields()
 
 	return &cfg, nil
 }
 
 func (c *Config) expandPathFields() {
-	c.DataDir = expandHomePath(c.DataDir)
+	if c.DataDir != "" {
+		// Direct lookups of data_dir must agree with filepath.Join's handling of "..".
+		c.DataDir = filepath.Clean(expandHomePath(c.DataDir))
+	}
 	c.Build.SecretsDir = expandHomePath(c.Build.SecretsDir)
 	c.Build.DockerSocket = expandHomePath(c.Build.DockerSocket)
 	c.Registry.CACertFile = expandHomePath(c.Registry.CACertFile)
 	c.Hypervisor.FirecrackerBinaryPath = expandHomePath(c.Hypervisor.FirecrackerBinaryPath)
+	c.Hypervisor.FirecrackerJailer.BinaryPath = expandHomePath(c.Hypervisor.FirecrackerJailer.BinaryPath)
 }
 
 func expandHomePath(path string) string {
@@ -590,11 +639,36 @@ func expandHomePath(path string) string {
 // Validate checks configuration values for correctness.
 // Returns an error if any configuration value is invalid.
 func (c *Config) Validate() error {
+	if c.DataDir == "" {
+		return fmt.Errorf("data_dir must not be empty")
+	}
+	for i, secret := range c.JwtVerificationSecrets {
+		if secret == "" {
+			return fmt.Errorf("jwt_verification_secrets entry %d must not be empty", i)
+		}
+	}
+	if _, err := accesstoken.New(c.OAuth, nil, nil); err != nil {
+		return err
+	}
 	if c.MacOSOnly && (runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || c.Hypervisor.Default != "vz") {
 		return fmt.Errorf("macos_only requires vz on Apple silicon")
 	}
+	if pool, err := netip.ParsePrefix(c.Network.MacOSSubnetCIDR); err != nil || !pool.Addr().Is4() || pool.Bits() < 8 || pool.Bits() > 29 {
+		return fmt.Errorf("network.macos_subnet_cidr must be an IPv4 prefix from /8 to /29, got %q", c.Network.MacOSSubnetCIDR)
+	} else if linux, err := netip.ParsePrefix(c.Network.SubnetCIDR); err == nil && linux.Overlaps(pool) {
+		return fmt.Errorf("network.macos_subnet_cidr %s overlaps network.subnet_cidr %s", pool, linux)
+	}
+	if err := c.validateAPIListenPorts(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(c.Metrics.ListenAddress) == "" {
 		return fmt.Errorf("metrics.listen_address must not be empty")
+	}
+	if (c.ACME.FallbackEABKeyID == "") != (c.ACME.FallbackEABMACKey == "") {
+		return fmt.Errorf("acme.fallback_eab_key_id and acme.fallback_eab_mac_key must be set together")
+	}
+	if c.ACME.FallbackEABKeyID != "" && c.ACME.FallbackCA == "" {
+		return fmt.Errorf("acme.fallback_eab_key_id requires acme.fallback_ca")
 	}
 	if c.Metrics.Port < 1 || c.Metrics.Port > 65535 {
 		return fmt.Errorf("metrics.port must be between 1 and 65535, got %d", c.Metrics.Port)
@@ -670,6 +744,14 @@ func (c *Config) Validate() error {
 	if c.Build.Timeout <= 0 {
 		return fmt.Errorf("build.timeout must be positive, got %d", c.Build.Timeout)
 	}
+	retention, err := time.ParseDuration(c.Build.Retention)
+	if err != nil {
+		return fmt.Errorf("build.retention must be a valid duration, got %q: %w", c.Build.Retention, err)
+	}
+	if retention <= 0 {
+		return fmt.Errorf("build.retention must be positive, got %q", c.Build.Retention)
+	}
+	c.Build.RetentionDuration = retention
 	if c.Builders.MaxCount < 0 {
 		return fmt.Errorf("builders.max_count must be >= 0, got %d", c.Builders.MaxCount)
 	}
@@ -696,12 +778,28 @@ func (c *Config) Validate() error {
 	if c.Hypervisor.FirecrackerMaxConcurrentRestores < 0 {
 		return fmt.Errorf("hypervisor.firecracker_max_concurrent_restores must be >= 0, got %d", c.Hypervisor.FirecrackerMaxConcurrentRestores)
 	}
+	if jc := c.Hypervisor.FirecrackerJailer; jc.Enabled {
+		if jc.BinaryPath == "" && c.Hypervisor.FirecrackerBinaryPath != "" {
+			return fmt.Errorf("hypervisor.firecracker_jailer.binary_path is required when hypervisor.firecracker_binary_path is set")
+		}
+		if jc.UID <= 0 || jc.GID <= 0 {
+			return fmt.Errorf("hypervisor.firecracker_jailer.uid and gid must be > 0 when the jailer is enabled, got uid=%d gid=%d", jc.UID, jc.GID)
+		}
+	}
 	if c.Instances.LifecycleEventBufferSize <= 0 {
 		return fmt.Errorf("instances.lifecycle_event_buffer_size must be positive, got %d", c.Instances.LifecycleEventBufferSize)
 	}
 	if c.AutoStandby.MaxConcurrent <= 0 {
 		return fmt.Errorf("auto_standby.max_concurrent must be positive, got %d", c.AutoStandby.MaxConcurrent)
 	}
+	maxHold, err := time.ParseDuration(c.AutoStandby.MaxHold)
+	if err != nil {
+		return fmt.Errorf("auto_standby.max_hold must be a valid duration, got %q: %w", c.AutoStandby.MaxHold, err)
+	}
+	if maxHold <= 0 {
+		return fmt.Errorf("auto_standby.max_hold must be positive, got %q", c.AutoStandby.MaxHold)
+	}
+	c.AutoStandby.MaxHoldDuration = maxHold
 	if err := validateDuration("images.auto_delete.unused_for", c.Images.AutoDelete.UnusedFor); err != nil {
 		return err
 	}
@@ -747,22 +845,6 @@ func (c *Config) Validate() error {
 	}
 	if c.Hypervisor.Memory.KernelPageInitMode != "performance" && c.Hypervisor.Memory.KernelPageInitMode != "hardened" {
 		return fmt.Errorf("hypervisor.memory.kernel_page_init_mode must be one of {performance,hardened}, got %q", c.Hypervisor.Memory.KernelPageInitMode)
-	}
-	backend := strings.ToLower(strings.TrimSpace(c.Hypervisor.FirecrackerSnapshotMemoryBackend))
-	if backend == "" {
-		backend = "file"
-	}
-	switch backend {
-	case "file", "uffd":
-		c.Hypervisor.FirecrackerSnapshotMemoryBackend = backend
-	default:
-		return fmt.Errorf("hypervisor.firecracker_snapshot_memory_backend must be one of {file,uffd}, got %q", c.Hypervisor.FirecrackerSnapshotMemoryBackend)
-	}
-	if err := validateByteSize("hypervisor.firecracker_uffd_cache_max_bytes", c.Hypervisor.FirecrackerUFFDCacheMaxBytes); err != nil {
-		return err
-	}
-	if err := c.validateFirecrackerUFFDGraduation(); err != nil {
-		return err
 	}
 	if err := validateDuration("hypervisor.memory.active_ballooning.poll_interval", c.Hypervisor.Memory.ActiveBallooning.PollInterval); err != nil {
 		return err
@@ -812,26 +894,6 @@ func validateDuration(field string, value string) error {
 	}
 	if _, err := time.ParseDuration(value); err != nil {
 		return fmt.Errorf("%s must be a valid duration, got %q: %w", field, value, err)
-	}
-	return nil
-}
-
-func (c *Config) validateFirecrackerUFFDGraduation() error {
-	g := c.Hypervisor.FirecrackerUFFDGraduation
-	if !g.Enabled {
-		return nil
-	}
-	for field, value := range map[string]string{
-		"hypervisor.firecracker_uffd_graduation.min_session_age":    g.MinSessionAge,
-		"hypervisor.firecracker_uffd_graduation.scan_interval":      g.ScanInterval,
-		"hypervisor.firecracker_uffd_graduation.completion_timeout": g.CompletionTimeout,
-	} {
-		if err := validateDuration(field, value); err != nil {
-			return err
-		}
-	}
-	if g.MaxConcurrent < 0 {
-		return fmt.Errorf("hypervisor.firecracker_uffd_graduation.max_concurrent must not be negative")
 	}
 	return nil
 }
