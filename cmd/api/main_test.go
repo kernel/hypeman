@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,12 +12,14 @@ import (
 	"github.com/getkin/kin-openapi/openapi3filter"
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/kernel/hypeman/lib/jwtauth"
 	mw "github.com/kernel/hypeman/lib/middleware"
 	"github.com/kernel/hypeman/lib/oapi"
 	nethttpmiddleware "github.com/oapi-codegen/nethttp-middleware"
 	"github.com/oapi-codegen/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/metric/noop"
 )
 
 const testJWTSecret = "test-secret-key"
@@ -57,6 +60,8 @@ func generateValidJWT(userID string) (string, error) {
 }
 
 func setupTestRouter(t *testing.T) http.Handler {
+	verifier, err := jwtauth.NewVerifier(testJWTSecret, nil, noop.NewMeterProvider().Meter("test"))
+	require.NoError(t, err)
 	spec, err := oapi.GetSwagger()
 	require.NoError(t, err)
 	spec.Servers = nil
@@ -64,7 +69,7 @@ func setupTestRouter(t *testing.T) http.Handler {
 	r := chi.NewRouter()
 	r.Use(nethttpmiddleware.OapiRequestValidatorWithOptions(spec, &nethttpmiddleware.Options{
 		Options: openapi3filter.Options{
-			AuthenticationFunc: mw.OapiAuthenticationFunc(testJWTSecret),
+			AuthenticationFunc: mw.OapiAuthenticationFunc(verifier, nil),
 		},
 		ErrorHandler: mw.OapiErrorHandler,
 	}))
@@ -73,6 +78,10 @@ func setupTestRouter(t *testing.T) http.Handler {
 	r.Post("/images", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		w.Write([]byte(`{"id":"test"}`))
+	})
+	// Echoes the body as the validator passes it on, including any defaults it filled in.
+	r.Patch("/instances/{id}", func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(w, r.Body)
 	})
 
 	return r
@@ -120,6 +129,25 @@ func TestMiddleware_ValidJWT(t *testing.T) {
 	router.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusCreated, w.Code)
+}
+
+// The validator fills schema defaults into request bodies. An auto_standby
+// update must not get one for enabled, or setting only idle_timeout would
+// disable the policy.
+func TestMiddleware_UpdateAutoStandbyKeepsOmittedFields(t *testing.T) {
+	router := setupTestRouter(t)
+	token, err := generateValidJWT("user-123")
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPatch, "/instances/inst-1", bytes.NewBufferString(`{"auto_standby":{"idle_timeout":"45s"}}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.JSONEq(t, `{"auto_standby":{"idle_timeout":"45s"}}`, w.Body.String())
 }
 
 func TestOapiRuntimeBindStyledParameter_URLDecoding(t *testing.T) {

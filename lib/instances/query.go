@@ -3,6 +3,7 @@ package instances
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -75,6 +76,9 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 
 	// 1. Check if socket exists
 	if _, err := os.Stat(stored.SocketPath); err != nil {
+		if stored.MacOS != nil {
+			return m.macOSStateWithoutShim(stored)
+		}
 		// No socket - check for snapshot to distinguish Stopped vs Standby
 		m.invalidateCachedHypervisorState(stored.Id)
 		if m.hasSnapshot(stored.DataDir) {
@@ -82,15 +86,6 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 		}
 		return stateResult{State: StateStopped}
 	}
-	if err := m.checkFirecrackerUFFDSessionHealth(ctx, stored); err != nil {
-		errMsg := err.Error()
-		log.WarnContext(ctx, "firecracker uffd session is unhealthy",
-			"instance_id", stored.Id,
-			"error", err,
-		)
-		return stateResult{State: StateUnknown, Error: &errMsg}
-	}
-
 	// 2. Socket exists - resolve hypervisor state, preferring the in-memory
 	// cache (populated by lifecycle events and prior queries) and falling
 	// back to a time-bounded /vm.info call.
@@ -101,6 +96,9 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 	} else {
 		span.SetAttributes(attribute.Bool("hypervisor_state.cache_hit", false))
 		hv, err := m.getHypervisor(stored.SocketPath, stored.HypervisorType)
+		if macOSShimGone(stored, err) {
+			return m.macOSStateWithoutShim(stored)
+		}
 		if err != nil {
 			// Failed to create client - this is unexpected if socket exists
 			errMsg := fmt.Sprintf("failed to create hypervisor client: %v", err)
@@ -115,6 +113,9 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 		queryCtx, cancel := context.WithTimeout(ctx, getVMInfoTimeout)
 		info, err := hv.GetVMInfo(queryCtx)
 		cancel()
+		if macOSShimGone(stored, err) {
+			return m.macOSStateWithoutShim(stored)
+		}
 		if err != nil {
 			// Socket exists but hypervisor query failed or timed out. The API
 			// socket serializes requests, so a snapshot in flight will trip
@@ -218,17 +219,13 @@ func (m *manager) updateCachedHypervisorStateFromInstance(inst *Instance) {
 	}
 }
 
+// deriveRunningState maps the boot markers to Running or Initializing, by the same
+// rule as the phase tracker.
 func deriveRunningState(stored *StoredMetadata) State {
-	if stored.ProgramStartedAt == nil {
-		return StateInitializing
-	}
-	if stored.SkipGuestAgent {
+	if phase, _ := runningPhaseFromMarkers(stored); phase == phasetracking.PhaseRunning {
 		return StateRunning
 	}
-	if stored.GuestAgentReadyAt == nil {
-		return StateInitializing
-	}
-	return StateRunning
+	return StateInitializing
 }
 
 // runningPhaseFromMarkers returns PhaseRunning with the wall-clock timestamp at
@@ -237,8 +234,11 @@ func deriveRunningState(stored *StoredMetadata) State {
 // PhaseInitializing and the zero time. The returned transition time is the
 // later of ProgramStartedAt / GuestAgentReadyAt (or ProgramStartedAt alone
 // when the guest agent is skipped), which is the moment the guest actually
-// became Running per deriveRunningState's rule.
+// became Running. deriveRunningState follows the same rule.
 func runningPhaseFromMarkers(stored *StoredMetadata) (phasetracking.Phase, time.Time) {
+	if stored.MacOS != nil {
+		return macOSRunningPhase(stored)
+	}
 	if stored.ProgramStartedAt == nil {
 		return phasetracking.PhaseInitializing, time.Time{}
 	}
@@ -289,8 +289,8 @@ func advancePhaseIfRunning(stored *StoredMetadata) {
 // services do not need to forward stdout/stderr to the serial console.
 // Returns true when at least one missing marker was found and populated.
 func (m *manager) hydrateBootMarkersFromLogs(ctx context.Context, stored *StoredMetadata) bool {
-	needProgram := stored.ProgramStartedAt == nil
-	needAgent := !stored.SkipGuestAgent && stored.GuestAgentReadyAt == nil
+	needProgram := !programMarkerSettled(stored)
+	needAgent := stored.GuestAgentEnabled() && stored.GuestAgentReadyAt == nil
 	if !needProgram && !needAgent {
 		m.clearBootMarkerRescan(stored.Id)
 		return false
@@ -314,7 +314,7 @@ func (m *manager) hydrateBootMarkersFromLogs(ctx context.Context, stored *Stored
 		stored.GuestAgentReadyAt = guestAgentReadyAt
 		hydrated = true
 	}
-	if needAgent && stored.GuestAgentReadyAt == nil && stored.ProgramStartedAt != nil && m.hydrateGuestAgentReadyFromProbe(ctx, stored) {
+	if needAgent && stored.GuestAgentReadyAt == nil && programMarkerSettled(stored) && m.hydrateGuestAgentReadyFromProbe(ctx, stored) {
 		hydrated = true
 	}
 	if hydrated {
@@ -417,7 +417,7 @@ func (m *manager) nowUTC() time.Time {
 }
 
 func (m *manager) hydrateGuestAgentReadyFromProbe(ctx context.Context, stored *StoredMetadata) bool {
-	if stored == nil || stored.SkipGuestAgent || stored.GuestAgentReadyAt != nil {
+	if stored == nil || !stored.GuestAgentEnabled() || stored.GuestAgentReadyAt != nil {
 		return false
 	}
 	probe := m.guestAgentReadyProbe
@@ -427,13 +427,22 @@ func (m *manager) hydrateGuestAgentReadyFromProbe(ctx context.Context, stored *S
 	if !probe(ctx, stored) {
 		return false
 	}
+	if stored.MacOS != nil {
+		info, err := m.macOSGuestAgentInfo(ctx, stored)
+		if err != nil {
+			m.macOSAgentNotReady.Store(stored.Id, err.Error())
+			return false
+		}
+		m.macOSAgentNotReady.Delete(stored.Id)
+		stored.GuestAgent = info
+	}
 	readyAt := m.nowUTC()
 	stored.GuestAgentReadyAt = &readyAt
 	return true
 }
 
 func probeGuestAgentReady(ctx context.Context, stored *StoredMetadata) bool {
-	if stored == nil || stored.SkipGuestAgent {
+	if stored == nil || !stored.GuestAgentEnabled() {
 		return false
 	}
 	dialer, err := hypervisor.NewVsockDialer(stored.HypervisorType, stored.VsockSocket, stored.VsockCID)
@@ -444,8 +453,8 @@ func probeGuestAgentReady(ctx context.Context, stored *StoredMetadata) bool {
 	probeCtx, cancel := context.WithTimeout(ctx, guestAgentReadyProbeTimeout)
 	defer cancel()
 
-	exit, err := guest.ExecIntoInstance(probeCtx, dialer, guest.ExecOptions{
-		Command:      []string{"/bin/true"},
+	exit, err := guest.ProbeExec(probeCtx, dialer, guest.ExecOptions{
+		Command:      []string{guestAgentReadyExecutable(stored)},
 		Timeout:      int32(guestAgentReadyProbeTimeout / time.Second),
 		WaitForAgent: guestAgentReadyProbeWait,
 	})
@@ -636,8 +645,8 @@ func (m *manager) persistBootMarkers(ctx context.Context, id string) {
 		return
 	}
 
-	needProgram := meta.ProgramStartedAt == nil
-	needAgent := !meta.SkipGuestAgent && meta.GuestAgentReadyAt == nil
+	needProgram := !programMarkerSettled(&meta.StoredMetadata)
+	needAgent := meta.GuestAgentEnabled() && meta.GuestAgentReadyAt == nil
 	if !needProgram && !needAgent {
 		return
 	}
@@ -652,7 +661,7 @@ func (m *manager) persistBootMarkers(ctx context.Context, id string) {
 		meta.GuestAgentReadyAt = guestAgentReadyAt
 		updated = true
 	}
-	if needAgent && meta.GuestAgentReadyAt == nil && meta.ProgramStartedAt != nil && m.hydrateGuestAgentReadyFromProbe(ctx, &meta.StoredMetadata) {
+	if needAgent && meta.GuestAgentReadyAt == nil && programMarkerSettled(&meta.StoredMetadata) && m.hydrateGuestAgentReadyFromProbe(ctx, &meta.StoredMetadata) {
 		updated = true
 	}
 	if !updated {
@@ -784,14 +793,20 @@ func parseSentinelTimestamp(line, sentinelPrefix string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// listInstances returns all instances, skipping metadata files that cannot be loaded.
+// listInstances returns all instances. An instance whose metadata exists but
+// cannot be read or parsed is reported in StateUnknown with the load error, so
+// a corrupt metadata.json never hides a guest directory from operators.
 func (m *manager) listInstances(ctx context.Context) ([]Instance, error) {
 	ctx, span := m.tracerOrDefault().Start(ctx, "instances.list_metadata")
-	defer span.End()
+	var timings metadataScanTimings
+	defer func() {
+		span.SetAttributes(timings.attributes()...)
+		span.End()
+	}()
 	log := logger.FromContext(ctx)
 	log.DebugContext(ctx, "listing all instances")
 
-	files, err := m.listMetadataFiles()
+	files, _, err := m.walkMetadataFiles(&timings)
 	if err != nil {
 		log.ErrorContext(ctx, "failed to list metadata files", "error", err)
 		return nil, err
@@ -807,15 +822,22 @@ func (m *manager) listInstances(ctx context.Context) ([]Instance, error) {
 		hydrateCtx, hydrateSpan := m.tracerOrDefault().Start(ctx, "instances.list_metadata.hydrate_one",
 			traceWithInstanceID(id),
 		)
-		meta, err := m.loadMetadata(id)
+		meta, err := m.loadMetadataTimed(id, &timings)
+		if errors.Is(err, ErrNotFound) {
+			// Deleted between the directory walk and the read.
+			hydrateSpan.End()
+			continue
+		}
 		if err != nil {
-			// Skip instances with invalid metadata
-			log.WarnContext(hydrateCtx, "skipping instance with invalid metadata", "instance_id", id, "error", err)
+			log.WarnContext(hydrateCtx, "instance metadata unreadable, reporting as unknown", "instance_id", id, "error", err)
+			result = append(result, m.unknownInstance(id, err))
 			hydrateSpan.End()
 			continue
 		}
 
+		hydrateStart := time.Now()
 		inst := m.toInstance(hydrateCtx, meta)
+		timings.lap(metadataScanStepHydrate, id, hydrateStart)
 		result = append(result, inst)
 		hydrateSpan.End()
 	}
@@ -825,13 +847,32 @@ func (m *manager) listInstances(ctx context.Context) ([]Instance, error) {
 	return result, nil
 }
 
+// unknownInstance builds the placeholder returned for a guest directory whose
+// metadata cannot be loaded. It bypasses toInstance because deriveState on
+// empty metadata would report Stopped, not Unknown.
+func (m *manager) unknownInstance(id string, loadErr error) Instance {
+	msg := loadErr.Error()
+	return Instance{
+		StoredMetadata: StoredMetadata{
+			Id:      id,
+			DataDir: m.paths.InstanceDir(id),
+		},
+		State:      StateUnknown,
+		StateError: &msg,
+	}
+}
+
 func (m *manager) findInstanceMetadataByExactName(ctx context.Context, name string) (*metadata, error) {
 	ctx, span := m.tracerOrDefault().Start(ctx, "instances.metadata.find_exact_name",
 		trace.WithAttributes(attribute.String("operation", "find_exact_name")),
 	)
-	defer span.End()
+	var timings metadataScanTimings
+	defer func() {
+		span.SetAttributes(timings.attributes()...)
+		span.End()
+	}()
 
-	files, err := m.listMetadataFiles()
+	files, _, err := m.walkMetadataFiles(&timings)
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
@@ -842,7 +883,7 @@ func (m *manager) findInstanceMetadataByExactName(ctx context.Context, name stri
 	for _, file := range files {
 		id := filepath.Base(filepath.Dir(file))
 		scanned++
-		meta, err := m.loadMetadata(id)
+		meta, err := m.loadMetadataTimed(id, &timings)
 		if err != nil {
 			continue
 		}
@@ -861,11 +902,22 @@ func (m *manager) findInstanceMetadataByExactName(ctx context.Context, name stri
 	return nil, ErrNotFound
 }
 
-func (m *manager) findInstanceMetadataByNameOrIDPrefix(idOrName string, minPrefixLength int) (*metadata, error) {
-	files, err := m.listMetadataFiles()
+func (m *manager) findInstanceMetadataByNameOrIDPrefix(ctx context.Context, idOrName string, minPrefixLength int) (*metadata, error) {
+	_, span := m.tracerOrDefault().Start(ctx, "instances.metadata.find_name_or_id_prefix",
+		trace.WithAttributes(attribute.String("operation", "find_name_or_id_prefix")),
+	)
+	var timings metadataScanTimings
+	defer func() {
+		span.SetAttributes(timings.attributes()...)
+		span.End()
+	}()
+
+	files, _, err := m.walkMetadataFiles(&timings)
 	if err != nil {
+		span.RecordError(err)
 		return nil, err
 	}
+	span.SetAttributes(attribute.Int("metadata_files", len(files)))
 	if minPrefixLength < 1 {
 		minPrefixLength = 1
 	}
@@ -877,7 +929,7 @@ func (m *manager) findInstanceMetadataByNameOrIDPrefix(idOrName string, minPrefi
 
 	for _, file := range files {
 		id := filepath.Base(filepath.Dir(file))
-		meta, err := m.loadMetadata(id)
+		meta, err := m.loadMetadataTimed(id, &timings)
 		if err != nil {
 			continue
 		}

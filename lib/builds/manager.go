@@ -5,6 +5,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -16,12 +17,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/v1/empty"
-	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/kernel/hypeman/lib/builders"
+	"github.com/kernel/hypeman/lib/builds/registryauth"
 	"github.com/kernel/hypeman/lib/images"
 	"github.com/kernel/hypeman/lib/instances"
+	"github.com/kernel/hypeman/lib/ocicache"
 	"github.com/kernel/hypeman/lib/paths"
 	"github.com/kernel/hypeman/lib/tags"
 	"github.com/kernel/hypeman/lib/volumes"
@@ -114,6 +115,10 @@ type Config struct {
 
 	// DockerSocket is the path to the Docker socket for building the builder image
 	DockerSocket string
+
+	// Retention is how long a finished build's metadata and logs are kept.
+	// Its source is deleted as soon as the build finishes.
+	Retention time.Duration
 }
 
 // DefaultConfig returns the default build manager configuration
@@ -122,6 +127,7 @@ func DefaultConfig() Config {
 		MaxConcurrentBuilds: 2,
 		RegistryURL:         "localhost:4973",
 		DefaultTimeout:      600, // 10 minutes
+		Retention:           2 * time.Hour,
 	}
 }
 
@@ -138,6 +144,9 @@ func stripRegistryScheme(registryURL string) string {
 }
 
 type manager struct {
+	credentialsMu       sync.Mutex
+	registryCredentials map[string]*borrowedBuildCredentials
+
 	config          Config
 	paths           *paths.Paths
 	queue           *BuildQueue
@@ -175,6 +184,9 @@ func NewManager(
 ) (Manager, error) {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if config.Retention <= 0 {
+		config.Retention = DefaultConfig().Retention
 	}
 
 	m := &manager{
@@ -222,6 +234,7 @@ func (m *manager) Start(ctx context.Context) error {
 			}
 		}
 	}()
+	go m.runBuildGC(ctx)
 	m.logger.Info("build manager started")
 	return nil
 }
@@ -382,17 +395,7 @@ func (m *manager) buildBuilderFromDockerfile(ctx context.Context) (string, error
 	// ImportLocalImage triggers buildImage → pullAndExport, it will find the
 	// layers already cached and skip the network pull entirely.
 	cacheDir := m.paths.SystemOCICache()
-	layoutPath, err := layout.FromPath(cacheDir)
-	if err != nil {
-		layoutPath, err = layout.Write(cacheDir, empty.Index)
-		if err != nil {
-			return "", fmt.Errorf("create OCI layout: %w", err)
-		}
-	}
-
-	if err := layoutPath.AppendImage(img, layout.WithAnnotations(map[string]string{
-		"org.opencontainers.image.ref.name": digestHex,
-	})); err != nil {
+	if err := ocicache.AppendImage(cacheDir, img, digestHex); err != nil {
 		return "", fmt.Errorf("add image to OCI layout: %w", err)
 	}
 
@@ -452,6 +455,12 @@ func (m *manager) CreateBuild(ctx context.Context, req CreateBuildRequest, sourc
 		return nil, err
 	}
 	req.Tags = tags.Clone(req.Tags)
+	credentials, err := registryauth.Normalize(req.RegistryCredentials, m.config.RegistryURL, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	req.RequiresRegistryCredentials = len(credentials) > 0
+	req.RegistryCredentials = nil
 
 	// Apply defaults to build policy
 	policy := req.BuildPolicy
@@ -586,7 +595,9 @@ func (m *manager) CreateBuild(ctx context.Context, req CreateBuildRequest, sourc
 
 	// Write build config for the builder agent
 	buildConfig := &BuildConfig{
-		JobID:            id,
+		JobID:                       id,
+		RegistryCredentialsRequired: req.RequiresRegistryCredentials,
+
 		BaseImageDigest:  req.BaseImageDigest,
 		RegistryURL:      m.config.RegistryURL,
 		RegistryToken:    registryToken,
@@ -609,6 +620,10 @@ func (m *manager) CreateBuild(ctx context.Context, req CreateBuildRequest, sourc
 	if err := writeBuildConfig(m.paths, id, buildConfig); err != nil {
 		deleteBuild(m.paths, id)
 		return nil, fmt.Errorf("write build config: %w", err)
+	}
+
+	if req.RequiresRegistryCredentials {
+		m.holdRegistryCredentials(id, credentials)
 	}
 
 	// Enqueue the build. Builds sharing a builder are serialized by builder
@@ -672,21 +687,76 @@ func (m *manager) BuilderHasBuilds(builderID string) bool {
 	return false
 }
 
-// storeSource stores the source tarball for a build
+// storeSource stores the source tarball for a build. The source can carry
+// build secrets, so it is readable only by the hypeman process.
 func (m *manager) storeSource(buildID string, data []byte) error {
 	sourceDir := m.paths.BuildSourceDir(buildID)
-	if err := ensureDir(sourceDir); err != nil {
+	if err := os.MkdirAll(sourceDir, 0700); err != nil {
 		return err
 	}
+	return os.WriteFile(sourceDir+"/source.tar.gz", data, 0600)
+}
 
-	// Write source tarball
-	sourcePath := sourceDir + "/source.tar.gz"
-	return writeFile(sourcePath, data)
+// removeSource deletes a build's source once the build no longer needs it.
+func (m *manager) removeSource(buildID string) {
+	if err := os.RemoveAll(m.paths.BuildSourceDir(buildID)); err != nil {
+		m.logger.Warn("failed to remove build source", "id", buildID, "error", err)
+	}
+}
+
+const buildGCInterval = 10 * time.Minute
+
+// runBuildGC periodically cleans up finished builds until ctx is done.
+func (m *manager) runBuildGC(ctx context.Context) {
+	ticker := time.NewTicker(buildGCInterval)
+	defer ticker.Stop()
+	for {
+		m.gcFinishedBuilds()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// gcFinishedBuilds deletes the source of every finished build, and the whole
+// build directory once the retention window since completion has elapsed.
+// Queued and running builds are left alone so startup recovery can re-run them.
+func (m *manager) gcFinishedBuilds() {
+	all, err := listAllBuilds(m.paths)
+	if err != nil {
+		m.logger.Error("list builds for gc", "error", err)
+		return
+	}
+	for _, meta := range all {
+		if meta.Status != StatusReady && meta.Status != StatusFailed && meta.Status != StatusCancelled {
+			continue
+		}
+		completedAt := meta.CompletedAt
+		if completedAt == nil {
+			// Older cancelled builds did not record CompletedAt.
+			info, err := os.Stat(m.paths.BuildMetadata(meta.ID))
+			if err != nil {
+				continue
+			}
+			mtime := info.ModTime()
+			completedAt = &mtime
+		}
+		if time.Since(*completedAt) < m.config.Retention {
+			m.removeSource(meta.ID)
+			continue
+		}
+		if err := deleteBuild(m.paths, meta.ID); err != nil && !errors.Is(err, ErrNotFound) {
+			m.logger.Warn("failed to delete expired build", "id", meta.ID, "error", err)
+		}
+	}
 }
 
 // runBuild executes a build in a builder VM
 func (m *manager) runBuild(ctx context.Context, id string, req CreateBuildRequest, policy *BuildPolicy) {
 	start := time.Now()
+	defer m.releaseRegistryCredentials(id)
 	m.logger.Info("starting build", "id", id)
 
 	// Update status to building
@@ -696,15 +766,33 @@ func (m *manager) runBuild(ctx context.Context, id string, req CreateBuildReques
 	buildCtx, cancel := context.WithTimeout(ctx, time.Duration(policy.TimeoutSeconds)*time.Second)
 	defer cancel()
 
-	// Mirror base images to the local registry before launching the VM.
-	// BuildKit is configured with our registry as a mirror for docker.io,
-	// so pre-cached images will be served locally without pulling from Docker Hub.
-	if err := m.mirrorBaseImagesForBuild(buildCtx, id, req); err != nil {
-		m.logger.Warn("failed to mirror base images", "id", id, "error", err)
+	redact := func(value string) string { return value }
+	var err error
+	if req.RequiresRegistryCredentials {
+		var credentials map[string]registryauth.Credential
+		var expires time.Time
+		credentials, expires, err = m.borrowRegistryCredentials(id)
+		if err == nil {
+			redact = registryauth.Redactor(credentials)
+			var deadlineCancel context.CancelFunc
+			buildCtx, deadlineCancel = context.WithDeadline(buildCtx, expires)
+			defer deadlineCancel()
+		}
+	} else if mirrorErr := m.mirrorBaseImagesForBuild(buildCtx, id, req); mirrorErr != nil {
+		m.logger.Warn("failed to mirror base images", "id", id, "error", mirrorErr)
 	}
-
-	// Run the build in a builder VM
-	result, err := m.executeBuild(buildCtx, id, req, policy)
+	// Private bases stay inside this build rather than entering the shared mirror.
+	var result *BuildResult
+	if err == nil {
+		result, err = m.executeBuild(buildCtx, id, req, policy)
+	}
+	if err != nil {
+		err = errors.New(redact(err.Error()))
+	}
+	if result != nil {
+		result.Logs = redact(result.Logs)
+		result.Error = redact(result.Error)
+	}
 
 	// executeBuild's defers release the builder acquisition when it returns,
 	// so same-builder builds may start while this build waits for image
@@ -949,7 +1037,7 @@ func (m *manager) executeBuild(ctx context.Context, id string, req CreateBuildRe
 
 	// Wait for build result via vsock
 	// The builder agent will send the result when complete
-	result, err := m.waitForResult(ctx, id, inst)
+	result, err := m.waitForResult(ctx, id, inst, req.RequiresRegistryCredentials)
 	if err != nil {
 		return nil, fmt.Errorf("wait for result: %w", err)
 	}
@@ -958,7 +1046,7 @@ func (m *manager) executeBuild(ctx context.Context, id string, req CreateBuildRe
 }
 
 // waitForResult waits for the build result from the builder agent via vsock
-func (m *manager) waitForResult(ctx context.Context, buildID string, inst *instances.Instance) (*BuildResult, error) {
+func (m *manager) waitForResult(ctx context.Context, buildID string, inst *instances.Instance, requiresRegistryCredentials bool) (*BuildResult, error) {
 	// Wait a bit for the VM to start and the builder agent to listen on vsock
 	time.Sleep(3 * time.Second)
 
@@ -1020,6 +1108,15 @@ func (m *manager) waitForResult(ctx context.Context, buildID string, inst *insta
 	}
 	m.logger.Debug("host_ready sent, waiting for agent messages", "instance", inst.Id)
 
+	credentialsDelivered := false
+	redact := func(value string) string { return value }
+	if requiresRegistryCredentials {
+		credentials, _, err := m.borrowRegistryCredentials(buildID)
+		if err != nil {
+			return nil, err
+		}
+		redact = registryauth.Redactor(credentials)
+	}
 	// Handle messages from agent until we get the build result
 	for {
 		// Use a goroutine for decoding so we can respect context cancellation.
@@ -1048,9 +1145,27 @@ func (m *manager) waitForResult(ctx context.Context, buildID string, inst *insta
 			}
 		}
 
+		failedResult := dr.response.Type == "build_result" && dr.response.Result != nil && !dr.response.Result.Success
+		if requiresRegistryCredentials && !credentialsDelivered && dr.response.Type != "get_registry_credentials" && dr.response.Type != "log" && !failedResult {
+			return nil, fmt.Errorf("builder does not support borrowed registry credentials; update the builder image")
+		}
+		dr.response.Log = redact(dr.response.Log)
+		if dr.response.Result != nil {
+			dr.response.Result.Logs = redact(dr.response.Result.Logs)
+			dr.response.Result.Error = redact(dr.response.Result.Error)
+		}
 		// Handle message based on type
-		m.logger.Debug("received message from agent", "type", dr.response.Type, "instance", inst.Id)
+		m.logger.Debug("received message from agent", "type", redact(dr.response.Type), "instance", inst.Id)
 		switch dr.response.Type {
+		case "get_registry_credentials":
+			credentials, _, err := m.borrowRegistryCredentials(buildID)
+			if err != nil {
+				return nil, err
+			}
+			if err := encoder.Encode(VsockMessage{Type: "registry_credentials", RegistryCredentials: credentials}); err != nil {
+				return nil, fmt.Errorf("send registry credentials: %w", err)
+			}
+			credentialsDelivered = true
 		case "get_secrets":
 			// Agent is requesting secrets
 			m.logger.Debug("agent requesting secrets", "instance", inst.Id, "secret_ids", dr.response.SecretIDs)
@@ -1084,20 +1199,24 @@ func (m *manager) waitForResult(ctx context.Context, buildID string, inst *insta
 			return dr.response.Result, nil
 
 		default:
-			m.logger.Warn("unexpected message type from agent", "type", dr.response.Type)
+			m.logger.Warn("unexpected message type from agent", "type", redact(dr.response.Type))
 		}
 	}
 }
 
 // updateStatus updates the build status
-func (m *manager) updateStatus(id string, status string, err error) {
+func (m *manager) updateStatus(id string, status string, err error) error {
 	meta, readErr := readMetadata(m.paths, id)
 	if readErr != nil {
 		m.logger.Error("read metadata for status update", "id", id, "error", readErr)
-		return
+		return readErr
 	}
 
 	meta.Status = status
+	if status == StatusCancelled {
+		now := time.Now()
+		meta.CompletedAt = &now
+	}
 	if status == StatusBuilding && meta.StartedAt == nil {
 		now := time.Now()
 		meta.StartedAt = &now
@@ -1109,14 +1228,20 @@ func (m *manager) updateStatus(id string, status string, err error) {
 
 	if writeErr := writeMetadata(m.paths, meta); writeErr != nil {
 		m.logger.Error("write metadata for status update", "id", id, "error", writeErr)
+		return writeErr
+	}
+	if status == StatusCancelled {
+		m.removeSource(id)
 	}
 
 	// Notify subscribers of status change
 	m.notifyStatusChange(id, status)
+	return nil
 }
 
 // updateBuildComplete updates the build with final results
 func (m *manager) updateBuildComplete(id string, status string, digest *string, errMsg *string, provenance *BuildProvenance, durationMS *int64) {
+	m.releaseRegistryCredentials(id)
 	meta, readErr := readMetadata(m.paths, id)
 	if readErr != nil {
 		m.logger.Error("read metadata for completion", "id", id, "error", readErr)
@@ -1142,7 +1267,9 @@ func (m *manager) updateBuildComplete(id string, status string, digest *string, 
 
 	if writeErr := writeMetadata(m.paths, meta); writeErr != nil {
 		m.logger.Error("write metadata for completion", "id", id, "error", writeErr)
+		return
 	}
+	m.removeSource(id)
 
 	// Notify subscribers of status change
 	m.notifyStatusChange(id, status)
@@ -1255,12 +1382,17 @@ func (m *manager) CancelBuild(ctx context.Context, id string) error {
 
 	switch meta.Status {
 	case StatusQueued:
-		// Remove from queue
-		if m.queue.Cancel(id) {
-			m.updateStatus(id, StatusCancelled, nil)
-			return nil
+		cancelled, err := m.queue.Cancel(id, func() error {
+			return m.updateStatus(id, StatusCancelled, nil)
+		})
+		if err != nil {
+			return err
 		}
-		return ErrBuildInProgress // Was already picked up
+		if !cancelled {
+			return ErrBuildInProgress // Was already picked up
+		}
+		m.releaseRegistryCredentials(id)
+		return nil
 
 	case StatusBuilding, StatusPushing:
 		// Can't cancel a running build easily
@@ -1268,8 +1400,11 @@ func (m *manager) CancelBuild(ctx context.Context, id string) error {
 		if meta.BuilderInstance != nil {
 			m.instanceManager.DeleteInstance(ctx, *meta.BuilderInstance)
 		}
-		m.updateStatus(id, StatusCancelled, nil)
-		return nil
+		err := m.updateStatus(id, StatusCancelled, nil)
+		if err == nil {
+			m.releaseRegistryCredentials(id)
+		}
+		return err
 
 	case StatusReady, StatusFailed, StatusCancelled:
 		return fmt.Errorf("build already completed with status: %s", meta.Status)
@@ -1469,6 +1604,19 @@ func (m *manager) RecoverPendingBuilds() {
 	for _, meta := range pending {
 		meta := meta // Shadow loop variable for closure capture
 		m.logger.Info("recovering build", "id", meta.ID, "status", meta.Status)
+		if meta.Request != nil && meta.Request.RequiresRegistryCredentials {
+			if _, _, err := m.borrowRegistryCredentials(meta.ID); err == nil {
+				continue // Already queued in this process with live credentials.
+			}
+			if meta.BuilderInstance != nil {
+				if err := m.instanceManager.DeleteInstance(context.Background(), *meta.BuilderInstance); err != nil {
+					m.logger.Error("delete interrupted credentialed builder", "id", meta.ID, "error", err)
+				}
+			}
+			errMsg := errRegistryCredentialsUnavailable.Error()
+			m.updateBuildComplete(meta.ID, StatusFailed, nil, &errMsg, nil, nil)
+			continue
+		}
 
 		// Re-enqueue the build
 		if meta.Request != nil {
@@ -1599,14 +1747,6 @@ func (m *manager) refreshBuildToken(buildID string, req *CreateBuildRequest) err
 }
 
 // Helper functions
-
-func ensureDir(path string) error {
-	return os.MkdirAll(path, 0755)
-}
-
-func writeFile(path string, data []byte) error {
-	return os.WriteFile(path, data, 0644)
-}
 
 func readFile(path string) ([]byte, error) {
 	return os.ReadFile(path)

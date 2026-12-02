@@ -6,7 +6,7 @@ This document covers development setup, configuration, and contributing to Hypem
 
 ### Linux (Default)
 
-**Go 1.25.4+**, **KVM**, **erofs-utils**, **dnsmasq**
+**Go 1.26.10+**, **KVM**, **erofs-utils**, **dnsmasq**
 
 ### macOS (Experimental)
 
@@ -16,7 +16,7 @@ See [macOS Development](#macos-development) below for native macOS development u
 
 **Linux Prerequisites:**
 
-**Go 1.25.4+**, **KVM**, **erofs-utils**, **dnsmasq**. QEMU development and testing also require the architecture-appropriate `qemu-system` package (for example, `qemu-system-x86` on amd64).
+**Go 1.26.10+**, **KVM**, **erofs-utils**, **dnsmasq**. QEMU development and testing also require the architecture-appropriate `qemu-system` package (for example, `qemu-system-x86` on amd64).
 
 ```bash
 # Verify prerequisites
@@ -95,6 +95,7 @@ The config file is searched in these locations (first match wins):
 - Path specified by `CONFIG_PATH` environment variable
 - `/etc/hypeman/config.yaml` (Linux)
 - `~/.config/hypeman/config.yaml` (all platforms)
+- `/etc/hypeman/config.yaml` (macOS, after the user config)
 
 Common settings:
 
@@ -103,6 +104,7 @@ Common settings:
 | `port` | HTTP server port | `4973` |
 | `data_dir` | Data directory for VM images, volumes, etc. | `/var/lib/hypeman` |
 | `jwt_secret` | Secret key for JWT authentication (required) | _(empty)_ |
+| `revoked_token_hashes` | Hex SHA-256 digests of API tokens to reject before they expire (`printf '%s' "$TOKEN" \| sha256sum`) | _(empty)_ |
 | `env` | Deployment environment (filters telemetry) | `unset` |
 | `network.bridge_name` | Network bridge for VM networking | `vmbr0` |
 | `network.subnet_cidr` | CIDR for the VM network subnet | `10.100.0.0/16` |
@@ -228,12 +230,20 @@ cp config.example.yaml ~/.config/hypeman/config.yaml
 
 ### Data directory
 
-Hypeman stores data in a configurable directory. Configure permissions for this directory.
+Only the daemon account and trusted administrators should be able to write to `data_dir`.
 
 ```bash
 sudo mkdir /var/lib/hypeman
 sudo chown $USER:$USER /var/lib/hypeman
 ```
+
+The API takes an exclusive lock on `<data_dir>/.hypeman.lock` before loading guest state.
+Leave this file in place across restarts; the OS releases the lock when the process exits.
+On Linux, `sudo lslocks` shows the process holding it.
+Stop the old API process before upgrading or downgrading, because older versions do not take this lock.
+The lock file must be private to the user the API runs as. If startup rejects it, for example after running the API as another user (`make dev` runs it as root on Linux), stop the API, then delete the file or restore its owner and mode `0600`.
+
+Guest metadata and socket paths use the configured directory name. Stop the guests and the API before moving or remounting the directory or repointing a symlink in its path.
 
 ### Dockerhub login
 
@@ -270,7 +280,7 @@ The server will start on port 4973 (configurable via `port` in config.yaml).
 ### Shared-Machine Local Config
 
 When developing on a shared host, avoid global paths like `/etc/hypeman` and `/var/lib/hypeman`.
-Use a workspace-local config and data directory instead:
+Use a workspace-local config and [data directory](#data-directory) instead:
 
 ```bash
 mkdir -p .tmp/hypeman-data
@@ -368,7 +378,7 @@ Hypeman supports native macOS development using Apple's Virtualization.framework
 - **Apple Silicon** (M1/M2/M3) recommended
 - **macOS 14.0+** (Sonoma) required for snapshot/restore (ARM64 only)
 - **Rosetta** required for running `linux/amd64` images on Apple Silicon: `softwareupdate --install-rosetta --agree-to-license`
-- **Go 1.25.4+**
+- **Go 1.26.10+**
 - **Caddy** (for ingress): `brew install caddy`
 - **e2fsprogs** (for ext4 disk images): `brew install e2fsprogs`
 

@@ -48,6 +48,16 @@ This keeps pull and push views aligned because both are sourced from the same OT
 | `hypeman_http_requests_total` | counter | method, path, status | Total HTTP requests |
 | `hypeman_http_request_duration_seconds` | histogram | method, path, status | Request latency |
 
+### JWT authentication
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `hypeman_jwt_validations_total` | counter | key_role | Successful signature and claims validations using `primary` or `fallback` keys |
+
+This counts validation attempts, not authorized requests: registry auth may validate
+one token more than once before checking its type and repository scope. Revoked
+tokens are rejected before validation. No tokens, secrets, or key fingerprints are
+included in labels. See [JWT rotation](../../docs/jwt-rotation.md).
+
 ### Images
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
@@ -99,7 +109,8 @@ This keeps pull and push views aligned because both are sourced from the same OT
 | `hypeman_disk_utilization_bytes` | gauge | component | Actual filesystem bytes allocated by disk component |
 | `hypeman_resources_image_storage_bytes` | gauge | kind | Current and maximum image storage bytes |
 | `hypeman_resources_gpu_slots` | gauge | kind | Total and used GPU slots |
-| `hypeman_resources_gpu_profile_slots` | gauge | profile, kind | Available GPU slots by profile |
+| `hypeman_resources_gpu_profile_slots` | gauge | profile, kind | How many more vGPUs of each profile fit if only that profile is added |
+| `hypeman_resources_gpu_nvml_fallbacks_total` | counter | reason | vGPU capacity queries answered from the sysfs creatable lists for at least one GPU because NVML failed, a GPU was in equal-size mode, or NVML timed out or was stuck |
 
 ### Volumes
 | Metric | Type | Description |

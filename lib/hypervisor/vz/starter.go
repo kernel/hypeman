@@ -7,8 +7,11 @@ package vz
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Code-Hex/vz/v4"
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/hypervisor/vz/shimconfig"
 	"github.com/kernel/hypeman/lib/logger"
@@ -106,7 +110,33 @@ func NewStarter() *Starter {
 var _ hypervisor.VMStarter = (*Starter)(nil)
 
 func (s *Starter) ValidateConfig(config hypervisor.VMConfig) error {
-	return hypervisor.ValidateDirectRawConfig("vz", config)
+	if config.EffectiveBootMode() != hypervisor.BootModeMacOS {
+		return hypervisor.ValidateDirectRawConfig("vz", config)
+	}
+	if err := hypervisor.ValidateBootConfig(config); err != nil {
+		return err
+	}
+	if config.HotplugBytes != 0 || config.EnableRosetta || config.GuestMemory.EnableBalloon || config.GuestMemory.RequireBalloon || len(config.PCIDevices) != 0 || config.VGPUDevicePath != "" {
+		return fmt.Errorf("macOS does not support hotplug, ballooning, Rosetta shares or PCI passthrough")
+	}
+	// The boot disk comes first; VZ does not boot macOS from a later disk. It is a
+	// writable ASIF overlay on its image's layers. Any other disk, such as the guest
+	// agent disk, is read-only and raw.
+	if boot := config.Disks; len(boot) == 0 || boot[0].Readonly || boot[0].EffectiveFormat() != hypervisor.DiskFormatASIF || len(boot[0].Parents) == 0 {
+		return fmt.Errorf("macOS requires a writable ASIF boot disk with its image layers first")
+	}
+	for _, disk := range config.Disks[1:] {
+		if !disk.Readonly || len(disk.Parents) != 0 || disk.EffectiveFormat() != hypervisor.DiskFormatRaw {
+			return fmt.Errorf("macOS disks after the boot disk must be read-only raw disks")
+		}
+	}
+	if config.VCPUs < 2 || uint(config.VCPUs) > vz.VirtualMachineConfigurationMaximumAllowedCPUCount() {
+		return fmt.Errorf("macOS CPU count is outside the host's supported range")
+	}
+	if config.MemoryBytes < 4<<30 || uint64(config.MemoryBytes) > vz.VirtualMachineConfigurationMaximumAllowedMemorySize() || config.MemoryBytes%(1<<20) != 0 {
+		return fmt.Errorf("macOS memory is outside the host's supported range or is not whole MiB")
+	}
+	return nil
 }
 
 func (s *Starter) SocketName() string {
@@ -141,7 +171,7 @@ func (s *Starter) StartVM(ctx context.Context, p *paths.Paths, version string, s
 
 // RestoreVM starts a vz-shim process and restores VM state from a snapshot.
 // The VM is in paused state after restore; caller should call Resume().
-func (s *Starter) RestoreVM(ctx context.Context, p *paths.Paths, version string, socketPath string, snapshotPath string, _ hypervisor.RestoreOptions) (int, hypervisor.Hypervisor, error) {
+func (s *Starter) RestoreVM(ctx context.Context, p *paths.Paths, version string, socketPath string, snapshotPath string) (int, hypervisor.Hypervisor, error) {
 	manifestPath := filepath.Join(snapshotPath, shimconfig.SnapshotManifestFile)
 	manifestData, err := os.ReadFile(manifestPath)
 	if err != nil {
@@ -165,7 +195,11 @@ func (s *Starter) RestoreVM(ctx context.Context, p *paths.Paths, version string,
 	}
 
 	shimConfig := manifest.ShimConfig
-	if shimConfig.KernelPath == "" || shimConfig.InitrdPath == "" {
+	if shimConfig.MacHardwareModelData != "" || shimConfig.MacMachineIdentifierData != "" || shimConfig.MacAuxStoragePath != "" {
+		if shimConfig.MacHardwareModelData == "" || shimConfig.MacMachineIdentifierData == "" || shimConfig.MacAuxStoragePath == "" {
+			return 0, nil, fmt.Errorf("invalid snapshot manifest: incomplete Mac platform")
+		}
+	} else if shimConfig.KernelPath == "" || shimConfig.InitrdPath == "" {
 		return 0, nil, fmt.Errorf("invalid snapshot manifest: missing kernel/initrd in shim config")
 	}
 	instanceDir := filepath.Dir(socketPath)
@@ -173,6 +207,9 @@ func (s *Starter) RestoreVM(ctx context.Context, p *paths.Paths, version string,
 	shimConfig.VsockSocket = filepath.Join(instanceDir, "vz.vsock")
 	shimConfig.LogPath = filepath.Join(instanceDir, "logs", "vz-shim.log")
 	shimConfig.RestoreMachineStatePath = restorePath
+	if shimConfig.MacAuxStoragePath != "" {
+		shimConfig.StopReceiptPath = filepath.Join(instanceDir, shimconfig.StopReceiptFile)
+	}
 
 	return s.startShim(ctx, p, version, shimConfig, 90*time.Second)
 }
@@ -193,16 +230,26 @@ func buildShimConfigFromVMConfig(config hypervisor.VMConfig, socketPath string) 
 		VsockSocket:          filepath.Join(instanceDir, "vz.vsock"),
 		LogPath:              filepath.Join(instanceDir, "logs", "vz-shim.log"),
 	}
+	if config.MacOS != nil {
+		cfg.MacHardwareModelData = base64.StdEncoding.EncodeToString(config.MacOS.HardwareModelData)
+		cfg.MacMachineIdentifierData = base64.StdEncoding.EncodeToString(config.MacOS.MachineIdentifierData)
+		cfg.MacAuxStoragePath = config.MacOS.AuxStoragePath
+		cfg.StopReceiptPath = filepath.Join(instanceDir, shimconfig.StopReceiptFile)
+	}
 	for _, disk := range config.Disks {
 		cfg.Disks = append(cfg.Disks, shimconfig.DiskConfig{
 			Path:     disk.Path,
 			Readonly: disk.Readonly,
+			Parents:  disk.Parents,
 		})
 	}
-	for _, net := range config.Networks {
-		cfg.Networks = append(cfg.Networks, shimconfig.NetworkConfig{
-			MAC: net.MAC,
-		})
+	for _, n := range config.Networks {
+		nc := shimconfig.NetworkConfig{MAC: n.MAC}
+		if config.MacOS != nil && n.IP != "" {
+			nc.IPv4Address = n.IP
+			nc.IPv4Subnet = guestSubnet(n.IP, n.Netmask)
+		}
+		cfg.Networks = append(cfg.Networks, nc)
 	}
 	return cfg
 }
@@ -299,4 +346,14 @@ func (s *Starter) waitForShim(ctx context.Context, socketPath string, timeout ti
 	}
 
 	return nil, fmt.Errorf("timeout waiting for shim socket: %s", socketPath)
+}
+
+// guestSubnet returns the subnet of ip under a dotted netmask, such as 192.168.128.0/29.
+func guestSubnet(ip, netmask string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ""
+	}
+	ones, _ := net.IPMask(net.ParseIP(netmask).To4()).Size()
+	return netip.PrefixFrom(addr, ones).Masked().String()
 }

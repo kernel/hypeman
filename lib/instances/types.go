@@ -7,6 +7,7 @@ import (
 	"github.com/kernel/hypeman/lib/devices"
 	"github.com/kernel/hypeman/lib/healthcheck"
 	"github.com/kernel/hypeman/lib/hypervisor"
+	"github.com/kernel/hypeman/lib/images"
 	"github.com/kernel/hypeman/lib/instances/phasetracking"
 	restartpolicy "github.com/kernel/hypeman/lib/restart-policy"
 	"github.com/kernel/hypeman/lib/snapshot"
@@ -92,6 +93,13 @@ type StoredMetadata struct {
 	// "linux/amd64"), captured from the pulled image's metadata at create time.
 	// Read-only; echoed on the instance API.
 	Platform string
+	MacOS    *images.MacOSImage `json:"MacOS,omitempty"` // Non-nil for experimental local macOS disk guests.
+	// MacOSDiskLayers is the number of read-only image layers below a macOS guest's
+	// boot overlay, cloned into its data directory.
+	MacOSDiskLayers int `json:"macos_disk_layers,omitempty"`
+	// IdentityRekeyPending marks a macOS clone whose SSH host keys still come from its
+	// source. The next start rekeys them and clears the flag.
+	IdentityRekeyPending bool `json:"identity_rekey_pending,omitempty"`
 
 	// Resources (matching Cloud Hypervisor terminology)
 	Size                     int64 // Base memory in bytes
@@ -119,10 +127,17 @@ type StoredMetadata struct {
 	ExpiresAt *time.Time // Absolute expiration time; nil disables expiration
 	StartedAt *time.Time // Boot epoch start time (set on create/start; preserved across standby restore)
 	StoppedAt *time.Time // Last time VM was stopped
+	// StopGraceful records whether the last stop was a guest power-off, confirmed by the
+	// vz-shim's stop receipt, with owned VMM exit. macOS stopped snapshots require it; a
+	// forced stop is not consistent.
+	StopGraceful bool `json:"stop_graceful,omitempty"`
 
 	// Boot progress markers (derived from guest serial log sentinels and persisted)
 	ProgramStartedAt  *time.Time // Set when guest program handoff/start boundary is reached
 	GuestAgentReadyAt *time.Time // Set when guest-agent is ready (unless skip_guest_agent=true)
+
+	// macOS: what the image's agent reported when it became ready
+	GuestAgent *GuestAgentInfo `json:",omitempty"`
 
 	// Versions
 	KernelVersion string // Kernel version (e.g., "ch-v6.12.9")
@@ -132,12 +147,6 @@ type StoredMetadata struct {
 	HypervisorVersion string          // Hypervisor version (e.g., "v51.1")
 	// Embedded so its fields keep their flat JSON keys in persisted metadata.
 	HypervisorProcessIdentity
-
-	// Firecracker UFFD snapshot restore metadata.
-	FirecrackerSnapshotCacheKey     string
-	FirecrackerUseUFFDOnNextRestore bool
-	FirecrackerUFFDSessionID        string
-	FirecrackerUFFDPagerVersion     string
 
 	// Paths
 	SocketPath string // Path to API socket
@@ -176,6 +185,10 @@ type StoredMetadata struct {
 	// Pending standby compression plan for the latest standby snapshot.
 	// Persisted so server restarts can recover delayed or interrupted jobs.
 	PendingStandbyCompression *PendingStandbyCompression
+
+	// Network limits in effect when the standby snapshot was taken, or nil if
+	// unknown. Restore re-applies the current limits to the VMM only when they differ.
+	SnapshotNetworkLimits *NetworkLimits
 
 	// Automatic standby policy driven by host-observed inbound TCP activity.
 	AutoStandby *autostandby.Policy
@@ -294,13 +307,16 @@ type StartInstanceRequest struct {
 
 // UpdateInstanceRequest is the domain request for updating mutable instance properties.
 type UpdateInstanceRequest struct {
-	Env              map[string]string     // Updated environment variables (merged with existing)
-	AutoStandby      *autostandby.Policy   // Replaces the persisted auto-standby policy when non-nil
-	HealthCheck      *healthcheck.Policy   // Replaces the persisted health check policy when non-nil
-	RestartPolicy    *restartpolicy.Policy // Replaces the persisted restart policy when non-nil
-	RestartPolicySet bool                  // True when restart policy was present in the update request
-	TTL              *time.Duration        // Relative lifetime from when the update is committed; zero disables expiration
-	ExpiresAt        *time.Time            // Absolute expiration time; mutually exclusive with TTL
+	Env              map[string]string         // Updated environment variables (merged with existing)
+	AutoStandby      *autostandby.PolicyUpdate // Changes the set fields of the persisted auto-standby policy when non-nil
+	HealthCheck      *healthcheck.Policy       // Replaces the persisted health check policy when non-nil
+	RestartPolicy    *restartpolicy.Policy     // Replaces the persisted restart policy when non-nil
+	RestartPolicySet bool                      // True when restart policy was present in the update request
+	TTL              *time.Duration            // Relative lifetime from when the update is committed; zero disables expiration
+	ExpiresAt        *time.Time                // Absolute expiration time; mutually exclusive with TTL
+
+	NetworkBandwidthDownload *int64 // Replaces the download rate limit in bytes/sec when non-nil
+	NetworkBandwidthUpload   *int64 // Replaces the upload rate limit in bytes/sec when non-nil
 }
 
 // ForkInstanceRequest is the domain request for forking an instance.
@@ -334,6 +350,13 @@ type CreateSnapshotRequest struct {
 	Compression *snapshot.SnapshotCompressionConfig // Optional compression override
 }
 
+// StopInstanceRequest is the domain request for stopping an instance.
+type StopInstanceRequest struct {
+	// Force skips the guest shutdown and powers the VM off. A forced macOS stop is
+	// never graceful.
+	Force bool
+}
+
 // StandbyInstanceRequest is the domain request for putting an instance into standby.
 type StandbyInstanceRequest struct {
 	Compression      *snapshot.SnapshotCompressionConfig // Optional compression override
@@ -364,6 +387,12 @@ type SnapshotPolicy struct {
 type PendingStandbyCompression struct {
 	Policy    snapshot.SnapshotCompressionConfig
 	NotBefore time.Time
+}
+
+// NetworkLimits is a pair of network rate limits in bytes/sec.
+type NetworkLimits struct {
+	Download int64
+	Upload   int64
 }
 
 // AttachVolumeRequest is the domain request for attaching a volume (used for API compatibility)

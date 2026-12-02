@@ -36,7 +36,14 @@ func (m *manager) SetSnapshotSchedule(ctx context.Context, instanceID string, re
 	lock.Lock()
 	defer lock.Unlock()
 
-	if _, err := m.loadMetadata(instanceID); err != nil {
+	meta, err := m.loadMetadata(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.admitGuestOperation(&meta.StoredMetadata); err != nil {
+		return nil, err
+	}
+	if err := m.validateMacOSSnapshotSchedule(ctx, meta); err != nil {
 		return nil, err
 	}
 

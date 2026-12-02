@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -59,6 +60,17 @@ type ACMEConfig struct {
 
 	// CA is the ACME CA URL. Empty means Let's Encrypt production.
 	CA string
+
+	// FallbackCA is an ACME CA URL tried when CA fails to issue, for example
+	// when it rate limits. Empty disables the fallback. For ZeroSSL
+	// (https://acme.zerossl.com/v2/DV90) without an EAB, Caddy derives the
+	// external account binding from Email.
+	FallbackCA string
+
+	// FallbackEABKeyID and FallbackEABMACKey are the fallback CA's external
+	// account binding. Empty uses no EAB.
+	FallbackEABKeyID  string
+	FallbackEABMACKey string
 
 	// DNS propagation settings (applies to all providers)
 	DNSPropagationTimeout string // Max time to wait for DNS propagation (e.g., "2m")
@@ -153,6 +165,9 @@ type APIIngressConfig struct {
 
 	// TLS enables TLS for the API hostname.
 	TLS bool
+
+	// ListenPorts defaults to 443 with TLS, or 80 without TLS.
+	ListenPorts []int
 
 	// RedirectHTTP enables HTTP to HTTPS redirect for the API hostname.
 	RedirectHTTP bool
@@ -374,15 +389,26 @@ func (g *CaddyConfigGenerator) buildConfig(ctx context.Context, ingresses []Ingr
 		}
 
 		// Determine which port the API route goes to
-		apiListenPort := 80
+		apiListenPorts := g.apiIngress.ListenPorts
+		if len(apiListenPorts) == 0 {
+			apiListenPorts = []int{80}
+			if g.apiIngress.TLS {
+				apiListenPorts = []int{443}
+			}
+		}
 		if g.apiIngress.TLS {
-			apiListenPort = 443
 			tlsHostnames = append(tlsHostnames, g.apiIngress.Hostname)
-			tlsPortsByHostname[g.apiIngress.Hostname] = append(tlsPortsByHostname[g.apiIngress.Hostname], 443)
-			tlsEnabledPorts[443] = true
+			tlsPortsByHostname[g.apiIngress.Hostname] = append(tlsPortsByHostname[g.apiIngress.Hostname], apiListenPorts...)
+			for _, port := range apiListenPorts {
+				tlsEnabledPorts[port] = true
+			}
 
 			// Add HTTP to HTTPS redirect for API hostname
 			if g.apiIngress.RedirectHTTP {
+				redirectURL := "https://{http.request.host}{http.request.uri}"
+				if !slices.Contains(apiListenPorts, 443) {
+					redirectURL = fmt.Sprintf("https://{http.request.host}:%d{http.request.uri}", apiListenPorts[0])
+				}
 				apiRedirectRoute := map[string]interface{}{
 					"match": []interface{}{
 						map[string]interface{}{
@@ -394,7 +420,7 @@ func (g *CaddyConfigGenerator) buildConfig(ctx context.Context, ingresses []Ingr
 						map[string]interface{}{
 							"handler": "static_response",
 							"headers": map[string]interface{}{
-								"Location": []string{"https://{http.request.host}{http.request.uri}"},
+								"Location": []string{redirectURL},
 							},
 							"status_code": 301,
 						},
@@ -406,7 +432,9 @@ func (g *CaddyConfigGenerator) buildConfig(ctx context.Context, ingresses []Ingr
 			}
 		}
 		// Prepend API route so it takes precedence over wildcards
-		routesForPort(routesByPort, apiListenPort).prependExact(apiRoute)
+		for _, port := range apiListenPorts {
+			routesForPort(routesByPort, port).prependExact(apiRoute)
+		}
 	}
 
 	// Build base config (admin API only)
@@ -513,19 +541,18 @@ func requestHeaderDenialRoute(hostname string) map[string]interface{} {
 
 // buildTLSConfig builds the TLS automation configuration.
 func (g *CaddyConfigGenerator) buildTLSConfig(hostnames []string) map[string]interface{} {
-	issuer := map[string]interface{}{
-		"module": "acme",
-		"email":  g.acme.Email,
-	}
-
-	// Set CA if specified (otherwise uses Let's Encrypt production)
-	if g.acme.CA != "" {
-		issuer["ca"] = g.acme.CA
-	}
-
-	// Configure DNS challenge based on provider
-	issuer["challenges"] = map[string]interface{}{
-		"dns": g.buildDNSChallengeConfig(),
+	// Caddy tries issuers in order and only fails once every issuer has failed.
+	// An empty CA uses Let's Encrypt production.
+	issuers := []interface{}{g.buildACMEIssuer(g.acme.CA)}
+	if g.acme.FallbackCA != "" {
+		fallback := g.buildACMEIssuer(g.acme.FallbackCA)
+		if g.acme.FallbackEABKeyID != "" {
+			fallback["external_account"] = map[string]interface{}{
+				"key_id":  g.acme.FallbackEABKeyID,
+				"mac_key": g.acme.FallbackEABMACKey,
+			}
+		}
+		issuers = append(issuers, fallback)
 	}
 
 	return map[string]interface{}{
@@ -533,11 +560,25 @@ func (g *CaddyConfigGenerator) buildTLSConfig(hostnames []string) map[string]int
 			"policies": []interface{}{
 				map[string]interface{}{
 					"subjects": hostnames,
-					"issuers":  []interface{}{issuer},
+					"issuers":  issuers,
 				},
 			},
 		},
 	}
+}
+
+func (g *CaddyConfigGenerator) buildACMEIssuer(ca string) map[string]interface{} {
+	issuer := map[string]interface{}{
+		"module": "acme",
+		"email":  g.acme.Email,
+		"challenges": map[string]interface{}{
+			"dns": g.buildDNSChallengeConfig(),
+		},
+	}
+	if ca != "" {
+		issuer["ca"] = ca
+	}
+	return issuer
 }
 
 // buildDNSChallengeConfig builds the DNS challenge configuration.

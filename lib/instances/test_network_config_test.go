@@ -1,6 +1,7 @@
 package instances
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/kernel/hypeman/cmd/api/config"
+	"github.com/kernel/hypeman/lib/network/testsupport"
 )
 
 var testNetworkSeq atomic.Uint32
@@ -41,13 +42,29 @@ const testIPTablesWaitSeconds = "5"
 // transient lock contention before giving up.
 const iptablesDeleteAttempts = 3
 
+// testNetworkCommandTimeout bounds a single ip/iptables cleanup invocation.
+// The -w flag only caps waiting for the xtables lock; a process stuck past
+// that would otherwise hang the cleanup (and the test-binary timeout) —
+// callers log the error and continue.
+const testNetworkCommandTimeout = 30 * time.Second
+
+func testNetworkCommand(name string, args ...string) *exec.Cmd {
+	ctx, cancel := context.WithTimeout(context.Background(), testNetworkCommandTimeout)
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Cancel = func() error {
+		defer cancel()
+		return cmd.Process.Kill()
+	}
+	return cmd
+}
+
 // newTestIPTablesCommand builds an iptables command with the -w wait flag so it
 // waits for the xtables lock rather than failing immediately.
 func newTestIPTablesCommand(args ...string) *exec.Cmd {
 	fullArgs := make([]string, 0, len(args)+2)
 	fullArgs = append(fullArgs, "-w", testIPTablesWaitSeconds)
 	fullArgs = append(fullArgs, args...)
-	return exec.Command("iptables", fullArgs...)
+	return testNetworkCommand("iptables", fullArgs...)
 }
 
 // logTestNetworkErr surfaces a real cleanup failure to stderr. These helpers run
@@ -211,11 +228,19 @@ func cleanupStaleTestNetworks(routes []hostRoute) {
 	testNetworkGuardCleanupOnce.Do(func() {
 		lockPath := filepath.Join(os.TempDir(), "hypeman-test-network-cleanup.lock")
 		err := tryWithTestFileLock(lockPath, func() error {
-			cleanupStaleLinkDownRoutes(routes)
+			var leases map[string]subnetLease
+			if err := withTestSubnetLock(func() error {
+				var err error
+				leases, err = loadSubnetLeases()
+				return err
+			}); err != nil {
+				return err
+			}
+			cleanupStaleLinkDownRoutes(routes, leases)
 			// Sweep iptables rules for test bridges that no longer exist. Once a
 			// bridge is fully deleted its route is gone too, so linkdown cleanup
 			// above can't catch these — they would otherwise leak forever.
-			sweepOrphanedTestIPTablesRules()
+			testsupport.SweepOrphanedRules()
 			return nil
 		})
 		logTestNetworkErr("stale network cleanup", err)
@@ -366,9 +391,14 @@ func listHostRoutes() ([]hostRoute, error) {
 	return routes, nil
 }
 
-func cleanupStaleLinkDownRoutes(routes []hostRoute) {
+func cleanupStaleLinkDownRoutes(routes []hostRoute, leases map[string]subnetLease) {
 	for _, route := range routes {
 		if !route.linkDown {
+			continue
+		}
+		// A running test's bridge is link-down whenever none of its VMs has a
+		// TAP up, such as while its only VM is in standby.
+		if lease, ok := leases[route.cidr]; ok && lease.BridgeName == route.device && processAlive(lease.PID) {
 			continue
 		}
 		if !isTestCIDR(route.cidr) {
@@ -379,69 +409,6 @@ func cleanupStaleLinkDownRoutes(routes []hostRoute) {
 		}
 
 		cleanupTestNetworkArtifacts(route.device, route.cidr)
-	}
-}
-
-// testRuleCommentPattern matches hypeman test-harness iptables rule comments and
-// captures both the full comment and the referenced bridge name. We deliberately
-// anchor on the "hm" test prefix so we never touch "ha"-prefixed rules from a
-// real (non-test) hypeman process running on the same host.
-var testRuleCommentPattern = regexp.MustCompile(`^hypeman-(?:fwd-out|fwd-in|nat)-(hm[0-9a-f]+)$`)
-
-// sweepOrphanedTestIPTablesRules removes hypeman test iptables rules whose
-// referenced bridge interface no longer exists. Once a bridge is fully deleted,
-// its route disappears, so cleanupStaleLinkDownRoutes can't reach these rules and
-// they accumulate indefinitely on the shared CI runner, slowing every iptables
-// operation under the xtables lock.
-//
-// This is conservative and safe: a rule whose bridge interface is gone can never
-// affect live traffic, and we never delete a rule whose interface still exists.
-func sweepOrphanedTestIPTablesRules() {
-	sweepOrphanedTestRulesInChain("", "FORWARD")
-	sweepOrphanedTestRulesInChain("nat", "POSTROUTING")
-}
-
-func sweepOrphanedTestRulesInChain(table, chain string) {
-	args := []string{}
-	if table != "" {
-		args = append(args, "-t", table)
-	}
-	args = append(args, "-S", chain)
-	output, err := newTestIPTablesCommand(args...).Output()
-	if err != nil {
-		logTestNetworkErr(fmt.Sprintf("iptables -S %s/%s for orphan sweep", table, chain), err)
-		return
-	}
-
-	// Collect rules whose bridge interface is gone. Cache bridge existence, but
-	// retain duplicate rules so the sweep removes every copy.
-	exists := make(map[string]bool)
-	var orphanedRules [][]string
-	for _, line := range strings.Split(string(output), "\n") {
-		delArgs, comment, ok := parseIPTablesAppendRule(table, line)
-		if !ok {
-			continue
-		}
-		match := testRuleCommentPattern.FindStringSubmatch(comment)
-		if match == nil {
-			continue
-		}
-		bridge := match[1]
-
-		alive, checked := exists[bridge]
-		if !checked {
-			alive = bridgeExists(bridge)
-			exists[bridge] = alive
-		}
-		if alive {
-			// Never delete a rule whose bridge interface still exists.
-			continue
-		}
-		orphanedRules = append(orphanedRules, delArgs)
-	}
-
-	for _, delArgs := range orphanedRules {
-		deleteIPTablesRuleWithRetry(delArgs)
 	}
 }
 
@@ -459,8 +426,23 @@ func pruneStaleLeases(leases map[string]subnetLease, routes []hostRoute) {
 		if bridgeExists(lease.BridgeName) {
 			continue
 		}
+		// A test holds its lease before its bridge exists, which can take tens
+		// of seconds. While the owner runs, the lease is not stale.
+		if processAlive(lease.PID) {
+			continue
+		}
 		delete(leases, subnet)
 	}
+}
+
+// processAlive reports whether pid names a running process. EPERM means the
+// process exists under another user, so it counts as alive.
+func processAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func bridgeExists(name string) bool {
@@ -545,13 +527,13 @@ func cleanupTestNetworkArtifacts(bridgeName, subnetCIDR string) {
 	if subnetCIDR != "" && bridgeName != "" {
 		// The route may already be gone (linkdown cleanup, prior pass) — that is
 		// not a real failure, so only surface unexpected errors.
-		out, err := exec.Command("ip", "-4", "route", "del", subnetCIDR, "dev", bridgeName).CombinedOutput()
+		out, err := testNetworkCommand("ip", "-4", "route", "del", subnetCIDR, "dev", bridgeName).CombinedOutput()
 		if err != nil && !isNoSuchObjectErr(out) {
 			logTestNetworkErr(fmt.Sprintf("ip route del %s dev %s: %s", subnetCIDR, bridgeName, strings.TrimSpace(string(out))), err)
 		}
 	}
 	if bridgeName != "" {
-		out, err := exec.Command("ip", "link", "delete", bridgeName, "type", "bridge").CombinedOutput()
+		out, err := testNetworkCommand("ip", "link", "delete", bridgeName, "type", "bridge").CombinedOutput()
 		if err != nil && !isNoSuchObjectErr(out) {
 			logTestNetworkErr(fmt.Sprintf("ip link delete %s: %s", bridgeName, strings.TrimSpace(string(out))), err)
 		}

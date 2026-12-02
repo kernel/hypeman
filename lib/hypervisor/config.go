@@ -30,6 +30,7 @@ type VMConfig struct {
 	// Boot configuration. Empty BootMode preserves the existing direct-kernel
 	// behavior for Linux callers.
 	BootMode BootMode
+	MacOS    *MacOSPlatform
 	Firmware *FirmwareConfig
 	TPM      *TPMConfig
 
@@ -65,6 +66,7 @@ type BootMode string
 const (
 	BootModeDirect BootMode = "direct"
 	BootModeUEFI   BootMode = "uefi"
+	BootModeMacOS  BootMode = "macos"
 )
 
 // EffectiveBootMode preserves direct Linux kernel boot for existing callers.
@@ -73,6 +75,14 @@ func (c VMConfig) EffectiveBootMode() BootMode {
 		return BootModeDirect
 	}
 	return c.BootMode
+}
+
+// MacOSPlatform carries the persistent Apple-silicon platform identity.
+// The auxiliary storage belongs to the instance, never to the image template.
+type MacOSPlatform struct {
+	HardwareModelData     []byte
+	MachineIdentifierData []byte
+	AuxStoragePath        string
 }
 
 // FirmwareConfig describes UEFI firmware files. CodePath is immutable firmware;
@@ -94,6 +104,8 @@ type DiskFormat string
 const (
 	DiskFormatRaw   DiskFormat = "raw"
 	DiskFormatQCOW2 DiskFormat = "qcow2"
+	// DiskFormatASIF is an ASIF overlay on its Parents, only for macOS boot disks.
+	DiskFormatASIF DiskFormat = "asif"
 )
 
 // EffectiveFormat preserves raw disks for existing callers.
@@ -109,8 +121,9 @@ type DiskConfig struct {
 	Path       string
 	Format     DiskFormat
 	Readonly   bool
-	IOBps      int64 // Sustained I/O rate limit in bytes/sec (0 = unlimited)
-	IOBurstBps int64 // Burst I/O rate in bytes/sec (0 = same as IOBps)
+	Parents    []string // vz only: read-only images below Path, base first; Path is their ASIF overlay
+	IOBps      int64    // Sustained I/O rate limit in bytes/sec (0 = unlimited)
+	IOBurstBps int64    // Burst I/O rate in bytes/sec (0 = same as IOBps)
 }
 
 // NetworkConfig represents a network interface attached to the VM

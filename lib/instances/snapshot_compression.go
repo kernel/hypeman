@@ -210,6 +210,9 @@ func normalizeCompressionConfig(cfg *snapshotstore.SnapshotCompressionConfig) (s
 }
 
 func (m *manager) resolveSnapshotCompressionPolicy(stored *StoredMetadata, override *snapshotstore.SnapshotCompressionConfig) (snapshotstore.SnapshotCompressionConfig, error) {
+	if stored != nil && stored.MacOS != nil {
+		return snapshotstore.SnapshotCompressionConfig{Enabled: false}, nil
+	}
 	cfg, err := m.resolveConfiguredCompressionPolicy(stored, override)
 	if err != nil {
 		return snapshotstore.SnapshotCompressionConfig{}, err
@@ -1146,7 +1149,7 @@ func nativeDecompressionArgs(srcPath, dstPath string, algorithm snapshotstore.Sn
 	case snapshotstore.SnapshotCompressionAlgorithmLz4:
 		return []string{"-q", "-d", "-f", srcPath, dstPath}
 	default:
-		return []string{"-q", "-d", "-f", "-o", dstPath, srcPath}
+		return []string{"-q", "-d", "-f", "--sparse", "-o", dstPath, srcPath}
 	}
 }
 

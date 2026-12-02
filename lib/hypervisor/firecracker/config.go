@@ -43,6 +43,12 @@ type networkInterface struct {
 	TxRateLimiter *rateLimiter `json:"tx_rate_limiter,omitempty"`
 }
 
+type networkInterfaceUpdate struct {
+	IfaceID       string       `json:"iface_id"`
+	RxRateLimiter *rateLimiter `json:"rx_rate_limiter"`
+	TxRateLimiter *rateLimiter `json:"tx_rate_limiter"`
+}
+
 type vsock struct {
 	GuestCID int64  `json:"guest_cid"`
 	UDSPath  string `json:"uds_path"`
@@ -108,6 +114,8 @@ type restoreMetadata struct {
 	NetworkOverrides                 []networkOverride `json:"network_overrides,omitempty"`
 	SnapshotSourceDataDir            string            `json:"snapshot_source_data_dir,omitempty"`
 	RetainSnapshotSourceDataDirAlias bool              `json:"retain_snapshot_source_data_dir_alias,omitempty"`
+	// Jail holds the host paths of a jailed VM, so restore can re-link them.
+	Jail *jailInputs `json:"jail,omitempty"`
 }
 
 func toBootSource(cfg hypervisor.VMConfig) bootSource {
@@ -160,6 +168,23 @@ func toNetworkInterfaces(cfg hypervisor.VMConfig) []networkInterface {
 		})
 	}
 	return out
+}
+
+// toNetworkInterfaceUpdate builds the rate limiter update for the VM's network
+// interface. Firecracker leaves an omitted limiter unchanged and disables one
+// whose token bucket has zero size, so a zero limit is sent as an empty bucket.
+func toNetworkInterfaceUpdate(downloadBps, uploadBps int64) networkInterfaceUpdate {
+	limiter := func(limit int64) *rateLimiter {
+		if rl := toRateLimiter(limit, limit); rl != nil {
+			return rl
+		}
+		return &rateLimiter{Bandwidth: &tokenBucket{}}
+	}
+	return networkInterfaceUpdate{
+		IfaceID:       "eth0",
+		RxRateLimiter: limiter(downloadBps),
+		TxRateLimiter: limiter(uploadBps),
+	}
 }
 
 func toVsockConfig(cfg hypervisor.VMConfig) *vsock {

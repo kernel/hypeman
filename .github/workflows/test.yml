@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_head_repo:
-        description: "Fork repository containing the PR commit"
+        description: "Repository containing the PR branch (must be this repository)"
         required: false
         type: string
       pr_head_sha:
@@ -28,25 +28,25 @@ concurrency:
   group: test-${{ (github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
 
-# A slash-command dispatch supplies a fork repository and immutable commit SHA.
-# Normal push runs use the upstream repository and pushed ref.
-env:
-  TEST_PR_HEAD_REPO: ${{ inputs.pr_head_repo || github.repository }}
-  TEST_SOURCE_REPO: ${{ inputs.pr_head_repo || github.repository }}
-  TEST_SOURCE_REF: ${{ inputs.pr_head_sha || github.ref }}
-
 permissions:
   contents: read
 
+env:
+  DOCKERHUB_OIDC_CONNECTIONID: e87832ce-a4e3-4386-8b17-44a6085109f2
+  DOCKERHUB_OIDC_EXPIREIN: '3600'
+
 jobs:
   test:
+    # Test the commit selected by GitHub, not a dispatch-supplied checkout.
+    if: ${{ github.repository == 'kernel/hypeman' && (!inputs.pr_head_repo || inputs.pr_head_repo == github.repository) && (!inputs.pr_head_sha || inputs.pr_head_sha == github.sha) }}
     runs-on: [self-hosted, linux, x64, kvm]
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
           clean: false
-          repository: ${{ env.TEST_SOURCE_REPO }}
-          ref: ${{ env.TEST_SOURCE_REF }}
           persist-credentials: false
 
       - name: Clean workspace (preserve binary caches)
@@ -84,18 +84,13 @@ jobs:
           echo "swept $(wc -l < "$RUNNER_TEMP/net-sweep-dead") interfaces (DOWN, portless, older than 1h)"
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           # Not necessary to upload cache on self-hosted runner(s)
           # ~/go/pkg/mod and ~/.cache/go-build stay on disk between runs automatically.
           cache: false
-          go-version: '1.25.4'
+          go-version-file: go.mod
 
-      - name: Check UFFD pager version
-        run: |
-          git fetch "https://github.com/${{ github.repository }}.git" main --depth=1
-          bash scripts/check-uffd-version.sh FETCH_HEAD
-      
       - name: Install dependencies
         run: |
           set -xe
@@ -171,13 +166,13 @@ jobs:
           done
           exit 1
 
-      # Slash-command runs are maintainer-approved and need authenticated pulls
-      # for images that are not covered by the prewarm cache.
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
+      - name: Create isolated Docker config
+        run: echo "DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/docker-config.XXXXXX")" >> "$GITHUB_ENV"
+
+      - name: Login to Docker Hub with OIDC
+        uses: docker/login-action@v4.7.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+          username: onkernel
 
       - name: Generate OpenAPI code
         run: make oapi-generate
@@ -223,32 +218,8 @@ jobs:
           done
           exit 1
 
-      - name: Install UFFD pager systemd template
-        run: |
-          sudo mkdir -p /run/hypeman/uffd
-          sudo tee /etc/systemd/system/hypeman-uffd@.service > /dev/null <<'EOF'
-          [Unit]
-          Description=Hypeman UFFD Pager (%i)
-          Documentation=https://github.com/kernel/hypeman
-          After=network.target
-
-          [Service]
-          Type=simple
-          Environment="HYPEMAN_UFFD_BINARY=/opt/hypeman/bin/hypeman-uffd-pager"
-          Environment="HYPEMAN_UFFD_DATA_DIR=/var/lib/hypeman"
-          Environment="HYPEMAN_UFFD_VERSION_KEY=%i"
-          Environment="HYPEMAN_UFFD_CACHE_MAX_BYTES=4294967296"
-          EnvironmentFile=-/run/hypeman/uffd/%i.env
-          ExecStart=/bin/sh -c 'exec "$HYPEMAN_UFFD_BINARY" --data-dir "$HYPEMAN_UFFD_DATA_DIR" --version-key "$HYPEMAN_UFFD_VERSION_KEY" --cache-max-bytes "$HYPEMAN_UFFD_CACHE_MAX_BYTES"'
-          Restart=on-failure
-          RestartSec=5
-          KillMode=process
-          EOF
-          sudo systemctl daemon-reload
-
       - name: Prewarm test cache
         env:
-          DOCKER_CONFIG: /home/debianuser/.docker
           GITHUB_TOKEN: ${{ github.token }}
           HYPEMAN_TEST_REGISTRY: 127.0.0.1:5001
         run: |
@@ -288,67 +259,28 @@ jobs:
         env:
           GO_TEST_TIMEOUT: 600s
           GITHUB_TOKEN: ${{ github.token }}
-          # Docker auth for tests running as root (sudo)
-          DOCKER_CONFIG: /home/debianuser/.docker
           # TLS/ACME testing (optional - tests will skip if not configured)
-          ACME_EMAIL: ${{ env.TEST_PR_HEAD_REPO == github.repository && secrets.ACME_EMAIL || '' }}
+          ACME_EMAIL: ${{ secrets.ACME_EMAIL }}
           ACME_DNS_PROVIDER: "cloudflare"
           ACME_CA: "https://acme-staging-v02.api.letsencrypt.org/directory"
-          CLOUDFLARE_API_TOKEN: ${{ env.TEST_PR_HEAD_REPO == github.repository && secrets.CLOUDFLARE_API_TOKEN || '' }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           TLS_TEST_DOMAIN: "test.hypeman-development.com"
           TLS_ALLOWED_DOMAINS: '*.hypeman-development.com'
           HYPEMAN_TEST_PREWARM_STRICT: "1"
           HYPEMAN_TEST_REFLINK_STRICT: "1"
           HYPEMAN_TEST_REGISTRY: 127.0.0.1:5001
-          HYPEMAN_UFFD_PAGER_BINARY: ${{ runner.temp }}/hypeman-uffd-pager-${{ github.run_id }}-${{ github.run_attempt }}
-          HYPEMAN_UFFD_SYSTEMD_INSTANCE_PREFIX: ci-${{ github.run_id }}-${{ github.run_attempt }}
+          # Run the firecracker instance tests under the jailer, the most restrictive mode.
+          HYPEMAN_TEST_FIRECRACKER_JAILER: "1"
           # Fast scratch filesystem provisioned on the runner. Must be reflink-capable
           # (the VM disk fork fast path uses FICLONE) and kept short to stay under the
           # 108-char AF_UNIX sun_path limit for VMM control sockets.
           TMPDIR: /ci
         run: |
-          cp "$PWD/bin/hypeman-uffd-pager" "$HYPEMAN_UFFD_PAGER_BINARY"
-          chmod +x "$HYPEMAN_UFFD_PAGER_BINARY"
           export HYPEMAN_TEST_PREWARM_DIR="/ci/prewarm/linux-amd64"
           make test TEST_TIMEOUT=20m
 
-      - name: Cleanup
-        if: always()
-        run: |
-          set -euo pipefail
-
-          run_prefix="ci-${{ github.run_id }}-${{ github.run_attempt }}"
-          guest_pids=()
-          mapfile -t vmm_pids < <(pgrep -x 'cloud-hyperviso|firecracker|qemu-system-.*' || true)
-          for pid in "${vmm_pids[@]}"; do
-            proc="/proc/$pid"
-            cmdline="$(cat "$proc/cmdline" 2>/dev/null | tr '\0' ' ' || true)"
-            if [[ "$cmdline" == *"/ci/"* ]] && sudo grep -zFqx "HYPEMAN_UFFD_SYSTEMD_INSTANCE_PREFIX=$run_prefix" "$proc/environ" 2>/dev/null; then
-              guest_pids+=("$pid")
-            fi
-          done
-
-          if (( ${#guest_pids[@]} > 0 )); then
-            echo "Stopping leftover test VMs: ${guest_pids[*]}"
-            sudo kill -TERM "${guest_pids[@]}" 2>/dev/null || true
-            sleep 2
-            for pid in "${guest_pids[@]}"; do
-              if sudo kill -0 "$pid" 2>/dev/null; then
-                sudo kill -KILL "$pid" 2>/dev/null || true
-              fi
-            done
-          fi
-
-          units="$(systemctl list-units --all --full --plain 'hypeman-uffd@ci-${{ github.run_id }}-${{ github.run_attempt }}-*.service' --no-legend | awk '{print $1}' || true)"
-          if [ -n "$units" ]; then
-            echo "$units" | xargs -r sudo systemctl stop || true
-            echo "$units" | xargs -r sudo systemctl reset-failed || true
-          fi
-          sudo rm -f /run/hypeman/uffd/ci-${{ github.run_id }}-${{ github.run_attempt }}-*.env
-          rm -f "${{ runner.temp }}/hypeman-uffd-pager-${{ github.run_id }}-${{ github.run_attempt }}"
-
   report-pr-test:
-    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.pr_number != '' }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.pr_number != '' && (needs.test.result == 'success' || needs.test.result == 'failure') }}
     needs: test
     runs-on: ubuntu-latest
     permissions:
@@ -388,22 +320,26 @@ jobs:
             --field target_url="$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID"
 
   test-darwin:
+    if: ${{ github.repository == 'kernel/hypeman' && (!inputs.pr_head_repo || inputs.pr_head_repo == github.repository) && (!inputs.pr_head_sha || inputs.pr_head_sha == github.sha) }}
     runs-on: [self-hosted, macos, arm64]
+    permissions:
+      contents: read
+      id-token: write
     concurrency:
       group: macos-ci-test-${{ inputs.pr_head_sha || github.ref }}
       cancel-in-progress: true
     env:
       DATA_DIR: /tmp/hypeman-ci-${{ github.run_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
-          repository: ${{ env.TEST_SOURCE_REPO }}
-          ref: ${{ env.TEST_SOURCE_REF }}
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v6.5.0
         with:
-          go-version: '1.25.4'
+          go-version-file: go.mod
           cache: false
+      - name: Show macOS and SDK versions
+        run: sw_vers && xcrun --sdk macosx --show-sdk-version
       - name: Ensure Docker is running
         run: |
           if docker info >/dev/null 2>&1; then
@@ -431,11 +367,10 @@ jobs:
           done
 
           docker info
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
+      - name: Login to Docker Hub with OIDC
+        uses: docker/login-action@v4.7.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+          username: onkernel
       - name: Install dependencies
         run: |
           brew list e2fsprogs &>/dev/null || brew install e2fsprogs
@@ -487,9 +422,9 @@ jobs:
         env:
           HYPEMAN_RUN_BUILDER_INTEGRATION_TEST: "1"
         run: |
-          # Self-hosted runners retain Docker layers across jobs. Reclaim them so
-          # the builder image and two VZ builds have predictable disk headroom.
-          docker system prune --all --force --volumes
+          # Self-hosted runners retain Docker layers across jobs. Prune only
+          # what is stale, and fall back to a full prune when host disk is low.
+          bash scripts/docker-ci-cleanup.sh
           PATH="/opt/homebrew/opt/e2fsprogs/sbin:$PATH" \
             go test -count=1 -tags containers_image_openpgp \
               -run='^TestBuilderPersistentCacheReuse$' -timeout=20m -v ./integration
@@ -503,18 +438,19 @@ jobs:
   e2e-install:
     runs-on: [self-hosted, macos, arm64]
     needs: test-darwin
+    permissions:
+      contents: read
+      id-token: write
     concurrency:
       group: macos-ci-e2e-${{ inputs.pr_head_sha || github.ref }}
       cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
-          repository: ${{ env.TEST_SOURCE_REPO }}
-          ref: ${{ env.TEST_SOURCE_REF }}
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v6.5.0
         with:
-          go-version: '1.25.4'
+          go-version-file: go.mod
           cache: false
       - name: Install dependencies
         run: |
@@ -533,14 +469,13 @@ jobs:
             sleep 2
           done
           docker info >/dev/null
-          # Self-hosted runners retain Docker layers across jobs. Start the
-          # install E2E with deterministic headroom for its builder image.
-          docker system prune --all --force --volumes
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
+          # Self-hosted runners retain Docker layers across jobs. Prune only
+          # what is stale, and fall back to a full prune when host disk is low.
+          bash scripts/docker-ci-cleanup.sh
+      - name: Login to Docker Hub with OIDC
+        uses: docker/login-action@v4.7.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+          username: onkernel
       - name: Build E2E install artifacts
         env:
           GITHUB_TOKEN: ${{ github.token }}

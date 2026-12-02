@@ -17,6 +17,9 @@ type imageMetadata struct {
 	Name              string              `json:"name"`   // Normalized ref (tag or digest)
 	Digest            string              `json:"digest"` // Always present: sha256:...
 	Platform          string              `json:"platform,omitempty"`
+	MacOS             *MacOSImage         `json:"macos,omitempty"`
+	MacOSDiskLayers   int                 `json:"macos_disk_layers,omitempty"`   // length of the macOS boot disk chain
+	MacOSDiskDiffIDs  []string            `json:"macos_disk_diff_ids,omitempty"` // OCI diff ID of each chain layer; empty for local imports
 	Status            string              `json:"status"`
 	Error             *string             `json:"error,omitempty"`
 	Request           *CreateImageRequest `json:"request,omitempty"`
@@ -64,6 +67,7 @@ func (m *imageMetadata) toImage() *Image {
 		Name:      m.Name,
 		Digest:    m.Digest,
 		Platform:  platform,
+		MacOS:     m.MacOS,
 		Status:    m.Status,
 		Error:     m.Error,
 		CreatedAt: m.CreatedAt,
@@ -112,14 +116,10 @@ type imageLayout struct {
 // once content metadata is ready, content becomes canonical even if its disk
 // is missing so callers report the corruption instead of mixing layouts.
 func resolveImageLayout(p *paths.Paths, repository, digestHex string) imageLayout {
-	legacy := imageLayout{
-		dir:      p.ImageDigestDir(repository, digestHex),
-		metadata: p.ImageMetadata(repository, digestHex),
-		disk:     p.ImageDigestPath(repository, digestHex),
-	}
+	legacy := legacyLayout(p, repository, digestHex)
 	content := contentLayout(p, digestHex)
 
-	if legacyImageExists(p, repository, digestHex) {
+	if legacyImageExists(legacy) {
 		contentStatus, contentOK := metadataStatus(content.metadata)
 		if !contentOK || contentStatus != StatusReady {
 			return legacy
@@ -135,12 +135,12 @@ func resolveImageLayout(p *paths.Paths, repository, digestHex string) imageLayou
 }
 
 func contentLayout(p *paths.Paths, digestHex string) imageLayout {
-	return imageLayout{
+	return withMachineDisk(imageLayout{
 		dir:      p.ImageContentDir(digestHex),
 		metadata: p.ImageContentMetadata(digestHex),
 		disk:     p.ImageContentPath(digestHex),
 		content:  true,
-	}
+	})
 }
 
 func pathExists(path string) bool {
@@ -152,9 +152,26 @@ func digestDir(p *paths.Paths, repository, digestHex string) string {
 	return resolveImageLayout(p, repository, digestHex).dir
 }
 
-func legacyImageExists(p *paths.Paths, repository, digestHex string) bool {
-	_, metadataErr := os.Stat(p.ImageMetadata(repository, digestHex))
-	_, diskErr := os.Stat(p.ImageDigestPath(repository, digestHex))
+func legacyLayout(p *paths.Paths, repository, digestHex string) imageLayout {
+	return withMachineDisk(imageLayout{dir: p.ImageDigestDir(repository, digestHex), metadata: p.ImageMetadata(repository, digestHex), disk: p.ImageDigestPath(repository, digestHex)})
+}
+
+// machineDiskFile is the base of a macOS machine image's ASIF boot disk chain,
+// whether imported locally or pulled. Rootfs images use erofs or ext4 instead.
+const machineDiskFile = "disk.0.asif" // MacOSDiskLayerFile(0)
+
+// withMachineDisk points layout at a machine image's base disk when the directory
+// has one. Rootfs layouts never do, so a stat is enough to pick the file.
+func withMachineDisk(layout imageLayout) imageLayout {
+	if base := filepath.Join(layout.dir, machineDiskFile); pathExists(base) {
+		layout.disk = base
+	}
+	return layout
+}
+
+func legacyImageExists(layout imageLayout) bool {
+	_, metadataErr := os.Stat(layout.metadata)
+	_, diskErr := os.Stat(layout.disk)
 	return metadataErr == nil && diskErr == nil
 }
 

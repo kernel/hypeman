@@ -42,6 +42,14 @@ func (m *manager) restoreInstance(
 		log.ErrorContext(ctx, "failed to load instance metadata", "instance_id", id, "error", err)
 		return nil, err
 	}
+	if err := m.admitGuestOperation(&meta.StoredMetadata); err != nil {
+		return nil, err
+	}
+	release, err := m.admitMacOSBoot(ctx, &meta.StoredMetadata)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	inst := m.toInstance(ctx, meta)
 	stored := &meta.StoredMetadata
@@ -64,16 +72,19 @@ func (m *manager) restoreInstance(
 	// deep in storage configuration ("disk image not found"), retrying for ~60s
 	// and surfacing as an opaque 500; resolving it up front (mirroring start)
 	// returns images.ErrNotFound fast so the handler maps it to 404.
-	imageCtx, imageSpanEnd := m.startLifecycleStep(ctx, "resolve_image",
-		attribute.String("instance_id", id),
-		attribute.String("hypervisor", string(stored.HypervisorType)),
-		attribute.String("operation", "resolve_image"),
-	)
-	_, err = m.imageManager.GetImage(imageCtx, bootImageRef(stored))
-	imageSpanEnd(err)
-	if err != nil {
-		log.ErrorContext(ctx, "failed to resolve image for restore", "instance_id", id, "image", bootImageRef(stored), "error", err)
-		return nil, fmt.Errorf("get image: %w", err)
+	// macOS boots the disk and aux storage cloned at create time, as in start.
+	if stored.MacOS == nil {
+		imageCtx, imageSpanEnd := m.startLifecycleStep(ctx, "resolve_image",
+			attribute.String("instance_id", id),
+			attribute.String("hypervisor", string(stored.HypervisorType)),
+			attribute.String("operation", "resolve_image"),
+		)
+		_, err = m.imageManager.GetImage(imageCtx, bootImageRef(stored))
+		imageSpanEnd(err)
+		if err != nil {
+			log.ErrorContext(ctx, "failed to resolve image for restore", "instance_id", id, "image", bootImageRef(stored), "error", err)
+			return nil, fmt.Errorf("get image: %w", err)
+		}
 	}
 
 	// 2b. Validate aggregate resource limits before allocating resources (if configured)
@@ -135,8 +146,9 @@ func (m *manager) restoreInstance(
 		}
 	}
 
-	// 4. Recreate or allocate network if network enabled
-	if stored.NetworkEnabled {
+	// 4. Recreate or allocate network if network enabled. A macOS guest keeps the MAC
+	// in its saved configuration, and vmnet supplies the address, so no TAP is allocated.
+	if stored.usesLinuxNetwork() {
 		networkCtx, networkSpanEnd := m.startLifecycleStep(ctx, "restore_network",
 			attribute.String("instance_id", id),
 			attribute.String("hypervisor", string(stored.HypervisorType)),
@@ -265,12 +277,6 @@ func (m *manager) restoreInstance(
 		proxyRegistered = true
 	}
 
-	restoreOptions, err := m.firecrackerSnapshotRestoreOptions(stored, snapshotDir)
-	if err != nil {
-		releaseNetwork()
-		return nil, fmt.Errorf("configure snapshot memory backend: %w", err)
-	}
-
 	restoreSlotCtx, restoreSlotSpanEnd := m.startLifecycleStep(ctx, "restore_capacity_wait",
 		attribute.String("instance_id", id),
 		attribute.String("hypervisor", string(stored.HypervisorType)),
@@ -299,14 +305,35 @@ func (m *manager) restoreInstance(
 	)
 	log.InfoContext(ctx, "restoring from snapshot", "instance_id", id, "snapshot_dir", snapshotDir, "hypervisor", stored.HypervisorType)
 	// restoreFromSnapshot records the hypervisor process identity on stored.
-	_, hv, err := m.restoreFromSnapshot(restoreCtx, stored, snapshotDir, restoreOptions)
+	_, hv, err := m.restoreFromSnapshot(restoreCtx, stored, snapshotDir)
 	restoreSpanEnd(err)
 	if err != nil {
 		log.ErrorContext(ctx, "failed to restore from snapshot", "instance_id", id, "error", err)
-		m.closeFirecrackerUFFDSession(ctx, stored)
 		// Cleanup network on failure
 		releaseNetwork()
 		return nil, err
+	}
+	// The snapshot carries the VMM's network limiters from when it was taken;
+	// re-apply only when the limits changed since then, or that is unknown.
+	limits := NetworkLimits{Download: stored.NetworkBandwidthDownload, Upload: stored.NetworkBandwidthUpload}
+	if stored.usesLinuxNetwork() && (stored.SnapshotNetworkLimits == nil || *stored.SnapshotNetworkLimits != limits) {
+		if err := updateVMMNetworkRateLimits(ctx, hv, stored.NetworkBandwidthDownload, stored.NetworkBandwidthUpload); err != nil {
+			log.ErrorContext(ctx, "failed to apply network rate limits after restore", "instance_id", id, "error", err)
+			// Not every VMM supports a graceful Shutdown, so kill the restored process.
+			if killErr := m.killHypervisor(context.WithoutCancel(ctx), &Instance{StoredMetadata: *stored}); killErr != nil {
+				log.ErrorContext(ctx, "failed to kill hypervisor after restore failure", "instance_id", id, "error", killErr)
+				return nil, errors.Join(err, killErr)
+			}
+			releaseNetwork()
+			return nil, err
+		}
+	}
+	// A macOS guest allocates no host network here, so there is none to release.
+	if stored.MacOS != nil {
+		if err := m.invalidateMacOSCheckpoint(id); err != nil {
+			hv.Shutdown(ctx)
+			return nil, err
+		}
 	}
 
 	// 6. Transition: Paused → Running (resume)
@@ -321,7 +348,6 @@ func (m *manager) restoreInstance(
 		log.ErrorContext(ctx, "failed to resume VM", "instance_id", id, "error", err)
 		// Cleanup on failure
 		hv.Shutdown(ctx)
-		m.closeFirecrackerUFFDSession(ctx, stored)
 		releaseNetwork()
 		return nil, fmt.Errorf("resume vm failed: %w", err)
 	}
@@ -349,7 +375,6 @@ func (m *manager) restoreInstance(
 			reconfigureSpanEnd(err)
 			log.ErrorContext(ctx, "failed to configure guest network after restore", "instance_id", id, "error", err)
 			_ = hv.Shutdown(ctx)
-			m.closeFirecrackerUFFDSession(ctx, stored)
 			m.rollbackAdmissionAllocationActive(stored)
 			releaseNetwork()
 			return nil, fmt.Errorf("configure guest network after restore: %w", err)
@@ -365,7 +390,7 @@ func (m *manager) restoreInstance(
 		if err := restoreRetainedSnapshotBase(snapshotDir, retainedBaseDir); err != nil {
 			log.WarnContext(ctx, "failed to retain snapshot base after restore", "instance_id", id, "error", err)
 		}
-	} else {
+	} else if stored.MacOS == nil {
 		log.InfoContext(ctx, "deleting snapshot after successful restore", "instance_id", id)
 		os.RemoveAll(snapshotDir) // Best effort, ignore errors
 	}
@@ -378,9 +403,7 @@ func (m *manager) restoreInstance(
 	// before markers ever hydrated we resume in Initializing.
 	resumePhase, _ := runningPhaseFromMarkers(stored)
 	stored.Phases.Record(resumePhase, time.Now().UTC())
-	// The one-shot restore has been consumed, but a UFFD-backed VM keeps its
-	// pager session serving faults until the next standby or stop closes it.
-	stored.FirecrackerUseUFFDOnNextRestore = false
+	stored.SnapshotNetworkLimits = nil
 	meta = &metadata{StoredMetadata: *stored}
 	if err := m.saveMetadata(meta); err != nil {
 		// VM is running but metadata failed
@@ -430,7 +453,6 @@ func (m *manager) restoreFromSnapshot(
 	ctx context.Context,
 	stored *StoredMetadata,
 	snapshotDir string,
-	opts hypervisor.RestoreOptions,
 ) (int, hypervisor.Hypervisor, error) {
 	log := logger.FromContext(ctx)
 
@@ -442,7 +464,7 @@ func (m *manager) restoreFromSnapshot(
 
 	// Restore VM from snapshot (handles process start + restore)
 	log.DebugContext(ctx, "restoring VM from snapshot", "instance_id", stored.Id, "hypervisor", stored.HypervisorType, "version", stored.HypervisorVersion, "snapshot_dir", snapshotDir)
-	pid, hv, err := starter.RestoreVM(ctx, m.paths, stored.HypervisorVersion, stored.SocketPath, snapshotDir, opts)
+	pid, hv, err := starter.RestoreVM(ctx, m.paths, stored.HypervisorVersion, stored.SocketPath, snapshotDir)
 	if err != nil {
 		return 0, nil, fmt.Errorf("restore vm: %w", err)
 	}

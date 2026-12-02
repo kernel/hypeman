@@ -256,10 +256,11 @@ func TestQEMUMicroVMEndToEnd(t *testing.T) {
 		Hypervisor:     hypervisor.TypeQEMUMicroVM,
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = deleteTestInstanceNow(context.Background(), manager, inst.Id) })
+	instanceID := inst.Id
+	t.Cleanup(func() { _ = deleteTestInstanceNow(context.Background(), manager, instanceID) })
 	require.Equal(t, hypervisor.TypeQEMUMicroVM, inst.HypervisorType)
 
-	inst, err = waitForInstanceState(ctx, manager, inst.Id, StateRunning, integrationTestTimeout(30*time.Second))
+	inst, err = waitForInstanceState(ctx, manager, instanceID, StateRunning, integrationTestTimeout(30*time.Second))
 	require.NoError(t, err)
 	require.NoError(t, waitForQEMUReady(ctx, inst.SocketPath, inst.HypervisorType, integrationTestTimeout(30*time.Second)))
 	assertHostCanReachNginx(t, inst.IP, 80, 30*time.Second)
@@ -268,7 +269,7 @@ func TestQEMUMicroVMEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, string(qemu.MachineTypeMicroVM), config)
 
-	inst, err = manager.StopInstance(ctx, inst.Id)
+	inst, err = manager.StopInstance(ctx, inst.Id, StopInstanceRequest{})
 	require.NoError(t, err)
 	require.Equal(t, StateStopped, inst.State)
 	inst, err = manager.StartInstance(ctx, inst.Id, StartInstanceRequest{})
@@ -302,11 +303,12 @@ func TestQEMUStoppedSnapshotSwitchesToMicroVM(t *testing.T) {
 		Hypervisor:     hypervisor.TypeQEMU,
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = deleteTestInstanceNow(context.Background(), manager, inst.Id) })
-	inst, err = waitForInstanceState(ctx, manager, inst.Id, StateRunning, integrationTestTimeout(30*time.Second))
+	instanceID := inst.Id
+	t.Cleanup(func() { _ = deleteTestInstanceNow(context.Background(), manager, instanceID) })
+	inst, err = waitForInstanceState(ctx, manager, instanceID, StateRunning, integrationTestTimeout(30*time.Second))
 	require.NoError(t, err)
 
-	inst, err = manager.StopInstance(ctx, inst.Id)
+	inst, err = manager.StopInstance(ctx, inst.Id, StopInstanceRequest{})
 	require.NoError(t, err)
 	require.Equal(t, StateStopped, inst.State)
 	snapshot, err := manager.CreateSnapshot(ctx, inst.Id, CreateSnapshotRequest{Kind: SnapshotKindStopped})
@@ -700,7 +702,7 @@ func TestQEMUBasicEndToEnd(t *testing.T) {
 	// Test graceful stop: StopInstance sends Shutdown RPC -> init forwards SIGTERM
 	// -> app exits -> init writes exit sentinel -> reboot(POWER_OFF) -> VM stops cleanly
 	t.Log("Testing graceful stop via StopInstance...")
-	stoppedInst, err := manager.StopInstance(ctx, inst.Id)
+	stoppedInst, err := manager.StopInstance(ctx, inst.Id, StopInstanceRequest{})
 	require.NoError(t, err, "StopInstance should succeed")
 	assert.Equal(t, StateStopped, stoppedInst.State, "Instance should be in Stopped state after StopInstance")
 

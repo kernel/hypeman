@@ -145,7 +145,7 @@ func (m *manager) allocationFromStoredMetadata(stored *StoredMetadata, active bo
 		Name:               stored.Name,
 		Vcpus:              stored.Vcpus,
 		MemoryBytes:        stored.Size + stored.HotplugSize,
-		OverlayBytes:       stored.OverlaySize,
+		OverlayBytes:       storedDiskReservationBytes(stored) - volumeOverlayBytes,
 		VolumeOverlayBytes: volumeOverlayBytes,
 		NetworkDownloadBps: stored.NetworkBandwidthDownload,
 		NetworkUploadBps:   stored.NetworkBandwidthUpload,
@@ -164,7 +164,7 @@ func admissionSocketActive(stored *StoredMetadata) bool {
 		return false
 	}
 	_, err := os.Stat(stored.SocketPath)
-	return err == nil
+	return err == nil && !macOSShimRefusing(stored)
 }
 
 func (m *manager) StartAdmissionAllocationReconciler(ctx context.Context, interval time.Duration) {

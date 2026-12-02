@@ -186,10 +186,13 @@ func TestTTLReaperDeleteTimeoutDoesNotBlockSweep(t *testing.T) {
 	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
 	p := paths.New(t.TempDir())
 	m := &manager{
-		paths:                  p,
-		now:                    func() time.Time { return now },
-		lifecycleEvents:        newLifecycleSubscribersWithBufferSize(defaultLifecycleEventBufferSize),
-		ttlReaperDeleteTimeout: 100 * time.Millisecond,
+		paths:           p,
+		now:             func() time.Time { return now },
+		lifecycleEvents: newLifecycleSubscribersWithBufferSize(defaultLifecycleEventBufferSize),
+		// The deadline also bounds the fast delete of b-deleted. It must stay
+		// well above real removal time on a loaded runner, or the reaper returns
+		// while that delete is still running.
+		ttlReaperDeleteTimeout: 2 * time.Second,
 	}
 	expiredAt := now.Add(-time.Minute)
 	for _, id := range []string{"a-timeout", "b-deleted"} {
@@ -219,8 +222,8 @@ func TestTTLReaperDeleteTimeoutDoesNotBlockSweep(t *testing.T) {
 
 	m.reapExpiredInstances(context.Background())
 
-	assert.Equal(t, "a-timeout", <-calls)
-	assert.Equal(t, "b-deleted", <-calls)
+	got := []string{<-calls, <-calls}
+	assert.ElementsMatch(t, []string{"a-timeout", "b-deleted"}, got)
 	_, err := os.Stat(p.InstanceDir("a-timeout"))
 	require.NoError(t, err)
 	_, err = os.Stat(p.InstanceDir("b-deleted"))

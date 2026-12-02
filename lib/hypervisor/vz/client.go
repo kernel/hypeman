@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"time"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
@@ -28,10 +29,16 @@ type Client struct {
 
 // NewClient creates a new vz shim client.
 func NewClient(socketPath string) (*Client, error) {
+	dialer := &net.Dialer{}
 	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return net.Dial("unix", socketPath)
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", socketPath)
 		},
+		// Callers construct VZ clients for short-lived state and lifecycle
+		// operations. A private keep-alive pool would retain one idle Unix socket
+		// pair after the client becomes unreachable, so close each connection when
+		// its response completes instead of pooling it on this one-shot transport.
+		DisableKeepAlives: true,
 	}
 	httpClient := &http.Client{
 		Transport: transport,
@@ -83,6 +90,7 @@ func (c *Client) Capabilities() hypervisor.Capabilities {
 
 func capabilities() hypervisor.Capabilities {
 	return hypervisor.Capabilities{
+		SupportsMacOSBoot: runtime.GOARCH == "arm64",
 		// Snapshot/standby support is runtime-derived: it requires Apple
 		// Silicon AND macOS 14+. An arm64-only check would overstate
 		// support on macOS 13 hosts.
@@ -254,7 +262,28 @@ func (c *Client) GetVMInfo(ctx context.Context) (*hypervisor.VMInfo, error) {
 }
 
 func (c *Client) Pause(ctx context.Context) error {
-	return c.doPut(ctx, "/api/v1/vm.pause", nil)
+	if err := c.doPut(ctx, "/api/v1/vm.pause", nil); err != nil {
+		return err
+	}
+	return c.waitForRawState(ctx, "Paused")
+}
+
+func (c *Client) ValidateSnapshotSupport(ctx context.Context) error {
+	body, err := c.doGet(ctx, "/api/v1/vm.snapshot-support")
+	if err != nil {
+		return err
+	}
+	var response struct {
+		Supported bool   `json:"supported"`
+		Reason    string `json:"reason"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return fmt.Errorf("decode snapshot support: %w", err)
+	}
+	if !response.Supported {
+		return fmt.Errorf("%w: VZ configuration cannot be saved/restored: %s", hypervisor.ErrNotSupported, response.Reason)
+	}
+	return nil
 }
 
 func (c *Client) Resume(ctx context.Context) error {
@@ -271,16 +300,16 @@ func (c *Client) Resume(ctx context.Context) error {
 }
 
 const (
-	resumeReadyTimeout      = 10 * time.Second
-	resumeReadyPollInterval = 25 * time.Millisecond
+	stateReadyTimeout      = 10 * time.Second
+	stateReadyPollInterval = 25 * time.Millisecond
 )
 
 // waitForRawState polls vm.info until the shim's raw state string equals want or
-// resumeReadyTimeout elapses. It checks the raw state (not the hypervisor.VMState
+// stateReadyTimeout elapses. It checks the raw state (not the hypervisor.VMState
 // mapping, which collapses "Resuming" into Running) so the post-condition is the
 // guest actually being in the requested state.
 func (c *Client) waitForRawState(ctx context.Context, want string) error {
-	deadline := time.Now().Add(resumeReadyTimeout)
+	deadline := time.Now().Add(stateReadyTimeout)
 	for {
 		state, err := c.rawVMState(ctx)
 		if err == nil && state == want {
@@ -290,12 +319,12 @@ func (c *Client) waitForRawState(ctx context.Context, want string) error {
 			if err != nil {
 				return fmt.Errorf("wait for vm state %q: %w", want, err)
 			}
-			return fmt.Errorf("vm did not reach state %q within %s (last state %q)", want, resumeReadyTimeout, state)
+			return fmt.Errorf("vm did not reach state %q within %s (last state %q)", want, stateReadyTimeout, state)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(resumeReadyPollInterval):
+		case <-time.After(stateReadyPollInterval):
 		}
 	}
 }

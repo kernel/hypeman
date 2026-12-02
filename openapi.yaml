@@ -211,8 +211,9 @@ components:
       properties:
         enabled:
           type: boolean
-          description: Whether automatic standby is enabled for this instance.
-          default: false
+          description: |
+            Whether automatic standby is enabled for this instance. A policy created
+            without it is disabled.
           example: true
         idle_timeout:
           type: string
@@ -526,10 +527,31 @@ components:
             OUTBOUND_OPENAI_KEY: new-rotated-key-456
         auto_standby:
           $ref: "#/components/schemas/AutoStandbyPolicy"
+          description: |
+            Fields to change on the auto-standby policy. Omitted fields keep their
+            current value, and an empty list clears that list. A disabled policy keeps
+            its idle timeout and ignore lists, so re-enabling it only needs `enabled: true`.
         health_check:
           $ref: "#/components/schemas/HealthCheck"
         restart_policy:
           $ref: "#/components/schemas/RestartPolicy"
+        network:
+          type: object
+          description: |
+            Network bandwidth limits to update. Omitted fields keep their current value,
+            and values must be greater than zero. Running, initializing and paused
+            instances are reshaped immediately; stopped and standby instances apply the
+            new limits on their next start or restore. Other states return 409, as does
+            an increase the host's network capacity can't admit.
+          properties:
+            bandwidth_download:
+              type: string
+              description: Download bandwidth limit (external→VM, e.g., "1Gbps", "125MB/s").
+              example: "1Gbps"
+            bandwidth_upload:
+              type: string
+              description: Upload bandwidth limit (VM→external, e.g., "1Gbps", "125MB/s").
+              example: "1Gbps"
         ttl:
           type: string
           description: Relative lifetime from when this update is committed, in Go duration format. Use "0s" to disable automatic expiration. Mutually exclusive with expires_at.
@@ -557,11 +579,11 @@ components:
         platform:
           type: string
           pattern: '^[a-z0-9]+/[a-z0-9]+(/[a-z0-9.]+)?$'
-          description: 'Target platform as os/arch[/variant] (e.g. "linux/amd64"), matching Docker --platform. Omit for the host platform. Not a fixed enum: the os/arch[/variant] grammar is validated server-side and invalid values return 400 invalid_platform. Only os "linux" with arch amd64 or arm64 is accepted today.'
+          description: 'Target platform as os/arch[/variant]. Linux container guests support amd64 and arm64. Experimental darwin/arm64 guests require an offline-imported macOS disk image and vz on Apple silicon. Omit to use the cached native image or host platform.'
           example: linux/amd64
         size:
           type: string
-          description: Base memory size (human-readable format like "1GB", "512MB", "2G")
+          description: Base memory size (human-readable format like "1GB", "512MB", "2G"). macOS guests default to their image's memory; explicit sizes must be at least 4 GiB in whole MiB and within VZ host limits.
           default: "1GB"
           example: "2GB"
         hotplug_size:
@@ -570,7 +592,7 @@ components:
           example: "2GB"
         overlay_size:
           type: string
-          description: Writable overlay disk size (human-readable format like "10GB", "50G")
+          description: Writable overlay disk size (human-readable format like "10GB", "50G"). Omit this field for macOS guests, which clone the image's complete boot disk instead.
           default: "10GB"
           example: "20GB"
         disk_io_bps:
@@ -579,7 +601,7 @@ components:
           example: "100MB/s"
         vcpus:
           type: integer
-          description: Number of virtual CPUs
+          description: Number of virtual CPUs. macOS guests default to their image's vCPUs; explicit counts must be at least 2 and within VZ host limits.
           default: 2
           example: 2
         env:
@@ -850,6 +872,19 @@ components:
         compression:
           description: Compression settings to use for this snapshot. Overrides instance and server defaults.
           $ref: "#/components/schemas/SnapshotCompressionConfig"
+
+    StopInstanceRequest:
+      type: object
+      properties:
+        force:
+          type: boolean
+          default: false
+          description: |
+            Power the VM off without asking the guest to shut down. Use when the
+            guest state will be discarded, for example before restoring a snapshot.
+            A forced stop of a macOS guest is never graceful, so it cannot be used
+            for a stopped snapshot or fork until the guest is booted and stopped
+            gracefully again.
 
     StandbyInstanceRequest:
       type: object
@@ -1249,7 +1284,7 @@ components:
         network_rx_bytes:
           type: integer
           format: int64
-          description: Total network bytes received by the VM (from TAP interface)
+          description: Total network bytes received by the VM (from TAP interface). Always 0 for macOS guests, which use NAT with no per-instance interface.
           example: 12345678
         network_tx_bytes:
           type: integer
@@ -1788,7 +1823,7 @@ components:
           example: 1024
         available:
           type: integer
-          description: "Number of virtual functions currently able to create this profile. Best-effort: creating an instance may reduce availability on sibling functions sharing GPU framebuffer."
+          description: "Number of additional instances of this profile the host can take if only this profile is added. Counts for different profiles are not additive: an instance of one profile can reduce availability of others on the same GPU."
           example: 59
     
     PassthroughDevice:
@@ -2989,7 +3024,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         409:
-          description: Invalid state or instance expiration deadline already passed
+          description: Invalid state, instance expiration deadline already passed, or insufficient network capacity
           content:
             application/json:
               schema:
@@ -3074,6 +3109,12 @@ paths:
                 $ref: "#/components/schemas/Instance"
         404:
           description: Instance not found, or the instance's image no longer exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        400:
+          description: Request not supported for this guest type
           content:
             application/json:
               schema:
@@ -3554,7 +3595,7 @@ paths:
   
   /instances/{id}/stop:
     post:
-      summary: Stop instance (graceful shutdown)
+      summary: Stop instance (graceful shutdown, or forced power-off)
       operationId: stopInstance
       security:
         - bearerAuth: []
@@ -3565,6 +3606,12 @@ paths:
           schema:
             type: string
           description: Instance ID or name
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StopInstanceRequest"
       responses:
         200:
           description: Instance stopped
@@ -3702,6 +3749,12 @@ paths:
             text/event-stream:
               schema:
                 type: string
+        501:
+          description: Not implemented - this log source does not exist for this guest type
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         404:
           description: Instance not found
           content:
@@ -3761,6 +3814,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         409:
           description: Instance not in running state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        501:
+          description: Not implemented for this guest type
           content:
             application/json:
               schema:
@@ -3871,6 +3930,9 @@ paths:
         Places a hold that prevents the auto-standby controller from putting the
         instance into standby before `hold_until`, and cancels any queued
         auto-standby attempt.
+
+        A hold lasts the policy's `idle_timeout`, capped by the server's
+        `auto_standby.max_hold` setting (10s by default).
 
         Each hold replaces the instance's previous hold, so `hold_until` always
         reflects the most recent call. Holding again after the policy's
@@ -4514,6 +4576,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        501:
+          description: Not implemented - unsupported in macOS-only mode
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         409:
           description: Conflict - ingress with this name already exists or hostname in use
           content:
@@ -4659,6 +4727,25 @@ paths:
                 dockerfile:
                   type: string
                   description: Dockerfile content. Required if not included in the source tarball.
+                registry_credentials:
+                  type: string
+                  format: password
+                  maxLength: 65536
+                  writeOnly: true
+                  description: |
+                    JSON object mapping exact registry hosts (no scheme or path) to
+                    objects with required username/password strings and optional RFC3339
+                    expires_at. At most 16 registries; credentials
+                    cannot override Hypeman's local output registry. No CR/LF in values.
+                    Held in host memory for at most 30 minutes from submission, or the
+                    earliest expires_at, including queue time. Passed to the ephemeral
+                    builder's Docker auth config over vsock, never saved in host build
+                    metadata/config, and removed at build completion/cancellation.
+                    Requires an updated builder image. No automatic refresh or restart
+                    recovery: resubmit interrupted/expired builds with fresh credentials.
+                    Credentialed builds pull directly in BuildKit rather than populating
+                    the shared base-image mirror. Omit or use {} for existing behavior.
+                  example: '{"registry.example":{"username":"AWS","password":"<temporary-token>"}}'
                 base_image_digest:
                   type: string
                   description: Optional pinned base image digest
@@ -4728,6 +4815,12 @@ paths:
                 $ref: "#/components/schemas/Error"
         404:
           description: Builder not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        501:
+          description: Not implemented - unsupported in macOS-only mode
           content:
             application/json:
               schema:
