@@ -806,7 +806,7 @@ func (m *manager) listInstances(ctx context.Context) ([]Instance, error) {
 	log := logger.FromContext(ctx)
 	log.DebugContext(ctx, "listing all instances")
 
-	files, _, err := m.walkMetadataFiles(&timings)
+	files, _, err := m.walkCanonicalMetadataFiles(&timings)
 	if err != nil {
 		log.ErrorContext(ctx, "failed to list metadata files", "error", err)
 		return nil, err

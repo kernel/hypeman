@@ -110,10 +110,14 @@ func TestPendingForkExecFailureClearsIntent(t *testing.T) {
 func TestPendingForkNetworkReservationSurvivesRestart(t *testing.T) {
 	m, _ := setupTestManager(t)
 	const id = "fork-with-address"
-	savePendingForkFixture(t, m, id, true, func(s *StoredMetadata) { s.NetworkEnabled = true })
+	savePendingForkFixture(t, m, id, true, func(s *StoredMetadata) { s.NetworkEnabled = true; s.ForkTAPUnallocated = true })
 	meta, err := m.loadMetadata(id)
 	require.NoError(t, err)
-	meta.IP, meta.MAC = "10.10.10.2", "02:00:00:00:00:02"
+	require.NoError(t, m.forkNetworkReservation(meta)(&network.NetworkConfig{IP: "10.10.10.2", MAC: "02:00:00:00:00:02"}))
+	onDisk, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	require.False(t, onDisk.ForkTAPUnallocated)
+	require.Equal(t, meta.IP, onDisk.IP)
 	// Keep exactly the disk state produced before exec for a second manager,
 	// with no access to the original allocator or process handle.
 	p := paths.New(t.TempDir())

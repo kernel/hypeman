@@ -3,6 +3,7 @@ package instances
 import (
 	"context"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,4 +81,29 @@ func TestReconcileTAPsPreservesPausedGuest(t *testing.T) {
 	require.NoError(t, os.Remove(m.paths.InstanceDir("paused")+"/fc.sock"))
 	m.reconcileTAPs(context.Background())
 	assert.Equal(t, []string{"running"}, net.preserved)
+}
+
+func TestTAPPreserveListWaitsForParkedSource(t *testing.T) {
+	m, id := newLifecycleNoopManagerWithInstance(t, StateRunning, time.Now().UTC())
+	source := m.paths.InstanceDir(id)
+	parked := paths.ForkBackupPath(source, 1)
+	unlock := sync.OnceFunc(hypervisor.LockSnapshotSourceAliasMutation())
+	defer unlock()
+	require.NoError(t, os.Rename(source, parked))
+	started := make(chan struct{})
+	listed := make(chan []Instance, 1)
+	go func() {
+		close(started)
+		instances, _ := m.ListInstances(t.Context(), nil)
+		listed <- instances
+	}()
+	<-started
+	select {
+	case <-listed:
+		t.Fatal("inventory completed while source was parked")
+	case <-time.After(25 * time.Millisecond):
+	}
+	require.NoError(t, os.Rename(parked, source))
+	unlock()
+	require.Contains(t, TAPPreserveIDs(<-listed), id)
 }

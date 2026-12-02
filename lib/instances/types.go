@@ -106,6 +106,9 @@ type StoredMetadata struct {
 	// short by a crash or kill, so its caller never got an answer; startup
 	// deletes it instead of leaving it behind holding its resources.
 	ForkPending bool `json:"fork_pending,omitempty"`
+	// True until the allocator accepts a new fork's TAP name. Older records
+	// omit it, so recovery still checks for a TAP even without a saved IP.
+	ForkTAPUnallocated bool `json:"fork_tap_unallocated,omitempty"`
 
 	// Resources (matching Cloud Hypervisor terminology)
 	Size                     int64 // Base memory in bytes

@@ -265,9 +265,7 @@ func (m *manager) listMetadataFiles() ([]string, error) {
 // fail-closed callers treat an unreadable instance as an error instead of
 // silently missing it.
 func (m *manager) listMetadataFilesStrict() ([]string, error) {
-	// Capture canonical IDs before checking individual records for device ownership.
-	defer hypervisor.LockSnapshotSourceAliasReaders()()
-	files, statErrs, err := m.walkMetadataFiles(nil)
+	files, statErrs, err := m.walkCanonicalMetadataFiles(nil)
 	if err != nil {
 		return nil, err
 	}
@@ -275,6 +273,15 @@ func (m *manager) listMetadataFilesStrict() ([]string, error) {
 		return nil, errors.Join(statErrs...)
 	}
 	return files, nil
+}
+
+// A directory temporarily parked by a restore is still a real instance. A
+// resource inventory must not miss it between ReadDir and the metadata reads.
+func (m *manager) walkCanonicalMetadataFiles(timings *metadataScanTimings) ([]string, []error, error) {
+	start := time.Now()
+	defer hypervisor.LockSnapshotSourceAliasReaders()()
+	timings.lap(metadataScanStepAliasLockWait, "", start)
+	return m.walkMetadataFiles(timings)
 }
 
 // walkMetadataFiles returns readable metadata paths plus one error per

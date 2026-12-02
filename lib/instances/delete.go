@@ -172,8 +172,8 @@ func (m *manager) deleteInstanceWithOptions(
 			attribute.String("operation", "release_network"),
 		)
 		var err error
-		if networkAlloc == nil && stored.ForkPending {
-			// A fork restore creates its TAP before it saves the IP and MAC.
+		if networkAlloc == nil && stored.ForkPending && !stored.ForkTAPUnallocated {
+			// Older forks may own a TAP without a saved IP and MAC.
 			err = m.networkManager.ReleaseByInstanceID(releaseNetworkCtx, id)
 		} else {
 			err = m.networkManager.ReleaseAllocation(releaseNetworkCtx, networkAlloc)

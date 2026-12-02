@@ -9,7 +9,19 @@ import (
 	"runtime"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
+	"github.com/kernel/hypeman/lib/network"
 )
+
+func (m *manager) forkNetworkReservation(meta *metadata) func(*network.NetworkConfig) error {
+	if !meta.ForkPending {
+		return nil
+	}
+	return func(net *network.NetworkConfig) error {
+		meta.IP, meta.MAC = net.IP, net.MAC
+		meta.ForkTAPUnallocated = false
+		return m.writeMetadataFile(meta, false)
+	}
+}
 
 func (m *manager) forkLaunchContext(ctx context.Context, stored *StoredMetadata) context.Context {
 	if !stored.ForkPending || (runtime.GOOS != "linux" && !stored.NetworkEnabled) {

@@ -168,11 +168,12 @@ func (m *manager) restoreInstance(
 				attribute.String("operation", "restore_network_create_allocation"),
 			)
 			netConfig, err := m.networkManager.CreateAllocation(allocateCtx, network.AllocateRequest{
-				InstanceID:    id,
-				InstanceName:  stored.Name,
-				DownloadBps:   stored.NetworkBandwidthDownload,
-				UploadBps:     stored.NetworkBandwidthUpload,
-				UploadCeilBps: stored.NetworkBandwidthUpload * int64(m.networkManager.GetUploadBurstMultiplier()),
+				BeforeCreateTAP: m.forkNetworkReservation(meta),
+				InstanceID:      id,
+				InstanceName:    stored.Name,
+				DownloadBps:     stored.NetworkBandwidthDownload,
+				UploadBps:       stored.NetworkBandwidthUpload,
+				UploadCeilBps:   stored.NetworkBandwidthUpload * int64(m.networkManager.GetUploadBurstMultiplier()),
 			})
 			allocateSpanEnd(err)
 			if err != nil {

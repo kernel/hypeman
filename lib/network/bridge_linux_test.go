@@ -48,6 +48,28 @@ func TestTAPReservationRefusesCollidingGuestWithoutAllocation(t *testing.T) {
 	require.Empty(t, m.pendingAllocations)
 }
 
+func TestCreateAllocationRecordsOnlyAcceptedTAPNames(t *testing.T) {
+	p := paths.New(t.TempDir())
+	m := &manager{paths: p, config: &config.Config{}}
+	m.setDefaultNetwork(newDefaultNetwork("br-test", "10.10.10.0/30", "10.10.10.1"))
+	const owner = "abcdefgh-owner"
+	require.NoError(t, os.MkdirAll(p.InstanceDir(owner), 0755))
+	writeErr := errors.New("cannot record network reservation")
+	calls := 0
+	req := AllocateRequest{InstanceID: "abcdefgh-child", InstanceName: "child", BeforeCreateTAP: func(*NetworkConfig) error {
+		calls++
+		return writeErr
+	}}
+	_, err := m.CreateAllocation(t.Context(), req)
+	require.ErrorContains(t, err, "also matches guest "+owner)
+	require.Zero(t, calls)
+	require.NoError(t, os.Remove(p.InstanceDir(owner)))
+	_, err = m.CreateAllocation(t.Context(), req)
+	require.ErrorIs(t, err, writeErr)
+	require.Equal(t, 1, calls)
+	require.Empty(t, m.pendingAllocations, "a rejected write must not reserve an address")
+}
+
 func TestParseBridgeFilters(t *testing.T) {
 	output := `filter parent 1: protocol all pref 1 basic chain 0
 filter parent 1: protocol all pref 1 basic chain 0 handle 0x1 flowid 1:a3f2

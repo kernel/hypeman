@@ -402,6 +402,7 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 	}
 
 	forkMeta.ForkPending = true
+	forkMeta.ForkTAPUnallocated = forkMeta.usesLinuxNetwork()
 	newMeta := &metadata{StoredMetadata: forkMeta}
 	if err := m.saveForkMetadata(ctx, newMeta); err != nil {
 		return nil, false, err
@@ -627,10 +628,12 @@ func (m *manager) completeFork(ctx context.Context, id string, target State) (*I
 	}
 	if meta.ForkPending {
 		meta.ForkPending = false
+		meta.ForkTAPUnallocated = false
 		if err := m.saveMetadataDurably(meta); err != nil {
 			// A directory sync can fail after the rename installed the clear.
 			// Keep a failed delete discoverable by the next startup.
 			meta.ForkPending = true
+			meta.ForkTAPUnallocated = inst.ForkTAPUnallocated
 			if markErr := m.saveMetadataDurably(meta); markErr != nil {
 				return nil, errors.Join(fmt.Errorf("save completed fork metadata: %w", err), fmt.Errorf("restore pending mark: %w", markErr))
 			}
@@ -638,6 +641,7 @@ func (m *manager) completeFork(ctx context.Context, id string, target State) (*I
 		}
 	}
 	inst.ForkPending = false
+	inst.ForkTAPUnallocated = false
 	return &inst, nil
 }
 

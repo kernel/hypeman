@@ -52,6 +52,13 @@ func (m *manager) CreateAllocation(ctx context.Context, req AllocateRequest) (*N
 		return nil, err
 	}
 
+	if req.BeforeCreateTAP != nil {
+		if err := req.BeforeCreateTAP(netConfig); err != nil {
+			m.forgetPendingAllocation(req.InstanceID)
+			return nil, fmt.Errorf("record network reservation: %w", err)
+		}
+	}
+
 	// Addresses are reused. Drop what the host remembers about this one so the
 	// first packet to the new guest is resolved, not sent to the previous
 	// owner's MAC until that entry times out. Isolated networks pin the entry

@@ -131,8 +131,9 @@ func (m *manager) startInstance(
 			attribute.Bool("network_enabled", true),
 		)
 		netConfig, err = m.networkManager.CreateAllocation(networkCtx, network.AllocateRequest{
-			InstanceID:   id,
-			InstanceName: stored.Name,
+			BeforeCreateTAP: m.forkNetworkReservation(meta),
+			InstanceID:      id,
+			InstanceName:    stored.Name,
 		})
 		networkSpanEnd(err)
 		if err != nil {

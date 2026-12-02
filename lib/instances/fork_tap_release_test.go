@@ -43,3 +43,23 @@ func TestRecoveryRetriesFailedForkTAPRelease(t *testing.T) {
 	require.Equal(t, []string{fork, fork}, release.ids)
 	require.NoDirExists(t, m.paths.InstanceDir(fork))
 }
+
+func TestRejectedForkDoesNotReleaseAnotherGuestsTAP(t *testing.T) {
+	m, _ := setupTestManager(t)
+	const source = "abcdefgh-source"
+	createStoppedSnapshotSourceFixture(t, m, source, source, m.defaultHypervisor)
+	meta, err := m.loadMetadata(source)
+	require.NoError(t, err)
+	meta.NetworkEnabled = true
+	require.NoError(t, m.saveMetadata(meta))
+	fork, _, err := m.forkInstanceFromStoppedOrStandby(t.Context(), source, ForkInstanceRequest{Name: "child"}, false)
+	require.NoError(t, err)
+	require.True(t, fork.ForkTAPUnallocated)
+	// The allocator refused the name before its BeforeCreateTAP callback.
+	release := &failingTAPRelease{Manager: m.networkManager, err: errors.New("TAP belongs to an existing guest")}
+	m.networkManager = release
+	m.RecoverInterruptedForks(t.Context())
+	require.Empty(t, release.ids)
+	require.NoDirExists(t, fork.DataDir)
+	require.DirExists(t, m.paths.InstanceDir(source))
+}

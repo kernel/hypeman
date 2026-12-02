@@ -565,6 +565,7 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 	}
 
 	forkMeta.ForkPending = true
+	forkMeta.ForkTAPUnallocated = forkMeta.usesLinuxNetwork()
 	newMeta := &metadata{StoredMetadata: forkMeta}
 	if forkMeta.MacOS != nil {
 		if err := m.saveMacOSSnapshotFork(ctx, newMeta); err != nil {
