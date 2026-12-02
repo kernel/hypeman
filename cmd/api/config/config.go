@@ -184,6 +184,10 @@ type AutoStandbyConfig struct {
 	// MaxConcurrent caps how many auto-standby operations (VM pause + memory
 	// snapshot write) run at once per host.
 	MaxConcurrent int `koanf:"max_concurrent"`
+	// MaxHold caps how long an auto-standby hold lasts. A hold only needs to
+	// cover connection setup, not the instance's whole idle timeout.
+	MaxHold         string        `koanf:"max_hold"`
+	MaxHoldDuration time.Duration `koanf:"-"` // parsed by Validate
 }
 
 // RegistryConfig holds OCI registry settings.
@@ -451,6 +455,7 @@ func defaultConfig() *Config {
 
 		AutoStandby: AutoStandbyConfig{
 			MaxConcurrent: 16,
+			MaxHold:       "10s",
 		},
 
 		Registry: RegistryConfig{
@@ -787,6 +792,14 @@ func (c *Config) Validate() error {
 	if c.AutoStandby.MaxConcurrent <= 0 {
 		return fmt.Errorf("auto_standby.max_concurrent must be positive, got %d", c.AutoStandby.MaxConcurrent)
 	}
+	maxHold, err := time.ParseDuration(c.AutoStandby.MaxHold)
+	if err != nil {
+		return fmt.Errorf("auto_standby.max_hold must be a valid duration, got %q: %w", c.AutoStandby.MaxHold, err)
+	}
+	if maxHold <= 0 {
+		return fmt.Errorf("auto_standby.max_hold must be positive, got %q", c.AutoStandby.MaxHold)
+	}
+	c.AutoStandby.MaxHoldDuration = maxHold
 	if err := validateDuration("images.auto_delete.unused_for", c.Images.AutoDelete.UnusedFor); err != nil {
 		return err
 	}

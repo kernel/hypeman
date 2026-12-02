@@ -101,6 +101,9 @@ type ControllerOptions struct {
 	// Standby writes the VM's memory snapshot to disk, so the cap bounds
 	// concurrent snapshot IO. Defaults to 16 when unset.
 	MaxConcurrentStandbys int
+	// MaxHold caps how long a hold lasts. Zero or negative holds for the full
+	// idle timeout.
+	MaxHold time.Duration
 }
 
 type controllerState struct {
@@ -143,6 +146,7 @@ type Controller struct {
 	reconnectDelay       time.Duration
 	reconcileDelay       time.Duration
 	snapshotSyncInterval time.Duration
+	maxHold              time.Duration
 	timerFired           chan string
 	streamReady          chan ConnectionStream
 	standbySlots         chan struct{}
@@ -193,6 +197,7 @@ func NewController(store InstanceStore, source ConnectionSource, opts Controller
 		reconnectDelay:       reconnectDelay,
 		reconcileDelay:       reconcileDelay,
 		snapshotSyncInterval: snapshotSyncInterval,
+		maxHold:              opts.MaxHold,
 		timerFired:           make(chan string, 128),
 		streamReady:          make(chan ConnectionStream, 4),
 		standbySlots:         make(chan struct{}, maxConcurrentStandbys),
@@ -442,12 +447,13 @@ func (c *Controller) Describe(inst Instance) StatusSnapshot {
 }
 
 // HoldStandby guarantees the controller will not put the instance into
-// standby before now + the policy idle timeout, and cancels any queued
-// standby attempt. The idle countdown itself is untouched. Each hold replaces
-// the instance's previous one, so a hold placed under a shorter idle timeout
-// moves an earlier, longer deadline in. It fails with ErrStandbyInProgress once
-// a standby operation is executing, and is a no-op for instances that cannot
-// auto-standby at all (unconfigured, disabled, or ineligible).
+// standby before now + the policy idle timeout, capped at MaxHold, and cancels
+// any queued standby attempt. The idle countdown itself is untouched. Each
+// hold replaces the instance's previous one, so a hold placed under a shorter
+// idle timeout moves an earlier, longer deadline in. It fails with
+// ErrStandbyInProgress once a standby operation is executing, and is a no-op
+// for instances that cannot auto-standby at all (unconfigured, disabled, or
+// ineligible).
 func (c *Controller) HoldStandby(_ context.Context, inst Instance) (StatusSnapshot, error) {
 	defer c.recordHoldDuration(time.Now())
 	now := c.now().UTC()
@@ -483,7 +489,11 @@ func (c *Controller) HoldStandby(_ context.Context, inst Instance) (StatusSnapsh
 	// asking for a shorter deadline, and there is no release endpoint, so
 	// keeping the earlier longer one would pin the instance awake until it
 	// lapsed on its own.
-	holdUntil := now.Add(idleTimeout)
+	holdFor := idleTimeout
+	if c.maxHold > 0 {
+		holdFor = min(holdFor, c.maxHold)
+	}
+	holdUntil := now.Add(holdFor)
 	state.holdUntil = holdUntil
 	state.standbyRequested = false
 	if state.compiledPolicy != nil {

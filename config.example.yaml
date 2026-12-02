@@ -76,6 +76,10 @@ data_dir: /var/lib/hypeman
 #   # per host. Standby demand above the cap queues; raise or lower to trade
 #   # snapshot IO pressure against standby latency.
 #   max_concurrent: 16
+#   # Caps how long an auto-standby hold keeps an instance awake. A hold only
+#   # needs to cover connection setup; without the cap it lasts the instance's
+#   # full idle_timeout, even after that timeout is lowered.
+#   max_hold: 10s
 
 # =============================================================================
 # Network Configuration
