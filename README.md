@@ -22,7 +22,7 @@
 ## Features
 
 - **Docker-compatible CLI** — `run`, `exec`, `stop`, `ps`, `logs`, `pull` work like you'd expect
-- **Multiple hypervisors** — Cloud Hypervisor, Firecracker, QEMU on Linux (`qemu-microvm` on amd64 only); Virtualization.framework on macOS
+- **Multiple hypervisors** — Cloud Hypervisor, Firecracker, QEMU on Linux; Virtualization.framework on macOS
 - **Standby & restore** — snapshot a VM to disk and resume it in milliseconds
 - **Built-in ingress** — reverse proxy with TLS termination and subdomain routing
 - **GPU passthrough** — vGPU and VFIO device support
