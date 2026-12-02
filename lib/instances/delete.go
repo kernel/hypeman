@@ -180,7 +180,9 @@ func (m *manager) deleteInstanceWithOptions(
 		}
 		releaseNetworkSpanEnd(err)
 		if err != nil {
-			// Log error but continue with cleanup
+			if stored.ForkPending {
+				return fmt.Errorf("release pending fork network: %w", err)
+			}
 			log.WarnContext(ctx, "failed to release network, continuing with cleanup", "instance_id", id, "error", err)
 		}
 	}

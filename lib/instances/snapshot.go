@@ -575,11 +575,11 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 	}
 
 	cu.Release()
-	inst, err := m.applyForkTargetState(ctx, forkID, targetState)
-	if err != nil {
+	if _, err := m.applyForkTargetState(ctx, forkID, targetState); err != nil {
 		return nil, m.discardFork(ctx, forkID, fmt.Errorf("apply snapshot fork target state: %w", err))
 	}
-	if err := m.completeFork(ctx, inst); err != nil {
+	inst, err := m.completeFork(ctx, forkID, targetState)
+	if err != nil {
 		return nil, m.discardFork(ctx, forkID, err)
 	}
 	return inst, nil

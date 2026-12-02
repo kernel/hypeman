@@ -12,11 +12,12 @@ import (
 type failingTAPRelease struct {
 	network.Manager
 	ids []string
+	err error
 }
 
 func (r *failingTAPRelease) ReleaseByInstanceID(_ context.Context, id string) error {
 	r.ids = append(r.ids, id)
-	return errors.New("TAP busy")
+	return r.err
 }
 
 func createPendingForkWithoutAllocation(t *testing.T, m *manager, fork string) {
@@ -27,16 +28,18 @@ func createPendingForkWithoutAllocation(t *testing.T, m *manager, fork string) {
 	require.Nil(t, alloc)
 }
 
-// The TAP reconciler deletes a TAP that no live instance claims, so a fork is
-// not kept for one that could not be released.
-func TestRecoveryDeletesForkWhenTAPReleaseFails(t *testing.T) {
+func TestRecoveryRetriesFailedForkTAPRelease(t *testing.T) {
 	m, _ := setupTestManager(t)
 	const fork = "fork-tap-busy"
 	createPendingForkWithoutAllocation(t, m, fork)
-	release := &failingTAPRelease{Manager: m.networkManager}
+	release := &failingTAPRelease{Manager: m.networkManager, err: errors.New("TAP busy")}
 	m.networkManager = release
-
 	m.RecoverInterruptedForks(t.Context())
-	require.Equal(t, []string{fork}, release.ids)
+	stored, err := m.loadMetadata(fork)
+	require.NoError(t, err)
+	require.True(t, stored.ForkPending)
+	release.err = nil
+	m.RecoverInterruptedForks(t.Context())
+	require.Equal(t, []string{fork, fork}, release.ids)
 	require.NoDirExists(t, m.paths.InstanceDir(fork))
 }

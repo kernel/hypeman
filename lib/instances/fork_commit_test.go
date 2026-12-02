@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/kernel/hypeman/lib/devices"
 	"github.com/kernel/hypeman/lib/hypervisor"
@@ -145,4 +146,23 @@ func TestFailedForkCommitAndDeleteCanBeRecovered(t *testing.T) {
 	m.RecoverInterruptedForks(t.Context())
 	require.NoDirExists(t, m.paths.InstanceDir(forkID))
 	require.FileExists(t, m.paths.InstanceMetadata(source))
+}
+
+func TestForkCommitRejectsChangedTarget(t *testing.T) {
+	m, id := newLifecycleNoopManagerWithInstance(t, StateRunning, time.Now().UTC())
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	meta.ForkPending = true
+	require.NoError(t, m.saveMetadata(meta))
+	previous, err := m.getInstance(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, StateRunning, previous.State)
+	// The control socket still exists, but the cached Running response is stale.
+	lifecycleNoopHypervisorStates.Store(meta.SocketPath, hypervisor.StatePaused)
+	inst, err := m.completeFork(t.Context(), id, StateRunning)
+	require.ErrorIs(t, err, ErrInvalidState)
+	require.Nil(t, inst)
+	meta, err = m.loadMetadata(id)
+	require.NoError(t, err)
+	require.True(t, meta.ForkPending)
 }

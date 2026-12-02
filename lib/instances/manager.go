@@ -552,21 +552,21 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 		return nil, err
 	}
 
-	inst := forked
-	if !forkTargetStateAlreadyApplied(inst, targetState) {
+	if !forkTargetStateAlreadyApplied(forked, targetState) {
 		// Standby -> running forks prepared under RLock can still require the
 		// source write lock if Firecracker snapshot paths could not be rewritten
 		// and restore must temporarily alias the source data dir.
 		if useReadLock && sourceState == StateStandby && targetState == StateRunning && targetRestoreNeedsSourceLock {
-			inst, err = m.applyForkTargetStateWithSourceLock(ctx, lock, id, forked.Id, targetState)
+			_, err = m.applyForkTargetStateWithSourceLock(ctx, lock, id, forked.Id, targetState)
 		} else {
-			inst, err = m.applyForkTargetState(ctx, forked.Id, targetState)
+			_, err = m.applyForkTargetState(ctx, forked.Id, targetState)
 		}
 		if err != nil {
 			return nil, m.discardFork(ctx, forked.Id, fmt.Errorf("apply fork target state: %w", err))
 		}
 	}
-	if err := m.completeFork(ctx, inst); err != nil {
+	inst, err := m.completeFork(ctx, forked.Id, targetState)
+	if err != nil {
 		return nil, m.discardFork(ctx, forked.Id, err)
 	}
 	m.notifyLifecycleEvent(ctx, LifecycleEventFork, inst)

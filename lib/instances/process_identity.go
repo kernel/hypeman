@@ -71,6 +71,8 @@ func killProcessAndWait(pid int) error {
 
 // HypervisorProcessIdentity identifies a specific hypervisor process across
 // PID reuse and host reboots. The zero value means no recorded identity.
+// A boot ID alone means a pending fork reached process launch but the API
+// has not recorded whether the child started.
 // It is embedded anonymously in StoredMetadata so the persisted JSON keys
 // (and on-disk metadata format) are unchanged.
 type HypervisorProcessIdentity struct {
@@ -154,6 +156,15 @@ func resolveLiveHypervisorPID(id HypervisorProcessIdentity, socketPath string) (
 		return owner, err
 	}
 	bootID := hostBootID()
+	if id.HypervisorPID == nil && id.HypervisorBootID != "" && (bootID == "" || bootID == id.HypervisorBootID) {
+		// The API died at spawn. Only a positive socket owner can resolve
+		// this same-boot intent; the child may not be listening yet.
+		pid, err := hypervisor.ResolveProcessPID(socketPath)
+		if err != nil {
+			return 0, fmt.Errorf("cannot confirm interrupted launch for socket %s: %w", socketPath, err)
+		}
+		return pid, nil
+	}
 	if stored != 0 && id.HypervisorBootID != "" && bootID != "" && id.HypervisorBootID != bootID {
 		// The recorded identity is scoped to a previous host boot, so whatever
 		// process wears the stored PID now is provably not the recorded
@@ -161,7 +172,11 @@ func resolveLiveHypervisorPID(id HypervisorProcessIdentity, socketPath string) (
 		stored = 0
 	}
 	if stored != 0 && id.HypervisorStartTime != 0 && id.HypervisorBootID != "" && bootID != "" && id.HypervisorBootID == bootID {
-		if processStartTime(stored) == id.HypervisorStartTime {
+		start := processStartTime(stored)
+		if start == 0 && ProcessExists(stored) {
+			return 0, fmt.Errorf("cannot verify start time of live hypervisor PID %d", stored)
+		}
+		if start == id.HypervisorStartTime {
 			return stored, nil
 		}
 		stored = 0

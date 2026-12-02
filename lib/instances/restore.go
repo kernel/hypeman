@@ -470,7 +470,7 @@ func (m *manager) restoreFromSnapshot(
 
 	// Restore VM from snapshot (handles process start + restore)
 	log.DebugContext(ctx, "restoring VM from snapshot", "instance_id", stored.Id, "hypervisor", stored.HypervisorType, "version", stored.HypervisorVersion, "snapshot_dir", snapshotDir)
-	pid, hv, err := starter.RestoreVM(ctx, m.paths, stored.HypervisorVersion, stored.SocketPath, snapshotDir)
+	pid, hv, err := starter.RestoreVM(m.forkLaunchContext(ctx, stored), m.paths, stored.HypervisorVersion, stored.SocketPath, snapshotDir)
 	if err != nil {
 		return 0, nil, fmt.Errorf("restore vm: %w", err)
 	}

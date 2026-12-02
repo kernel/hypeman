@@ -97,7 +97,7 @@ func (s *Starter) StartVM(ctx context.Context, p *paths.Paths, version string, s
 	}
 
 	_, processSpan := hypervisor.StartProcessSpan(ctx, hypervisor.TypeFirecracker)
-	pid, err := startProcess(binaryPath, socketPath, jl)
+	pid, err := startProcess(ctx, binaryPath, socketPath, jl)
 	hypervisor.FinishTraceSpan(processSpan, err)
 	if err != nil {
 		return 0, nil, fmt.Errorf("start firecracker process: %w", err)
@@ -166,7 +166,7 @@ func (s *Starter) RestoreVM(ctx context.Context, p *paths.Paths, version string,
 		defer os.RemoveAll(filepath.Join(jl.root, jailedSnapshotDir))
 	}
 	_, processSpan := hypervisor.StartProcessSpan(ctx, hypervisor.TypeFirecracker)
-	pid, err := startProcess(binaryPath, socketPath, jl)
+	pid, err := startProcess(ctx, binaryPath, socketPath, jl)
 	hypervisor.FinishTraceSpan(processSpan, err)
 	if err != nil {
 		return 0, nil, fmt.Errorf("start firecracker process: %w", err)
@@ -306,7 +306,7 @@ func needsSnapshotSourceDirAlias(meta *restoreMetadata, targetDataDir string) bo
 }
 
 // startProcess starts firecracker (or the jailer when jl is set) and waits for its API socket.
-func startProcess(binaryPath string, socketPath string, jl *jailLaunch) (int, error) {
+func startProcess(ctx context.Context, binaryPath string, socketPath string, jl *jailLaunch) (int, error) {
 	if isSocketInUse(socketPath) {
 		return 0, fmt.Errorf("socket already in use, firecracker may already be running at %s", socketPath)
 	}
@@ -341,7 +341,7 @@ func startProcess(binaryPath string, socketPath string, jl *jailLaunch) (int, er
 	cmd.Stdout = vmmLogFile
 	cmd.Stderr = vmmLogFile
 
-	if err := cmd.Start(); err != nil {
+	if err := hypervisor.StartVMMProcess(ctx, cmd); err != nil {
 		return 0, fmt.Errorf("start firecracker: %w", err)
 	}
 

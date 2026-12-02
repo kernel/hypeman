@@ -236,10 +236,13 @@ type startedProcess struct {
 }
 
 func startManagedProcess(cmd *exec.Cmd, socketPath string) (*startedProcess, error) {
-	if err := cmd.Start(); err != nil {
+	return startManagedProcessWith(cmd, socketPath, cmd.Start)
+}
+
+func startManagedProcessWith(cmd *exec.Cmd, socketPath string, start func() error) (*startedProcess, error) {
+	if err := start(); err != nil {
 		return nil, err
 	}
-
 	proc := &startedProcess{
 		pid:        cmd.Process.Pid,
 		socketPath: socketPath,
@@ -390,7 +393,7 @@ func (s *Starter) startQEMUProcess(ctx context.Context, p *paths.Paths, version 
 	cmd.Stderr = vmmLogFile
 
 	processStartTime := time.Now()
-	proc, err := startManagedProcess(cmd, socketPath)
+	proc, err := startManagedProcessWith(cmd, socketPath, func() error { return hypervisor.StartVMMProcess(processCtx, cmd) })
 	if err != nil {
 		processSpan.RecordError(err)
 		processSpan.SetStatus(codes.Error, err.Error())
