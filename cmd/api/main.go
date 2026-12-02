@@ -24,6 +24,7 @@ import (
 	"github.com/kernel/hypeman"
 	"github.com/kernel/hypeman/cmd/api/api"
 	"github.com/kernel/hypeman/cmd/api/config"
+	"github.com/kernel/hypeman/lib/accesstoken"
 	"github.com/kernel/hypeman/lib/devices"
 	"github.com/kernel/hypeman/lib/guest"
 	"github.com/kernel/hypeman/lib/hypervisor/qemu"
@@ -37,7 +38,6 @@ import (
 	"github.com/kernel/hypeman/lib/ocicachegc"
 	"github.com/kernel/hypeman/lib/otel"
 	"github.com/kernel/hypeman/lib/paths"
-	"github.com/kernel/hypeman/lib/providers"
 	"github.com/kernel/hypeman/lib/registry"
 	"github.com/kernel/hypeman/lib/scopes"
 	"github.com/kernel/hypeman/lib/tokenrevocation"
@@ -165,15 +165,21 @@ func run() error {
 	startupStarted := time.Now()
 	slog.Info("starting hypeman initialization")
 
-	cfg, err := providers.ServerConfig()
+	// Load config early for OTel initialization
+	// Config path can be specified via CONFIG_PATH env var or defaults to platform-specific locations
+	configPath := os.Getenv("CONFIG_PATH")
+	cfg, err := config.Load(configPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to load config: %w", err)
 	}
-	dataDir, err := lockDataDir(cfg.DataDir)
-	if err != nil {
+
+	// Validate configuration before proceeding
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid configuration: %w", err)
+	}
+	if err := lockDataDir(cfg.DataDir); err != nil {
 		return fmt.Errorf("lock data directory %q: %w", cfg.DataDir, err)
 	}
-	defer dataDir.Close()
 
 	// Configure GPU profile cache TTL
 	devices.SetGPUProfileCacheTTL(cfg.GPU.ProfileCacheTTL)
@@ -231,7 +237,7 @@ func run() error {
 	// Initialize app with wire
 	appInitializationStarted := time.Now()
 	slog.Info("initializing application dependencies")
-	app, cleanup, err := initializeApp()
+	app, cleanup, err := initializeApp(cfg)
 	if err != nil {
 		return fmt.Errorf("initialize application: %w", err)
 	}
@@ -283,6 +289,14 @@ func run() error {
 	jwtVerifier, err := jwtauth.NewVerifier(app.Config.JwtSecret, app.Config.JwtVerificationSecrets, otelProvider.Meter)
 	if err != nil {
 		return fmt.Errorf("initialize JWT verifier: %w", err)
+	}
+	accessTokens, err := accesstoken.New(app.Config.OAuth, accesstoken.NewFileKeyStore(paths.New(app.Config.DataDir).OAuthKeysDir(), logger), logger)
+	if err != nil {
+		return fmt.Errorf("initialize OAuth access tokens: %w", err)
+	}
+	if accessTokens.Enabled() {
+		logger.Info("accepting access tokens from authorization servers", "authorization_servers", len(app.Config.OAuth.AuthorizationServers), "audiences", app.Config.OAuth.Audiences)
+		jwtVerifier = jwtVerifier.WithAccessTokens(accessTokens)
 	}
 	revokedTokens, err := tokenrevocation.New(app.Config.RevokedTokenHashes)
 	if err != nil {

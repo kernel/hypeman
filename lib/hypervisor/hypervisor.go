@@ -409,6 +409,14 @@ type Capabilities struct {
 	SupportsDiskResize bool
 }
 
+// NetworkRateLimitUpdater is implemented by hypervisors that enforce network
+// bandwidth limits inside the VMM in addition to host-side TAP shaping.
+type NetworkRateLimitUpdater interface {
+	// UpdateNetworkRateLimits replaces the limits on the VM's network interface.
+	// A zero limit removes the limit in that direction.
+	UpdateNetworkRateLimits(ctx context.Context, downloadBps, uploadBps int64) error
+}
+
 // VsockDialer provides vsock connectivity to a guest VM.
 // Each hypervisor implements its own connection method:
 // - Cloud Hypervisor: Unix socket file + text handshake protocol

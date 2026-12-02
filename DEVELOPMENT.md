@@ -95,6 +95,7 @@ The config file is searched in these locations (first match wins):
 - Path specified by `CONFIG_PATH` environment variable
 - `/etc/hypeman/config.yaml` (Linux)
 - `~/.config/hypeman/config.yaml` (all platforms)
+- `/etc/hypeman/config.yaml` (macOS, after the user config)
 
 Common settings:
 
@@ -229,12 +230,20 @@ cp config.example.yaml ~/.config/hypeman/config.yaml
 
 ### Data directory
 
-Hypeman stores data in a configurable directory. Configure permissions for this directory.
+Only the daemon account and trusted administrators should be able to write to `data_dir`.
 
 ```bash
 sudo mkdir /var/lib/hypeman
 sudo chown $USER:$USER /var/lib/hypeman
 ```
+
+The API takes an exclusive lock on `<data_dir>/.hypeman.lock` before loading guest state.
+Leave this file in place across restarts; the OS releases the lock when the process exits.
+On Linux, `sudo lslocks` shows the process holding it.
+Stop the old API process before upgrading or downgrading, because older versions do not take this lock.
+The lock file must be private to the user the API runs as. If startup rejects it, for example after running the API as another user (`make dev` runs it as root on Linux), stop the API, then delete the file or restore its owner and mode `0600`.
+
+Guest metadata and socket paths use the configured directory name. Stop the guests and the API before moving or remounting the directory or repointing a symlink in its path.
 
 ### Dockerhub login
 
@@ -271,8 +280,7 @@ The server will start on port 4973 (configurable via `port` in config.yaml).
 ### Shared-Machine Local Config
 
 When developing on a shared host, avoid global paths like `/etc/hypeman` and `/var/lib/hypeman`.
-Only one API process can use a data directory at a time. Stop the old process before upgrading or downgrading; older versions do not take the directory lock.
-Use a workspace-local config and data directory instead:
+Use a workspace-local config and [data directory](#data-directory) instead:
 
 ```bash
 mkdir -p .tmp/hypeman-data

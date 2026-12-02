@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -78,6 +79,10 @@ func setupTestRouter(t *testing.T) http.Handler {
 		w.WriteHeader(http.StatusCreated)
 		w.Write([]byte(`{"id":"test"}`))
 	})
+	// Echoes the body as the validator passes it on, including any defaults it filled in.
+	r.Patch("/instances/{id}", func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(w, r.Body)
+	})
 
 	return r
 }
@@ -124,6 +129,25 @@ func TestMiddleware_ValidJWT(t *testing.T) {
 	router.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusCreated, w.Code)
+}
+
+// The validator fills schema defaults into request bodies. An auto_standby
+// update must not get one for enabled, or setting only idle_timeout would
+// disable the policy.
+func TestMiddleware_UpdateAutoStandbyKeepsOmittedFields(t *testing.T) {
+	router := setupTestRouter(t)
+	token, err := generateValidJWT("user-123")
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPatch, "/instances/inst-1", bytes.NewBufferString(`{"auto_standby":{"idle_timeout":"45s"}}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.JSONEq(t, `{"auto_standby":{"idle_timeout":"45s"}}`, w.Body.String())
 }
 
 func TestOapiRuntimeBindStyledParameter_URLDecoding(t *testing.T) {

@@ -133,6 +133,7 @@ func ProvideAutoStandbyController(instanceManager instances.Manager, cfg *config
 			Meter:                 otel.GetMeterProvider().Meter("hypeman/autostandby"),
 			Tracer:                otel.GetTracerProvider().Tracer("hypeman/autostandby"),
 			MaxConcurrentStandbys: cfg.AutoStandby.MaxConcurrent,
+			MaxHold:               cfg.AutoStandby.MaxHoldDuration,
 		},
 	)
 }

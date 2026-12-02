@@ -266,10 +266,79 @@ type rateLimitRequest struct {
 	downloadBps   int64
 	uploadBps     int64
 	uploadCeilBps int64
+	gen           uint64
 }
 
 func (m *manager) enqueueRateLimit(ctx context.Context, req rateLimitRequest) {
+	req.gen = m.nextRateLimitGen(req.instanceID)
 	go m.applyRateLimitAsync(ctx, req)
+}
+
+// nextRateLimitGen supersedes any queued async rate-limit request for the instance.
+// Generations are unique across instances so a request queued before its TAP
+// was released can't match a generation issued after the TAP is recreated.
+func (m *manager) nextRateLimitGen(instanceID string) uint64 {
+	m.rateLimitGenMu.Lock()
+	defer m.rateLimitGenMu.Unlock()
+	if m.rateLimitGens == nil {
+		m.rateLimitGens = make(map[string]uint64)
+	}
+	m.rateLimitGen++
+	m.rateLimitGens[instanceID] = m.rateLimitGen
+	return m.rateLimitGen
+}
+
+func (m *manager) rateLimitSuperseded(instanceID string, gen uint64) bool {
+	m.rateLimitGenMu.Lock()
+	defer m.rateLimitGenMu.Unlock()
+	return m.rateLimitGens[instanceID] != gen
+}
+
+func (m *manager) forgetRateLimitGen(instanceID string) {
+	m.rateLimitGenMu.Lock()
+	defer m.rateLimitGenMu.Unlock()
+	delete(m.rateLimitGens, instanceID)
+}
+
+// UpdateRateLimits replaces the download and upload limits on an instance's
+// existing TAP. A zero limit removes shaping in that direction.
+func (m *manager) UpdateRateLimits(ctx context.Context, instanceID string, downloadBps, uploadBps int64) error {
+	m.tcMu.Lock()
+	defer m.tcMu.Unlock()
+
+	tapName := GenerateTAPName(instanceID)
+	if !m.tapDeviceExists(tapName) {
+		return fmt.Errorf("TAP device %s not found", tapName)
+	}
+	// Any create-time limits still queued are now stale.
+	m.nextRateLimitGen(instanceID)
+
+	if downloadBps > 0 {
+		if err := m.applyDownloadRateLimit(ctx, tapName, downloadBps); err != nil {
+			return err
+		}
+	} else {
+		m.removeRateLimit(tapName)
+	}
+
+	classID, err := m.setUploadRateLimit(ctx, m.config.Network.BridgeName, tapName, uploadBps, uploadBps*int64(m.GetUploadBurstMultiplier()))
+	if err != nil {
+		return err
+	}
+	if classID != "" {
+		if err := m.saveClassID(instanceID, classID); err != nil {
+			return fmt.Errorf("save tc class id: %w", err)
+		}
+	} else {
+		m.clearClassID(instanceID)
+	}
+
+	logger.FromContext(ctx).InfoContext(ctx, "updated network rate limits",
+		"instance_id", instanceID,
+		"tap", tapName,
+		"download_bps", downloadBps,
+		"upload_bps", uploadBps)
+	return nil
 }
 
 func (m *manager) applyRateLimitAsync(ctx context.Context, req rateLimitRequest) {
@@ -285,6 +354,12 @@ func (m *manager) applyRateLimitAsync(ctx context.Context, req rateLimitRequest)
 	waitSpanEnd(nil)
 	defer m.tcMu.Unlock()
 
+	if m.rateLimitSuperseded(req.instanceID, req.gen) {
+		log.DebugContext(ctx, "skipping superseded async network rate limits",
+			"instance_id", req.instanceID,
+			"tap", req.tapName)
+		return
+	}
 	if !m.tapDeviceExists(req.tapName) {
 		log.DebugContext(ctx, "skipping async network rate limits for released TAP",
 			"instance_id", req.instanceID,
@@ -432,6 +507,7 @@ func (m *manager) deleteTAPDeviceForInstanceSerialized(ctx context.Context, inst
 		return err
 	}
 	m.clearClassID(instanceID)
+	m.forgetRateLimitGen(instanceID)
 	return nil
 }
 
