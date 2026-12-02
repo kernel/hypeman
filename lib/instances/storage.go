@@ -160,7 +160,11 @@ func (m *manager) writeMetadata(meta *metadata, durable bool) error {
 		return fmt.Errorf("close temporary metadata: %w", err)
 	}
 
-	if err := os.Rename(tmpPath, metaPath); err != nil {
+	rename := m.renameMetadataFn
+	if rename == nil {
+		rename = os.Rename
+	}
+	if err := rename(tmpPath, metaPath); err != nil {
 		return fmt.Errorf("rename metadata: %w", err)
 	}
 
@@ -168,7 +172,11 @@ func (m *manager) writeMetadata(meta *metadata, durable bool) error {
 
 	if durable {
 		// The rename lasts only once the directory is synced too.
-		if err := syncDir(filepath.Dir(metaPath)); err != nil {
+		sync := m.syncMetadataDirFn
+		if sync == nil {
+			sync = syncDir
+		}
+		if err := sync(filepath.Dir(metaPath)); err != nil {
 			return fmt.Errorf("sync instance directory: %w", err)
 		}
 	}

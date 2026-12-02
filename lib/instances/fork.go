@@ -583,7 +583,7 @@ func forkReturnNeedsGuestAgentReady(inst *Instance, guestReady bool) bool {
 // state. The clear is synced to disk before the request succeeds: if a host
 // crash undid it, the next start would delete a fork whose caller got a
 // success.
-func (m *manager) completeFork(inst *Instance) error {
+func (m *manager) completeFork(ctx context.Context, inst *Instance) error {
 	lock := m.getInstanceLock(inst.Id)
 	lock.Lock()
 	defer lock.Unlock()
@@ -592,9 +592,18 @@ func (m *manager) completeFork(inst *Instance) error {
 	if err != nil {
 		return fmt.Errorf("load completed fork metadata: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if meta.ForkPending {
 		meta.ForkPending = false
 		if err := m.saveMetadataDurably(meta); err != nil {
+			// A directory sync can fail after the rename installed the clear.
+			// Keep a failed delete discoverable by the next startup.
+			meta.ForkPending = true
+			if markErr := m.saveMetadataDurably(meta); markErr != nil {
+				return errors.Join(fmt.Errorf("save completed fork metadata: %w", err), fmt.Errorf("restore pending mark: %w", markErr))
+			}
 			return fmt.Errorf("save completed fork metadata: %w", err)
 		}
 	}
@@ -656,9 +665,7 @@ func (m *manager) RecoverInterruptedForks(ctx context.Context) {
 			log.WarnContext(ctx, "cannot tell whether instance is an interrupted fork: its metadata is unreadable", "instance_id", id, "error", err)
 			continue
 		}
-		// A fork copy cut short by an older binary can hold its source's
-		// metadata. Deleting by it would stop the source's guest.
-		if !meta.ForkPending || meta.Id != id {
+		if !meta.ForkPending {
 			continue
 		}
 		name := meta.Name

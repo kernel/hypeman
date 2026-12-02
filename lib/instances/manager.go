@@ -181,6 +181,8 @@ type manager struct {
 	tracer                    trace.Tracer
 	now                       func() time.Time
 	writeFile                 func(string, []byte, os.FileMode) error
+	renameMetadataFn          func(string, string) error
+	syncMetadataDirFn         func(string) error
 	deleteInstanceFn          func(context.Context, string) error
 	discoverVGPU              func() (devices.VGPUFramework, []devices.VirtualFunction, error)
 	createVGPU                func(context.Context, string, string) (*devices.VGPUDevice, error)
@@ -564,7 +566,7 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 			return nil, m.discardFork(ctx, forked.Id, fmt.Errorf("apply fork target state: %w", err))
 		}
 	}
-	if err := m.completeFork(inst); err != nil {
+	if err := m.completeFork(ctx, inst); err != nil {
 		return nil, m.discardFork(ctx, forked.Id, err)
 	}
 	m.notifyLifecycleEvent(ctx, LifecycleEventFork, inst)
