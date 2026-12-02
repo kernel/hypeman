@@ -17,6 +17,27 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
+func TestTAPReleaseRequiresUnambiguousOwner(t *testing.T) {
+	const child = "abcdefgh-child"
+	p := paths.New(t.TempDir())
+	m := &manager{paths: p}
+	tap := GenerateTAPName(child)
+	live := func() ([]net.Interface, error) { return []net.Interface{{Name: tap}}, nil }
+
+	remove, err := m.canRemoveTAP(child, tap, live)
+	require.NoError(t, err)
+	require.True(t, remove)
+
+	require.NoError(t, os.MkdirAll(p.InstanceDir("abcdefgh-source"), 0755))
+	remove, err = m.canRemoveTAP(child, tap, live)
+	require.ErrorContains(t, err, "also matches guest abcdefgh-source")
+	require.False(t, remove)
+
+	remove, err = m.canRemoveTAP(child, tap, func() ([]net.Interface, error) { return nil, nil })
+	require.NoError(t, err)
+	require.False(t, remove)
+}
+
 func TestTAPReservationRefusesCollidingGuestWithoutAllocation(t *testing.T) {
 	p := paths.New(t.TempDir())
 	require.NoError(t, os.MkdirAll(p.InstanceDir("abcdefgh-source"), 0755))

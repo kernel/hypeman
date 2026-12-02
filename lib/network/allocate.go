@@ -538,26 +538,38 @@ func (m *manager) conflictingTAPGuest(instanceID, tap string) (string, error) {
 	return "", nil
 }
 
+// A missing shared TAP needs no release; a live shared TAP must not be removed.
+func (m *manager) canRemoveTAP(instanceID, tapName string, interfaces func() ([]net.Interface, error)) (bool, error) {
+	other, err := m.conflictingTAPGuest(instanceID, tapName)
+	if err != nil {
+		return false, err
+	}
+	if other == "" {
+		return true, nil
+	}
+	links, err := interfaces()
+	if err != nil {
+		return false, err
+	}
+	for _, link := range links {
+		if link.Name == tapName {
+			return false, fmt.Errorf("cannot release %s: also matches guest %s", tapName, other)
+		}
+	}
+	return false, nil
+}
+
 func (m *manager) deleteTAPDeviceForInstanceSerialized(ctx context.Context, instanceID, tapName string) error {
 	m.tcMu.Lock()
 	defer m.tcMu.Unlock()
-	other, err := m.conflictingTAPGuest(instanceID, tapName)
+	remove, err := m.canRemoveTAP(instanceID, tapName, net.Interfaces)
 	if err != nil {
 		return err
 	}
-	if other != "" {
-		// A missing TAP is already released; never delete a live, ambiguous link.
-		links, err := net.Interfaces()
-		if err != nil {
+	if remove {
+		if err := m.deleteTAPDevice(ctx, tapName); err != nil {
 			return err
 		}
-		for _, link := range links {
-			if link.Name == tapName {
-				return fmt.Errorf("cannot release %s: also matches guest %s", tapName, other)
-			}
-		}
-	} else if err := m.deleteTAPDevice(ctx, tapName); err != nil {
-		return err
 	}
 	m.clearClassID(instanceID)
 	m.forgetRateLimitGen(instanceID)
