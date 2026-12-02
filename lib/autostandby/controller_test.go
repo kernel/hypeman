@@ -1774,6 +1774,49 @@ func TestHoldStandbyReplacesLongerHold(t *testing.T) {
 	assert.Equal(t, now.Add(time.Minute), *snapshot.NextStandbyAt)
 }
 
+func TestHoldStandbyCappedAtMaxHold(t *testing.T) {
+	t.Parallel()
+
+	idleSince := time.Date(2026, 4, 6, 10, 55, 0, 0, time.UTC)
+	inst := Instance{
+		ID:             "inst-capped-hold",
+		Name:           "inst-capped-hold",
+		State:          StateRunning,
+		NetworkEnabled: true,
+		IP:             "192.168.100.111",
+		AutoStandby:    &Policy{Enabled: true, IdleTimeout: "10m"},
+		Runtime:        &Runtime{IdleSince: &idleSince},
+	}
+	store := newFakeInstanceStore([]Instance{inst})
+	now := idleSince.Add(time.Minute)
+	controller := NewController(store, &fakeConnectionSource{}, ControllerOptions{
+		Now:     func() time.Time { return now },
+		MaxHold: 10 * time.Second,
+	})
+	require.NoError(t, controller.startupResync(context.Background()))
+
+	snapshot, err := controller.HoldStandby(context.Background(), inst)
+	require.NoError(t, err)
+	require.NotNil(t, snapshot.HoldUntil)
+	assert.Equal(t, now.Add(10*time.Second), *snapshot.HoldUntil)
+
+	// Lowering the idle timeout below the time already idle lets the instance
+	// go to standby once the capped hold lapses, not ten minutes later.
+	shortPolicy := inst
+	shortPolicy.AutoStandby = &Policy{Enabled: true, IdleTimeout: "3s"}
+	require.NoError(t, controller.handleInstanceEvent(context.Background(), InstanceEvent{
+		Action:     InstanceEventUpdate,
+		InstanceID: shortPolicy.ID,
+		Instance:   &shortPolicy,
+	}))
+	controller.mu.RLock()
+	state := controller.states[inst.ID]
+	require.NotNil(t, state)
+	require.NotNil(t, state.nextStandbyAt)
+	assert.Equal(t, now.Add(10*time.Second), *state.nextStandbyAt)
+	controller.mu.RUnlock()
+}
+
 func TestHoldStandbyCancelsQueuedStandby(t *testing.T) {
 	t.Parallel()
 
