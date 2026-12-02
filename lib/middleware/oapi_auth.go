@@ -104,6 +104,32 @@ func OapiAuthenticationFunc(verifier *jwtauth.Verifier, revoked *tokenrevocation
 	}
 }
 
+// DropUnauthenticatedBody empties the body of a request that carries no valid
+// user token. The OpenAPI validator reads the whole body before it calls the
+// authentication function, so an anonymous client could otherwise make the
+// server buffer an arbitrarily large upload only to get a 401. Every operation
+// that takes a body requires bearer auth, so the validator still rejects these
+// requests with the same 401.
+func DropUnauthenticatedBody(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil && r.Body != http.NoBody && !hasValidUserToken(r, verifier, revoked) {
+				r.Body = http.NoBody
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func hasValidUserToken(r *http.Request, verifier *jwtauth.Verifier, revoked *tokenrevocation.List) bool {
+	token, err := extractBearerToken(r.Header.Get("Authorization"))
+	if err != nil {
+		return false
+	}
+	_, err = validateUserToken(r.Context(), token, verifier, revoked)
+	return err == nil
+}
+
 // OapiErrorHandler creates a custom error handler for nethttp-middleware
 // that returns consistent error responses.
 func OapiErrorHandler(w http.ResponseWriter, message string, statusCode int) {
