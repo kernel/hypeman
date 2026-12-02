@@ -73,14 +73,18 @@ func (m *manager) loadMetadata(id string) (*metadata, error) {
 // loadMetadataTimed is loadMetadata for scans: it adds the time spent in each
 // step to timings.
 func (m *manager) loadMetadataTimed(id string, timings *metadataScanTimings) (*metadata, error) {
+	start := time.Now()
+	defer hypervisor.LockSnapshotSourceAliasReaders()()
+	timings.lap(metadataScanStepAliasLockWait, id, start)
+	return m.readMetadataWhileCanonical(id, timings)
+}
+
+// Caller holds the snapshot source alias read lock.
+func (m *manager) readMetadataWhileCanonical(id string, timings *metadataScanTimings) (*metadata, error) {
 	if err := paths.ValidatePathComponent(id); err != nil {
 		return nil, ErrNotFound
 	}
 	start := time.Now()
-	unlockAliasReaders := hypervisor.LockSnapshotSourceAliasReaders()
-	defer unlockAliasReaders()
-	start = timings.lap(metadataScanStepAliasLockWait, id, start)
-
 	metaPath := m.paths.InstanceMetadata(id)
 
 	data, err := os.ReadFile(metaPath)

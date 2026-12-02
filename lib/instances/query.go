@@ -822,7 +822,7 @@ func (m *manager) listInstances(ctx context.Context) ([]Instance, error) {
 		hydrateCtx, hydrateSpan := m.tracerOrDefault().Start(ctx, "instances.list_metadata.hydrate_one",
 			traceWithInstanceID(id),
 		)
-		meta, err := m.loadMetadataTimed(id, &timings)
+		inst, err := m.loadListedInstance(hydrateCtx, id, &timings)
 		if errors.Is(err, ErrNotFound) {
 			// Deleted between the directory walk and the read.
 			hydrateSpan.End()
@@ -835,9 +835,6 @@ func (m *manager) listInstances(ctx context.Context) ([]Instance, error) {
 			continue
 		}
 
-		hydrateStart := time.Now()
-		inst := m.toInstance(hydrateCtx, meta)
-		timings.lap(metadataScanStepHydrate, id, hydrateStart)
 		result = append(result, inst)
 		hydrateSpan.End()
 	}
@@ -845,6 +842,22 @@ func (m *manager) listInstances(ctx context.Context) ([]Instance, error) {
 	log.DebugContext(ctx, "listed instances", "count", len(result))
 	span.SetAttributes(attribute.Int("instances", len(result)))
 	return result, nil
+}
+
+// The socket and logs used to derive state must belong to the same guest as
+// the metadata. Release the alias lock between guests, not between these reads.
+func (m *manager) loadListedInstance(ctx context.Context, id string, timings *metadataScanTimings) (Instance, error) {
+	start := time.Now()
+	defer hypervisor.LockSnapshotSourceAliasReaders()()
+	timings.lap(metadataScanStepAliasLockWait, id, start)
+	meta, err := m.readMetadataWhileCanonical(id, timings)
+	if err != nil {
+		return Instance{}, err
+	}
+	start = time.Now()
+	inst := m.toInstance(ctx, meta)
+	timings.lap(metadataScanStepHydrate, id, start)
+	return inst, nil
 }
 
 // unknownInstance builds the placeholder returned for a guest directory whose
