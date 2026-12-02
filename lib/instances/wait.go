@@ -13,7 +13,29 @@ const (
 	WaitForStateDefaultTimeout = 60 * time.Second
 	WaitForStateMaxTimeout     = 5 * time.Minute
 	WaitForStatePollInterval   = 5 * time.Second
+
+	waitForRunningPollInterval = 250 * time.Millisecond
 )
+
+// waitPollInterval is how often WaitForState reads the instance between events.
+// No lifecycle event fires when boot markers turn Initializing into Running; that
+// change is only seen by reading the instance, so a wait for Running polls fast.
+// Such a wait only stays in its loop while the instance is Created or
+// Initializing: every other state is either the target or ends the wait.
+// Boot markers are rescanned about once per bootMarkerRescanInterval, so a
+// real instance is seen as Running up to about that interval plus one poll late.
+//
+// macOS guests keep the slower interval: until a macOS shim opens its control
+// socket, each read runs ps to find the shim (macOSStateWithoutShim), and a shim
+// stuck after an interrupted boot stays Initializing until the wait times out.
+// TODO: poll macOS guests fast too once the control socket answers; reads are
+// cheap from then on.
+func waitPollInterval(inst *Instance, targetState State) time.Duration {
+	if targetState == StateRunning && inst.MacOS == nil {
+		return waitForRunningPollInterval
+	}
+	return WaitForStatePollInterval
+}
 
 // WaitForStateResult is the outcome of a WaitForState call.
 type WaitForStateResult struct {
@@ -24,8 +46,8 @@ type WaitForStateResult struct {
 
 // WaitForState subscribes to lifecycle events for the instance and waits until
 // it reaches targetState, a terminal/error state is detected, the timeout
-// expires, or the context is cancelled. A polling fallback (every 5s) guards
-// against missed or dropped events.
+// expires, or the context is cancelled. It also reads the instance every
+// waitPollInterval, which guards against missed or dropped events.
 func WaitForState(ctx context.Context, mgr Manager, inst *Instance, targetState State, timeout time.Duration) (*WaitForStateResult, error) {
 	// Subscribe first to avoid missing events between initial check and loop.
 	ch, unsub := mgr.SubscribeLifecycleEvents(LifecycleEventConsumerWaitForState)
@@ -49,7 +71,7 @@ func WaitForState(ctx context.Context, mgr Manager, inst *Instance, targetState 
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	ticker := time.NewTicker(WaitForStatePollInterval)
+	ticker := time.NewTicker(waitPollInterval(inst, targetState))
 	defer ticker.Stop()
 
 	log := logger.FromContext(ctx)

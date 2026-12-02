@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
+	"github.com/kernel/hypeman/lib/images"
 	"github.com/kernel/hypeman/lib/resources"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -298,5 +299,26 @@ func TestWaitForState_IgnoresNilInstancePayloadAndUsesPollingFallback(t *testing
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, StateRunning, result.State)
-	assert.GreaterOrEqual(t, elapsed, WaitForStatePollInterval)
+	assert.GreaterOrEqual(t, elapsed, waitForRunningPollInterval)
+	assert.Less(t, elapsed, WaitForStatePollInterval, "a wait for Running should poll fast")
+}
+
+func TestWaitPollInterval(t *testing.T) {
+	t.Parallel()
+	macOS := StoredMetadata{MacOS: &images.MacOSImage{}}
+	tests := []struct {
+		name   string
+		inst   *Instance
+		target State
+		want   time.Duration
+	}{
+		{"wait for running polls fast", &Instance{State: StateInitializing}, StateRunning, waitForRunningPollInterval},
+		{"macOS wait for running keeps the fallback", &Instance{StoredMetadata: macOS, State: StateInitializing}, StateRunning, WaitForStatePollInterval},
+		{"wait for stopped keeps the fallback", &Instance{State: StateInitializing}, StateStopped, WaitForStatePollInterval},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, waitPollInterval(tt.inst, tt.target))
+		})
+	}
 }
