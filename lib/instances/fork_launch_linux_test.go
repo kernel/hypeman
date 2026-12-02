@@ -1,6 +1,7 @@
 package instances
 
 import (
+	"bufio"
 	"errors"
 	"os"
 	"os/exec"
@@ -171,4 +172,33 @@ func TestForkLaunchCountsCapacityOnce(t *testing.T) {
 	require.Error(t, reserve("too-big", 2), "a failed launch still holding its process must remain charged")
 	m.reconcileAdmissionAllocations(t.Context())
 	require.Error(t, reserve("too-big", 2))
+}
+
+func TestInterruptedOwnerCleanupRetriesAfterListenerExits(t *testing.T) {
+	m, _ := setupTestManager(t)
+	const id = "pending"
+	socket := filepath.Join(t.TempDir(), "v.sock")
+	savePendingForkFixture(t, m, id, true, func(s *StoredMetadata) {
+		s.SocketPath, s.NetworkEnabled, s.HypervisorBootID = socket, true, hostBootID()
+		s.HypervisorType = "no-control-client"
+	})
+	owner := exec.Command(os.Args[0], "-test.run=^TestSocketListenerHelper$")
+	owner.Env = append(os.Environ(), "HYPERVISOR_SOCKET_HELPER=1", "HYPERVISOR_SOCKET_PATH="+socket)
+	in, err := owner.StdinPipe()
+	require.NoError(t, err)
+	out, err := owner.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, owner.Start())
+	t.Cleanup(func() { _ = in.Close(); _ = owner.Process.Kill(); _ = owner.Wait() })
+	_, err = bufio.NewReader(out).ReadString('\n')
+	require.NoError(t, err)
+	release := &failingTAPRelease{Manager: m.networkManager, err: errors.New("busy")}
+	m.networkManager = release
+	m.RecoverInterruptedForks(t.Context())
+	require.False(t, ProcessExists(owner.Process.Pid))
+	require.DirExists(t, m.paths.InstanceDir(id))
+	release.err = nil
+	m.RecoverInterruptedForks(t.Context())
+	require.Equal(t, []string{id, id}, release.ids)
+	require.NoDirExists(t, m.paths.InstanceDir(id))
 }

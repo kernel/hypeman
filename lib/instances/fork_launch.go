@@ -86,3 +86,23 @@ func (m *manager) startForkProcess(stored *StoredMetadata, cmd *exec.Cmd) error 
 	}
 	return errors.Join(err, record(HypervisorProcessIdentity{}))
 }
+
+// Record a socket owner's boot-scoped identity before teardown removes the
+// listener. A retry can then confirm exit even if the API died during delete.
+func (m *manager) recordInterruptedForkOwner(meta *metadata) error {
+	pid, err := resolveLiveHypervisorPID(meta.HypervisorProcessIdentity, meta.SocketPath)
+	if err != nil {
+		return err
+	}
+	var identity HypervisorProcessIdentity
+	identity.Set(pid)
+	owner, err := hypervisor.ResolveProcessPIDForOwner(meta.SocketPath, pid)
+	if err != nil {
+		return fmt.Errorf("verify interrupted fork socket owner: %w", err)
+	}
+	if pid <= 0 || identity.HypervisorStartTime == 0 || owner != pid {
+		return fmt.Errorf("cannot confirm interrupted fork owner for %s", meta.SocketPath)
+	}
+	meta.HypervisorProcessIdentity = identity
+	return m.saveMetadata(meta)
+}

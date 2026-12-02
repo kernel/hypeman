@@ -885,7 +885,7 @@ func (m *manager) findInstanceMetadataByExactName(ctx context.Context, name stri
 		span.End()
 	}()
 
-	files, _, err := m.walkMetadataFiles(&timings)
+	files, _, err := m.walkCanonicalMetadataFiles(&timings)
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
@@ -925,7 +925,7 @@ func (m *manager) findInstanceMetadataByNameOrIDPrefix(ctx context.Context, idOr
 		span.End()
 	}()
 
-	files, _, err := m.walkMetadataFiles(&timings)
+	files, _, err := m.walkCanonicalMetadataFiles(&timings)
 	if err != nil {
 		span.RecordError(err)
 		return nil, err

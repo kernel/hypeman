@@ -104,6 +104,13 @@ func (m *manager) deleteInstanceWithOptions(
 	}
 	stored = &meta.StoredMetadata
 
+	if stored.ForkPending && stored.HypervisorPID == nil && stored.HypervisorBootID != "" && stored.HypervisorBootID == hostBootID() {
+		if err := m.recordInterruptedForkOwner(meta); err != nil {
+			return err
+		}
+		inst.HypervisorProcessIdentity = stored.HypervisorProcessIdentity
+	}
+
 	// 4. If active, try graceful guest shutdown before force kill.
 	gracefulShutdown := false
 	if !options.SkipGracefulShutdown && (inst.State == StateRunning || inst.State == StateInitializing) {
