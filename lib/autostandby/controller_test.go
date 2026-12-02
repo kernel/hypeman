@@ -1809,12 +1809,15 @@ func TestHoldStandbyCappedAtMaxHold(t *testing.T) {
 		InstanceID: shortPolicy.ID,
 		Instance:   &shortPolicy,
 	}))
-	controller.mu.RLock()
-	state := controller.states[inst.ID]
-	require.NotNil(t, state)
-	require.NotNil(t, state.nextStandbyAt)
-	assert.Equal(t, now.Add(10*time.Second), *state.nextStandbyAt)
-	controller.mu.RUnlock()
+	snapshot = controller.Describe(shortPolicy)
+	require.NotNil(t, snapshot.NextStandbyAt)
+	assert.Equal(t, now.Add(10*time.Second), *snapshot.NextStandbyAt)
+
+	// An idle timeout under the cap holds for the idle timeout, not the cap.
+	snapshot, err = controller.HoldStandby(context.Background(), shortPolicy)
+	require.NoError(t, err)
+	require.NotNil(t, snapshot.HoldUntil)
+	assert.Equal(t, now.Add(3*time.Second), *snapshot.HoldUntil)
 }
 
 func TestHoldStandbyCancelsQueuedStandby(t *testing.T) {

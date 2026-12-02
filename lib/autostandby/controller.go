@@ -101,7 +101,8 @@ type ControllerOptions struct {
 	// Standby writes the VM's memory snapshot to disk, so the cap bounds
 	// concurrent snapshot IO. Defaults to 16 when unset.
 	MaxConcurrentStandbys int
-	// MaxHold caps how long a hold lasts. Zero holds for the full idle timeout.
+	// MaxHold caps how long a hold lasts. Zero or negative holds for the full
+	// idle timeout.
 	MaxHold time.Duration
 }
 
