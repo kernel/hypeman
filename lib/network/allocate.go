@@ -513,7 +513,7 @@ func (m *manager) deleteTAPDeviceSerialized(ctx context.Context, tapName string)
 // Check before creation as well as release: a new guest must not claim the
 // link between a previous guest's ownership check and its deletion.
 func (m *manager) checkTAPAvailable(instanceID, tap string) error {
-	other, err := m.conflictingTAPGuest(instanceID, tap)
+	other, err := m.conflictingTAPGuest(instanceID, tap, false)
 	if err != nil {
 		return err
 	}
@@ -524,7 +524,7 @@ func (m *manager) checkTAPAvailable(instanceID, tap string) error {
 }
 
 // Match directories rather than allocations: a guest may not have saved its IP yet.
-func (m *manager) conflictingTAPGuest(instanceID, tap string) (string, error) {
+func (m *manager) conflictingTAPGuest(instanceID, tap string, forRelease bool) (string, error) {
 	if runtime.GOOS != "linux" { // vmnet does not use TAPs.
 		return "", nil
 	}
@@ -538,16 +538,27 @@ func (m *manager) conflictingTAPGuest(instanceID, tap string) (string, error) {
 			continue
 		}
 		id := guest.Name()
-		if id != instanceID && GenerateTAPName(id) == tap {
-			return id, nil
+		if id == instanceID || GenerateTAPName(id) != tap {
+			continue
 		}
+		if forRelease && m.forkHasNotReservedTAP(id) {
+			continue
+		}
+		return id, nil
 	}
 	return "", nil
 }
 
+// The owner's directory still blocks this fork at allocation, so it cannot
+// acquire the link during release. Unreadable or older records prove nothing.
+func (m *manager) forkHasNotReservedTAP(id string) bool {
+	meta, err := m.loadInstanceMetadata(id)
+	return err == nil && meta.ID == id && meta.ForkPending && meta.ForkTAPUnallocated && meta.IP == "" && meta.MAC == ""
+}
+
 // A missing shared TAP needs no release; a live shared TAP must not be removed.
 func (m *manager) canRemoveTAP(instanceID, tapName string, interfaces func() ([]net.Interface, error)) (bool, error) {
-	other, err := m.conflictingTAPGuest(instanceID, tapName)
+	other, err := m.conflictingTAPGuest(instanceID, tapName, true)
 	if err != nil {
 		return false, err
 	}

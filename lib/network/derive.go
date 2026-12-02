@@ -17,12 +17,14 @@ import (
 // instanceMetadata is the minimal metadata we need to derive allocations
 // Field names match StoredMetadata in lib/instances/types.go
 type instanceMetadata struct {
-	ID             string `json:"Id"`
-	Name           string
-	NetworkEnabled bool
-	HypervisorType string
-	IP             string // Assigned IP address
-	MAC            string // Assigned MAC address
+	ID                 string `json:"Id"`
+	ForkPending        bool   `json:"fork_pending,omitempty"`
+	ForkTAPUnallocated bool   `json:"fork_tap_unallocated,omitempty"`
+	Name               string
+	NetworkEnabled     bool
+	HypervisorType     string
+	IP                 string // Assigned IP address
+	MAC                string // Assigned MAC address
 }
 
 // deriveAllocation derives network allocation from CH or snapshot

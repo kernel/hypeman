@@ -38,6 +38,30 @@ func TestTAPReleaseRequiresUnambiguousOwner(t *testing.T) {
 	require.False(t, remove)
 }
 
+func TestTAPOwnerCanReleaseBeforeUnallocatedForkIsDeleted(t *testing.T) {
+	const owner, other = "abcdefgh-owner", "abcdefgh-other"
+	p := paths.New(t.TempDir())
+	m := &manager{paths: p}
+	require.NoError(t, os.MkdirAll(p.InstanceDir(other), 0755))
+	tap := GenerateTAPName(owner)
+	live := func() ([]net.Interface, error) { return []net.Interface{{Name: tap}}, nil }
+	for _, tc := range []struct {
+		record    string
+		removable bool
+	}{
+		{`{"Id":"abcdefgh-other","fork_pending":true,"fork_tap_unallocated":true}`, true},
+		{`{"Id":"abcdefgh-other","fork_pending":true}`, false},
+		{`{"Id":"foreign","fork_pending":true,"fork_tap_unallocated":true}`, false},
+		{`{`, false},
+	} {
+		require.NoError(t, os.WriteFile(p.InstanceMetadata(other), []byte(tc.record), 0600))
+		ok, err := m.canRemoveTAP(owner, tap, live)
+		require.Equal(t, tc.removable, ok)
+		require.Equal(t, tc.removable, err == nil)
+		require.Error(t, m.checkTAPAvailable(owner, tap), "allocation never ignores a colliding directory")
+	}
+}
+
 func TestTAPReservationRefusesCollidingGuestWithoutAllocation(t *testing.T) {
 	p := paths.New(t.TempDir())
 	require.NoError(t, os.MkdirAll(p.InstanceDir("abcdefgh-source"), 0755))
