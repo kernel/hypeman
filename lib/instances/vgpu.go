@@ -411,6 +411,9 @@ func (m *manager) cleanupStartVGPU(ctx context.Context, current *StoredMetadata,
 	if err != nil || storedVGPUDevicePath(&onDisk.StoredMetadata) != path {
 		return
 	}
+	if current.ForkPending {
+		rollback.IP, rollback.MAC = onDisk.IP, onDisk.MAC
+	}
 	if err := m.saveMetadata(&rollback); err != nil {
 		logger.FromContext(ctx).ErrorContext(ctx, "failed to restore metadata after vGPU cleanup", "instance_id", current.Id, "error", err)
 	}

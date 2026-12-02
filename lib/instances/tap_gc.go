@@ -17,12 +17,13 @@ const (
 )
 
 // TAPPreserveIDs returns the instances whose TAPs must survive orphan cleanup.
-// Paused guests still own their TAPs; Unknown guests may still have a live VMM.
+// A pending fork can own a TAP before its VMM opens a socket. Only its delete
+// path has enough information to release it.
 func TAPPreserveIDs(instances []Instance) []string {
 	ids := make([]string, 0, len(instances))
 	for _, inst := range instances {
-		switch inst.State {
-		case StateRunning, StateInitializing, StatePaused, StateUnknown:
+		if inst.ForkPending || inst.State == StateUnknown || inst.State == StatePaused ||
+			inst.State == StateRunning || inst.State == StateInitializing {
 			ids = append(ids, inst.Id)
 		}
 	}
@@ -30,8 +31,7 @@ func TAPPreserveIDs(instances []Instance) []string {
 }
 
 // StartTAPGCReconciler starts a background goroutine that periodically deletes
-// orphaned TAP devices on the host. Orphaned means: a hype-prefixed netdev whose
-// instance ID does not correspond to any Running/Initializing/Paused/Unknown instance.
+// orphaned TAP devices on the host using the same preserve list as startup.
 // To avoid racing against in-flight CreateAllocation calls whose metadata hasn't
 // been persisted yet, only TAPs older than tapGCMinAge are considered.
 // The goroutine stops when ctx is cancelled.

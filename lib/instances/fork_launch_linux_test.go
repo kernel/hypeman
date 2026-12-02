@@ -7,7 +7,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/kernel/hypeman/cmd/api/config"
 	"github.com/kernel/hypeman/lib/hypervisor"
+	"github.com/kernel/hypeman/lib/network"
+	"github.com/kernel/hypeman/lib/paths"
+	"github.com/kernel/hypeman/lib/resources"
 	"github.com/stretchr/testify/require"
 )
 
@@ -101,4 +105,66 @@ func TestPendingForkExecFailureClearsIntent(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 	m.RecoverInterruptedForks(t.Context())
 	require.NoDirExists(t, m.paths.InstanceDir(id))
+}
+
+func TestPendingForkNetworkReservationSurvivesRestart(t *testing.T) {
+	m, _ := setupTestManager(t)
+	const id = "fork-with-address"
+	savePendingForkFixture(t, m, id, true, func(s *StoredMetadata) { s.NetworkEnabled = true })
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	meta.IP, meta.MAC = "10.10.10.2", "02:00:00:00:00:02"
+	// Keep exactly the disk state produced before exec for a second manager,
+	// with no access to the original allocator or process handle.
+	p := paths.New(t.TempDir())
+	fresh := network.NewManager(p, &config.Config{Network: config.NetworkConfig{SubnetCIDR: "10.10.10.0/30"}}, nil)
+	restarted := &manager{paths: p, networkManager: fresh}
+	require.NoError(t, restarted.ensureDirectories(id))
+	var snapshot bool
+	m.renameMetadataFn = func(tmp, dst string) error {
+		if !snapshot {
+			data, err := os.ReadFile(tmp)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(p.InstanceMetadata(id), data, 0600))
+			snapshot = true
+		}
+		return os.Rename(tmp, dst)
+	}
+	child := exec.Command("sleep", "60")
+	require.NoError(t, hypervisor.StartVMMProcess(m.forkLaunchContext(t.Context(), &meta.StoredMetadata), child))
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	restarted.RecoverInterruptedForks(t.Context())
+	allocations, err := fresh.ListAllocations(t.Context())
+	require.NoError(t, err)
+	require.Len(t, allocations, 1)
+	require.Equal(t, id, allocations[0].InstanceID)
+	require.Equal(t, meta.IP, allocations[0].IP)
+	require.Equal(t, meta.MAC, allocations[0].MAC)
+}
+
+func TestForkLaunchCountsCapacityOnce(t *testing.T) {
+	m, _ := setupTestManager(t)
+	const id = "booting-fork"
+	r := m.resourceValidator.(*resources.Manager)
+	status, err := r.GetStatus(t.Context(), resources.ResourceMemory)
+	require.NoError(t, err)
+	size := status.Available / 2
+	require.Positive(t, size)
+	savePendingForkFixture(t, m, id, true, func(s *StoredMetadata) { s.Size = size })
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	reserve := func(id string, bytes int64) error {
+		return r.ReserveAllocation(t.Context(), id, 0, bytes, 0, 0, 0, 0, false)
+	}
+	require.NoError(t, reserve(id, size))
+	child := exec.Command("sleep", "60")
+	require.NoError(t, m.startForkProcess(&meta.StoredMetadata, child))
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	require.NoError(t, reserve("sibling", size))
+	require.Error(t, reserve("too-big", 2))
+	// A failure after spawn hands off the charge even without a listening socket.
+	m.finishFailedBootReservation(&meta.StoredMetadata)
+	require.Error(t, reserve("too-big", 2), "a failed launch still holding its process must remain charged")
+	m.reconcileAdmissionAllocations(t.Context())
+	require.Error(t, reserve("too-big", 2))
 }

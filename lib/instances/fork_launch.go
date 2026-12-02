@@ -12,7 +12,7 @@ import (
 )
 
 func (m *manager) forkLaunchContext(ctx context.Context, stored *StoredMetadata) context.Context {
-	if !stored.ForkPending || runtime.GOOS != "linux" {
+	if !stored.ForkPending || (runtime.GOOS != "linux" && !stored.NetworkEnabled) {
 		return ctx
 	}
 	return hypervisor.WithVMMProcessStart(ctx, func(cmd *exec.Cmd) error {
@@ -24,18 +24,28 @@ func (m *manager) forkLaunchContext(ctx context.Context, stored *StoredMetadata)
 // dies between the writes, absence of a listener cannot prove this child is
 // gone on the same host boot. Neither write has to survive a host reboot.
 func (m *manager) startForkProcess(stored *StoredMetadata, cmd *exec.Cmd) error {
-	boot := hostBootID()
-	if boot == "" {
-		return errors.New("cannot identify host boot before fork launch")
-	}
 	meta, err := m.loadMetadata(stored.Id)
 	if err != nil {
 		return err
 	}
+	// The in-memory network reservation is lost on API restart. Keep the
+	// guest's addresses reserved on disk before any process can use them.
+	meta.IP, meta.MAC = stored.IP, stored.MAC
+	if runtime.GOOS != "linux" {
+		if err := m.writeMetadataFile(meta, false); err != nil {
+			return fmt.Errorf("record fork network before launch: %w", err)
+		}
+		return cmd.Start()
+	}
+	boot := hostBootID()
+	if boot == "" {
+		return errors.New("cannot identify host boot before fork launch")
+	}
 	record := func(identity HypervisorProcessIdentity) error {
 		stored.HypervisorProcessIdentity = identity
 		meta.HypervisorProcessIdentity = identity
-		return m.saveMetadata(meta)
+		// Admission already holds a reservation until start or restore returns.
+		return m.writeMetadataFile(meta, false)
 	}
 	if err := record(HypervisorProcessIdentity{HypervisorBootID: boot}); err != nil {
 		return fmt.Errorf("record fork launch intent: %w", err)

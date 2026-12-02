@@ -100,7 +100,7 @@ func (m *manager) restoreInstance(
 		reservedResources = true
 		defer func() {
 			if reservedResources {
-				m.resourceValidator.FinishAllocation(id)
+				m.finishFailedBootReservation(stored)
 			}
 		}()
 	}
@@ -127,7 +127,8 @@ func (m *manager) restoreInstance(
 	var allocatedNet *network.Allocation
 	proxyRegistered := false
 	releaseNetwork := func() {
-		if !stored.NetworkEnabled {
+		// A failed fork releases its network through delete, after confirming VMM exit.
+		if !stored.NetworkEnabled || stored.ForkPending {
 			return
 		}
 		if proxyRegistered {
@@ -379,7 +380,9 @@ func (m *manager) restoreInstance(
 			reconfigureSpanEnd(err)
 			log.ErrorContext(ctx, "failed to configure guest network after restore", "instance_id", id, "error", err)
 			_ = hv.Shutdown(ctx)
-			m.rollbackAdmissionAllocationActive(stored)
+			if !stored.ForkPending {
+				m.rollbackAdmissionAllocationActive(stored)
+			}
 			releaseNetwork()
 			return nil, fmt.Errorf("configure guest network after restore: %w", err)
 		}

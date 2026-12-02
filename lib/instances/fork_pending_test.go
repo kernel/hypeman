@@ -393,3 +393,51 @@ func TestRunningForkRestoresSourceOnCancelOrCapacityFailure(t *testing.T) {
 		})
 	}
 }
+
+// Cancel the request after Pause has taken effect, before a checkpoint exists.
+// The fake only resumes if the rollback RPC could actually run.
+type cancelForkSnapshot struct {
+	lifecycleNoopHypervisor
+	cancel        context.CancelFunc
+	resumeBounded bool
+}
+
+func (h *cancelForkSnapshot) Capabilities() hypervisor.Capabilities {
+	return hypervisor.Capabilities{SupportsSnapshot: true}
+}
+func (h *cancelForkSnapshot) Pause(context.Context) error {
+	h.state = hypervisor.StatePaused
+	return nil
+}
+func (h *cancelForkSnapshot) Snapshot(ctx context.Context, _ string) error {
+	h.cancel()
+	return ctx.Err()
+}
+func (h *cancelForkSnapshot) Resume(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, h.resumeBounded = ctx.Deadline()
+	h.state = hypervisor.StateRunning
+	return nil
+}
+
+func TestCanceledRunningForkResumesPausedSource(t *testing.T) {
+	m, id := newLifecycleNoopManagerWithInstance(t, StateRunning, time.Now().UTC())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	const typ hypervisor.Type = "fork-cancel-during-snapshot-test"
+	hv := &cancelForkSnapshot{lifecycleNoopHypervisor: lifecycleNoopHypervisor{state: hypervisor.StateRunning}, cancel: cancel}
+	hypervisor.RegisterClientFactory(typ, func(string) (hypervisor.Hypervisor, error) { return hv, nil })
+	m.vmStarters = map[hypervisor.Type]hypervisor.VMStarter{typ: concurrentForkPrepareTestStarter{}}
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	meta.HypervisorType, meta.SkipGuestAgent = typ, true
+	require.NoError(t, m.saveMetadata(meta))
+
+	fork, err := m.ForkInstance(ctx, id, ForkInstanceRequest{Name: "child", FromRunning: true})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, fork)
+	require.Equal(t, hypervisor.StateRunning, hv.state)
+	require.True(t, hv.resumeBounded)
+}

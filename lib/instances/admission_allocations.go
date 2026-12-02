@@ -49,9 +49,7 @@ func (m *manager) ensureAdmissionAllocations() error {
 		if err != nil {
 			continue
 		}
-		// Cold-start cache hydration uses socket existence as the ground-truth
-		// signal for "currently active" because persisted metadata can outlive a
-		// crashed or already-stopped hypervisor process.
+		// After a restart there are no in-memory boot reservations.
 		allocations[id] = m.allocationFromStoredMetadata(&meta.StoredMetadata, admissionSocketActive(&meta.StoredMetadata))
 	}
 
@@ -156,6 +154,9 @@ func (m *manager) allocationFromStoredMetadata(stored *StoredMetadata, active bo
 }
 
 func admissionMetadataActive(stored *StoredMetadata) bool {
+	if stored.ForkPending {
+		return admissionSocketActive(stored)
+	}
 	return stored.HypervisorPID != nil
 }
 
@@ -163,8 +164,22 @@ func admissionSocketActive(stored *StoredMetadata) bool {
 	if stored.SocketPath == "" {
 		return false
 	}
-	_, err := os.Stat(stored.SocketPath)
-	return err == nil && !macOSShimRefusing(stored)
+	if _, err := os.Stat(stored.SocketPath); err == nil && !macOSShimRefusing(stored) {
+		return true
+	}
+	if stored.ForkPending {
+		// Recovery can retain a live or unconfirmed launch without a socket.
+		pid, err := resolveLiveHypervisorPID(stored.HypervisorProcessIdentity, stored.SocketPath)
+		return pid != 0 || err != nil
+	}
+	return false
+}
+
+func (m *manager) finishFailedBootReservation(stored *StoredMetadata) {
+	if stored.ForkPending {
+		m.setAdmissionAllocationActive(stored, admissionSocketActive(stored))
+	}
+	m.resourceValidator.FinishAllocation(stored.Id)
 }
 
 func (m *manager) StartAdmissionAllocationReconciler(ctx context.Context, interval time.Duration) {

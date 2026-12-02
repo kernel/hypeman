@@ -35,6 +35,8 @@ func TestTAPPreserveIDs(t *testing.T) {
 			} else {
 				assert.Empty(t, ids)
 			}
+			inst.ForkPending = true
+			require.Equal(t, []string{"guest"}, TAPPreserveIDs([]Instance{inst}))
 		})
 	}
 	assert.Empty(t, TAPPreserveIDs(nil))

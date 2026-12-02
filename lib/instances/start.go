@@ -92,7 +92,7 @@ func (m *manager) startInstance(
 		reservedResources = true
 		defer func() {
 			if reservedResources {
-				m.resourceValidator.FinishAllocation(id)
+				m.finishFailedBootReservation(stored)
 			}
 		}()
 	}
@@ -142,13 +142,15 @@ func (m *manager) startInstance(
 		// Update stored metadata with new IP/MAC
 		stored.IP = netConfig.IP
 		stored.MAC = netConfig.MAC
-		// Add network cleanup to stack
-		cu.Add(func() {
-			m.networkManager.ReleaseAllocation(ctx, &network.Allocation{
-				InstanceID: id,
-				TAPDevice:  netConfig.TAPDevice,
+		// A pending fork owns its network until delete confirms VMM exit.
+		if !stored.ForkPending {
+			cu.Add(func() {
+				m.networkManager.ReleaseAllocation(ctx, &network.Allocation{
+					InstanceID: id,
+					TAPDevice:  netConfig.TAPDevice,
+				})
 			})
-		})
+		}
 	}
 
 	var proxyGuestConfig *egressproxy.GuestConfig
@@ -158,7 +160,7 @@ func (m *manager) startInstance(
 			log.ErrorContext(ctx, "failed to configure egress proxy", "instance_id", id, "error", err)
 			return nil, fmt.Errorf("configure egress proxy: %w", err)
 		}
-		if proxyGuestConfig != nil {
+		if proxyGuestConfig != nil && !stored.ForkPending {
 			cu.Add(func() {
 				m.unregisterEgressProxyInstance(ctx, id)
 			})

@@ -134,8 +134,8 @@ func (m *manager) standbyInstance(
 	if err := hv.Pause(pauseCtx); err != nil {
 		pauseSpanEnd(err)
 		log.ErrorContext(ctx, "failed to pause VM", "instance_id", id, "error", err)
-		if stored.MacOS != nil {
-			if resumeErr := resumeSnapshotAfterError(ctx, stored, hv); resumeErr != nil {
+		if stored.MacOS != nil || ctx.Err() != nil {
+			if resumeErr := resumeSnapshotAfterError(ctx, hv); resumeErr != nil {
 				log.ErrorContext(ctx, "failed to resume VM after pause error", "instance_id", id, "error", resumeErr)
 			}
 		}
@@ -152,7 +152,7 @@ func (m *manager) standbyInstance(
 		var err error
 		promotedExistingBase, err = prepareRetainedSnapshotTarget(snapshotDir, retainedBaseDir)
 		if err != nil {
-			if resumeErr := resumeSnapshotAfterError(ctx, stored, hv); resumeErr != nil {
+			if resumeErr := resumeSnapshotAfterError(ctx, hv); resumeErr != nil {
 				log.ErrorContext(ctx, "failed to resume VM after retained snapshot target preparation error", "instance_id", id, "error", resumeErr)
 			}
 			return nil, fmt.Errorf("prepare retained snapshot target: %w", err)
@@ -161,7 +161,7 @@ func (m *manager) standbyInstance(
 		// place; if fanout forks still hardlink its inode, replace it with a
 		// private copy first so their memory is never mutated.
 		if err := ensureExclusiveSnapshotMemoryOwnership(ctx, snapshotDir); err != nil {
-			if resumeErr := resumeSnapshotAfterError(ctx, stored, hv); resumeErr != nil {
+			if resumeErr := resumeSnapshotAfterError(ctx, hv); resumeErr != nil {
 				log.ErrorContext(ctx, "failed to resume VM after snapshot memory unshare error", "instance_id", id, "error", resumeErr)
 			}
 			if promotedExistingBase {
@@ -183,7 +183,7 @@ func (m *manager) standbyInstance(
 		snapshotSpanEnd(err)
 		// Snapshot failed - try to resume VM
 		log.ErrorContext(ctx, "snapshot failed, attempting to resume VM", "instance_id", id, "error", err)
-		if resumeErr := resumeSnapshotAfterError(ctx, stored, hv); resumeErr != nil {
+		if resumeErr := resumeSnapshotAfterError(ctx, hv); resumeErr != nil {
 			log.ErrorContext(ctx, "failed to resume VM after snapshot error", "instance_id", id, "error", resumeErr)
 		}
 		if promotedExistingBase {
@@ -207,7 +207,7 @@ func (m *manager) standbyInstance(
 		// The hypervisor may still be running: releasing its TAP or clearing
 		// its identity now would orphan a live VMM. The snapshot on disk is
 		// harmless and a retried standby redoes it.
-		if resumeErr := resumeSnapshotAfterError(ctx, stored, hv); resumeErr != nil {
+		if resumeErr := resumeSnapshotAfterError(ctx, hv); resumeErr != nil {
 			log.ErrorContext(ctx, "failed to resume VM after shutdown error", "instance_id", id, "error", resumeErr)
 		}
 		return nil, fmt.Errorf("shutdown hypervisor: %w", err)
@@ -307,6 +307,13 @@ func (m *manager) standbyInstance(
 
 	log.InfoContext(ctx, "instance put in standby successfully", "instance_id", id, "state", finalInst.State)
 	return &finalInst, nil
+}
+
+// A disconnected caller must not leave the source paused.
+func resumeSnapshotAfterError(ctx context.Context, hv hypervisor.Hypervisor) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return hv.Resume(ctx)
 }
 
 // createSnapshot creates a snapshot using the hypervisor interface

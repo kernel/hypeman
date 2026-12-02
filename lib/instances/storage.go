@@ -122,6 +122,14 @@ func (m *manager) saveMetadataDurably(meta *metadata) error {
 }
 
 func (m *manager) writeMetadata(meta *metadata, durable bool) error {
+	if err := m.writeMetadataFile(meta, durable); err != nil {
+		return err
+	}
+	m.syncAdmissionAllocation(meta)
+	return nil
+}
+
+func (m *manager) writeMetadataFile(meta *metadata, durable bool) error {
 	if err := paths.ValidatePathComponent(meta.Id); err != nil {
 		return err
 	}
@@ -167,8 +175,6 @@ func (m *manager) writeMetadata(meta *metadata, durable bool) error {
 	if err := rename(tmpPath, metaPath); err != nil {
 		return fmt.Errorf("rename metadata: %w", err)
 	}
-
-	m.syncAdmissionAllocation(meta)
 
 	if durable {
 		// The rename lasts only once the directory is synced too.
