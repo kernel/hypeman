@@ -182,8 +182,9 @@ func run() error {
 	}
 	// A source that cannot be put back is left as it is and never resolves
 	// to another guest, so the rest of the host starts without it.
-	if err := instances.RecoverParkedForkSources(paths.New(cfg.DataDir)); err != nil {
-		slog.Error("failed to recover parked fork sources; they are left as they are until repaired", "error", err)
+	parkedErr := instances.RecoverParkedForkSources(paths.New(cfg.DataDir))
+	if parkedErr != nil {
+		slog.Error("failed to recover parked fork sources", "error", parkedErr)
 	}
 
 	// Configure GPU profile cache TTL
@@ -371,8 +372,9 @@ func run() error {
 	}
 
 	// Delete interrupted forks before either reconciler touches their devices.
-	logger.Info("Recovering interrupted forks...")
-	if r, ok := app.InstanceManager.(interface{ RecoverInterruptedForks(context.Context) }); ok {
+	if parkedErr != nil {
+		logger.Warn("skipping interrupted fork deletion: source aliases need repair", "error", parkedErr)
+	} else if r, ok := app.InstanceManager.(interface{ RecoverInterruptedForks(context.Context) }); ok {
 		r.RecoverInterruptedForks(app.Ctx)
 	} else {
 		logger.Warn("instance manager does not implement RecoverInterruptedForks")
