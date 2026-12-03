@@ -390,6 +390,9 @@ func (m *manager) createInstance(
 		log.ErrorContext(ctx, "failed to create directories", "instance_id", id, "error", err)
 		return nil, fmt.Errorf("ensure directories: %w", err)
 	}
+	if err := m.prepareMacOSCreateIdentity(stored); err != nil {
+		return nil, err
+	}
 
 	if gpuProfile != "" {
 		log.InfoContext(ctx, "claiming vGPU", "instance_id", id, "profile", gpuProfile)
