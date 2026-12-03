@@ -61,8 +61,6 @@ type RegistryTokenClaims struct {
 // that validates JWT bearer tokens for endpoints with security requirements.
 func OapiAuthenticationFunc(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) openapi3filter.AuthenticationFunc {
 	return func(ctx context.Context, input *openapi3filter.AuthenticationInput) error {
-		log := logger.FromContext(ctx)
-
 		// If no security requirements, allow the request
 		if input.SecurityScheme == nil {
 			return nil
@@ -73,35 +71,29 @@ func OapiAuthenticationFunc(verifier *jwtauth.Verifier, revoked *tokenrevocation
 			return fmt.Errorf("unsupported security scheme: %s", input.SecurityScheme.Type)
 		}
 
-		// Extract token from Authorization header
-		authHeader := input.RequestValidationInput.Request.Header.Get("Authorization")
-		if authHeader == "" {
-			log.DebugContext(ctx, "missing authorization header")
-			return fmt.Errorf("authorization header required")
+		// Reuse the result of DropUnauthenticatedBody so the token is verified
+		// once and the body decision always matches the auth outcome.
+		result, ok := ctx.Value(authResultKey).(authResult)
+		if !ok {
+			result.claims, result.err = authenticateRequest(ctx, input.RequestValidationInput.Request, verifier, revoked)
 		}
-
-		// Extract bearer token
-		token, err := extractBearerToken(authHeader)
-		if err != nil {
-			log.DebugContext(ctx, "invalid authorization header", "error", err)
-			return fmt.Errorf("invalid authorization header format")
-		}
-
-		claims, err := validateUserToken(ctx, token, verifier, revoked)
-		if err != nil {
-			logTokenValidationFailure(ctx, log, err, input.RequestValidationInput.Request)
-			if errors.Is(err, errInvalidTokenType) {
-				return errInvalidTokenType
-			}
-			return fmt.Errorf("invalid token")
+		if result.err != nil {
+			return result.err
 		}
 
 		// Update the request with the authenticated user context.
-		newCtx := contextWithUserClaims(ctx, claims)
+		newCtx := contextWithUserClaims(ctx, result.claims)
 		*input.RequestValidationInput.Request = *input.RequestValidationInput.Request.WithContext(newCtx)
 
 		return nil
 	}
+}
+
+const authResultKey contextKey = "auth_result"
+
+type authResult struct {
+	claims jwt.MapClaims
+	err    error
 }
 
 // DropUnauthenticatedBody empties the body of a request that carries no valid
@@ -113,21 +105,45 @@ func OapiAuthenticationFunc(verifier *jwtauth.Verifier, revoked *tokenrevocation
 func DropUnauthenticatedBody(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Body != nil && r.Body != http.NoBody && !hasValidUserToken(r, verifier, revoked) {
-				r.Body = http.NoBody
+			if r.Body != nil && r.Body != http.NoBody {
+				var result authResult
+				result.claims, result.err = authenticateRequest(r.Context(), r, verifier, revoked)
+				if result.err != nil {
+					r.Body = http.NoBody
+				}
+				r = r.WithContext(context.WithValue(r.Context(), authResultKey, result))
 			}
 			next.ServeHTTP(w, r)
 		})
 	}
 }
 
-func hasValidUserToken(r *http.Request, verifier *jwtauth.Verifier, revoked *tokenrevocation.List) bool {
-	token, err := extractBearerToken(r.Header.Get("Authorization"))
-	if err != nil {
-		return false
+// authenticateRequest validates the request's bearer token and returns its claims.
+func authenticateRequest(ctx context.Context, r *http.Request, verifier *jwtauth.Verifier, revoked *tokenrevocation.List) (jwt.MapClaims, error) {
+	log := logger.FromContext(ctx)
+
+	authHeader := r.Header.Get("Authorization")
+	if authHeader == "" {
+		log.DebugContext(ctx, "missing authorization header")
+		return nil, fmt.Errorf("authorization header required")
 	}
-	_, err = validateUserToken(r.Context(), token, verifier, revoked)
-	return err == nil
+
+	token, err := extractBearerToken(authHeader)
+	if err != nil {
+		log.DebugContext(ctx, "invalid authorization header", "error", err)
+		return nil, fmt.Errorf("invalid authorization header format")
+	}
+
+	claims, err := validateUserToken(ctx, token, verifier, revoked)
+	if err != nil {
+		logTokenValidationFailure(ctx, log, err, r)
+		if errors.Is(err, errInvalidTokenType) {
+			return nil, errInvalidTokenType
+		}
+		return nil, fmt.Errorf("invalid token")
+	}
+
+	return claims, nil
 }
 
 // OapiErrorHandler creates a custom error handler for nethttp-middleware
