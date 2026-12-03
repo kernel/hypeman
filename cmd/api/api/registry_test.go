@@ -181,7 +181,7 @@ func TestRegistryPushAndCreateInstance(t *testing.T) {
 // reuses cached layers and doesn't re-upload them.
 func TestRegistryLayerCaching(t *testing.T) {
 	t.Parallel()
-	_, serverHost := setupRegistryTest(t)
+	svc, serverHost := setupRegistryTest(t)
 
 	// Pull alpine image from Docker Hub
 	t.Log("Pulling alpine:latest from Docker Hub...")
@@ -257,8 +257,8 @@ func TestRegistryLayerCaching(t *testing.T) {
 
 	t.Logf("Layer caching verified: first push=%d requests, second push=%d requests", len(firstPushRequests), len(secondPushRequests))
 
-	// Wait for async conversion to complete to avoid cleanup issues
-	time.Sleep(2 * time.Second)
+	// Wait for the async conversion so it isn't still writing when TempDir is removed
+	waitForImageReady(t, svc, "cache-test/alpine@"+digest.String(), 60*time.Second)
 }
 
 // TestRegistrySharedLayerCaching verifies that pushing different images
