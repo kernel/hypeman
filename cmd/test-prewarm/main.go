@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/kernel/hypeman/lib/images"
 	"github.com/kernel/hypeman/lib/paths"
 	"github.com/kernel/hypeman/lib/system"
@@ -27,6 +29,9 @@ const (
 	defaultRegistry      = "127.0.0.1:5001"
 	registryName         = "hypeman-ci-registry"
 	initrdBuildRetention = 2 * time.Hour
+	// dockerHubMirror serves Docker Hub's public images with identical
+	// manifests and digests, without Docker Hub's anonymous rate limit.
+	dockerHubMirror = "mirror.gcr.io"
 )
 
 // prewarmImage is a source image to mirror into the local registry. Platform
@@ -80,6 +85,8 @@ type prewarmManifest struct {
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
+
+	pullDockerHubThroughMirror()
 
 	prewarmDir := envOr("HYPEMAN_TEST_PREWARM_DIR", defaultPrewarmDir())
 	registry := trimRegistry(envOr("HYPEMAN_TEST_REGISTRY", defaultRegistry))
@@ -185,6 +192,33 @@ func main() {
 	}
 	fmt.Printf("prewarm complete manifest=%s\n", manifestPath)
 }
+
+// pullDockerHubThroughMirror sends every Docker Hub request this process makes,
+// including the initrd base image lib/system pulls, to dockerHubMirror, so
+// runs without a Docker Hub login (fork pull requests) are not rate limited.
+// The mirror serves public images anonymously: the registry ping is answered
+// locally so no token exchange happens, and Docker Hub credentials are
+// stripped so they are never sent to the mirror.
+func pullDockerHubThroughMirror() {
+	inner := remote.DefaultTransport
+	remote.DefaultTransport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != name.DefaultRegistry {
+			return inner.RoundTrip(req)
+		}
+		if req.URL.Path == "/v2/" {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: req}, nil
+		}
+		req = req.Clone(req.Context())
+		req.URL.Host = dockerHubMirror
+		req.Host = dockerHubMirror
+		req.Header.Del("Authorization")
+		return inner.RoundTrip(req)
+	})
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func pruneOldInitrdBuilds(initrdPath string, cutoff time.Time) (int, error) {
 	currentBuild := filepath.Base(filepath.Dir(initrdPath))
@@ -315,7 +349,7 @@ func ensureLocalRegistry(ctx context.Context, registry, dataDir string) error {
 	if _, err := runCmd("docker", "run", "-d", "--restart", "unless-stopped", "--name", registryName,
 		"-p", fmt.Sprintf("%s:%s:5000", host, port),
 		"-v", fmt.Sprintf("%s:/var/lib/registry", dataDir),
-		"registry:2"); err != nil {
+		dockerHubMirror+"/library/registry:2"); err != nil {
 		return err
 	}
 
