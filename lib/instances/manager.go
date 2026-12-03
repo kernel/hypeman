@@ -565,12 +565,14 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 			return nil, m.discardFork(ctx, forked.Id, fmt.Errorf("apply fork target state: %w", err))
 		}
 	}
-	inst, err := m.completeFork(ctx, forked.Id, targetState)
-	if err != nil {
-		return nil, m.discardFork(ctx, forked.Id, err)
+	if forked.ForkPending {
+		forked, err = m.commitForkOrDiscard(ctx, forked.Id, targetState)
+		if err != nil {
+			return nil, err
+		}
 	}
-	m.notifyLifecycleEvent(ctx, LifecycleEventFork, inst)
-	return inst, nil
+	m.notifyLifecycleEvent(ctx, LifecycleEventFork, forked)
+	return forked, nil
 }
 
 func (m *manager) applyForkTargetStateWithSourceLock(ctx context.Context, lock *sync.RWMutex, sourceID, forkID string, target State) (*Instance, error) {
@@ -606,12 +608,15 @@ func (m *manager) StandbyInstance(ctx context.Context, id string, req StandbyIns
 			return nil, err
 		}
 		if current.State == StateStandby {
-			return current, nil
+			return m.acceptInactiveForkSource(current)
 		}
 	}
 	inst, err := m.standbyInstance(ctx, id, req, false)
 	if err != nil {
 		return nil, m.recoverSourceAfterFailedStandby(ctx, inst, err)
+	}
+	if inst, err = m.acceptInactiveForkSource(inst); err != nil {
+		return nil, err
 	}
 	m.notifyLifecycleEvent(ctx, LifecycleEventStandby, inst)
 	return inst, nil
@@ -625,6 +630,16 @@ func (m *manager) RestoreInstance(ctx context.Context, id string) (*Instance, er
 	current, err := m.currentInstanceWithoutHydration(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if current.ForkSourceRestorePending && !current.ForkPending {
+		if err := m.recoverForkSourceLocked(ctx, id); err != nil {
+			return nil, err
+		}
+		inst, err := m.currentInstanceWithoutHydration(ctx, id)
+		if err == nil {
+			m.notifyLifecycleEvent(ctx, LifecycleEventRestore, inst)
+		}
+		return inst, err
 	}
 	if err := refusePendingFork(&current.StoredMetadata); err != nil {
 		return nil, err
@@ -707,16 +722,20 @@ func (m *manager) StopInstance(ctx context.Context, id string, req StopInstanceR
 		if err != nil {
 			return nil, err
 		}
-		return updated, nil
+		return m.acceptInactiveForkSource(updated)
 	}
 	if err := m.markRestartManualStopLocked(ctx, id); err != nil {
 		return nil, err
 	}
 	inst, err := m.stopInstance(ctx, id, req)
-	if err == nil {
-		m.notifyLifecycleEvent(ctx, LifecycleEventStop, inst)
+	if err != nil {
+		return nil, err
 	}
-	return inst, err
+	if inst, err = m.acceptInactiveForkSource(inst); err != nil {
+		return nil, err
+	}
+	m.notifyLifecycleEvent(ctx, LifecycleEventStop, inst)
+	return inst, nil
 }
 
 // StartInstance starts a stopped instance with optional command overrides

@@ -83,6 +83,21 @@ func TestReconcileTAPsPreservesPausedGuest(t *testing.T) {
 	assert.Equal(t, []string{"running"}, net.preserved)
 }
 
+func TestTAPInventoryIncludesGuestWhoseMetadataCannotBeStatted(t *testing.T) {
+	m, id := newLifecycleNoopManagerWithInstance(t, StateRunning, time.Now().UTC())
+	const other = "unreadable"
+	require.NoError(t, m.ensureDirectories(other))
+	// ELOOP works under root as well as an unprivileged test user.
+	require.NoError(t, os.Symlink("metadata.json", m.paths.InstanceMetadata(other)))
+	listed, err := m.ListInstances(t.Context(), nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{id, other}, TAPPreserveIDs(listed), "startup cleanup")
+	net := &tapGCNetwork{}
+	m.networkManager = net
+	m.reconcileTAPs(t.Context())
+	require.ElementsMatch(t, []string{id, other}, net.preserved, "periodic cleanup")
+}
+
 func TestTAPPreserveListWaitsForParkedSource(t *testing.T) {
 	m, id := newLifecycleNoopManagerWithInstance(t, StateRunning, time.Now().UTC())
 	source := m.paths.InstanceDir(id)

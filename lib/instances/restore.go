@@ -131,6 +131,9 @@ func (m *manager) restoreInstance(
 		if !stored.NetworkEnabled || stored.ForkPending {
 			return
 		}
+		if stored.ForkSourceRestorePending && requireForkSourceDown(stored) != nil {
+			return // A source restore may also have failed after spawning its process.
+		}
 		if proxyRegistered {
 			m.unregisterEgressProxyInstance(ctx, id)
 			proxyRegistered = false
@@ -381,7 +384,7 @@ func (m *manager) restoreInstance(
 			reconfigureSpanEnd(err)
 			log.ErrorContext(ctx, "failed to configure guest network after restore", "instance_id", id, "error", err)
 			_ = hv.Shutdown(ctx)
-			if !stored.ForkPending {
+			if !stored.forkLaunchTracked() {
 				m.rollbackAdmissionAllocationActive(stored)
 			}
 			releaseNetwork()
@@ -390,6 +393,12 @@ func (m *manager) restoreInstance(
 		reconfigureSpanEnd(nil)
 	}
 	releaseRestoreSlotOnce()
+
+	if stored.ForkSourceRestorePending {
+		if err := m.requireRunningForkSource(ctx, stored); err != nil {
+			return nil, err
+		}
+	}
 
 	// 8. Delete snapshot after successful restore unless the hypervisor is keeping it
 	// as the base for the next standby snapshot.
@@ -414,7 +423,7 @@ func (m *manager) restoreInstance(
 	stored.SnapshotNetworkLimits = nil
 	meta = &metadata{StoredMetadata: *stored}
 	if err := m.saveMetadata(meta); err != nil {
-		if meta.ForkPending {
+		if meta.forkLaunchTracked() {
 			return nil, fmt.Errorf("save fork metadata after restore: %w", err)
 		}
 		log.WarnContext(ctx, "failed to update metadata after restore", "instance_id", id, "error", err)

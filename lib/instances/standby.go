@@ -214,19 +214,7 @@ func (m *manager) standbyInstance(
 	}
 	shutdownSpanEnd(nil)
 
-	// Firecracker vsock sockets can persist across standby/restore if the process
-	// exits ungracefully. Remove stale sockets before restore attempts.
-	_ = os.Remove(inst.VsockSocket)
-	if matches, err := filepath.Glob(inst.VsockSocket + "_*"); err == nil {
-		for _, match := range matches {
-			_ = os.Remove(match)
-		}
-	}
-	// Standby/restore keeps the same vsock identity, so any pooled guest-agent
-	// gRPC connection now points at a dead VM and must be recreated on restore.
-	if dialer, err := hypervisor.NewVsockDialer(inst.HypervisorType, inst.VsockSocket, inst.VsockCID); err == nil {
-		guest.CloseConn(dialer.Key())
-	}
+	clearStandbyVsock(stored)
 
 	// 9. Release network allocation (delete TAP device)
 	// TAP devices with explicit Owner/Group fields do NOT auto-delete when VMM exits
@@ -307,6 +295,24 @@ func (m *manager) standbyInstance(
 
 	log.InfoContext(ctx, "instance put in standby successfully", "instance_id", id, "state", finalInst.State)
 	return &finalInst, nil
+}
+
+func clearStandbyVsock(stored *StoredMetadata) {
+	// Firecracker vsock sockets can persist across standby/restore if the process
+	// exits ungracefully. Remove stale sockets before restore attempts.
+	if stored.VsockSocket != "" {
+		_ = os.Remove(stored.VsockSocket)
+		if matches, err := filepath.Glob(stored.VsockSocket + "_*"); err == nil {
+			for _, match := range matches {
+				_ = os.Remove(match)
+			}
+		}
+	}
+	// Standby/restore keeps the same vsock identity, so any pooled guest-agent
+	// gRPC connection now points at a dead VM and must be recreated on restore.
+	if dialer, err := hypervisor.NewVsockDialer(stored.HypervisorType, stored.VsockSocket, stored.VsockCID); err == nil {
+		guest.CloseConn(dialer.Key())
+	}
 }
 
 // A disconnected caller must not leave the source paused.

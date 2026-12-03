@@ -812,11 +812,12 @@ func TestCloneStoredMetadataForFork_DeepCopiesReferenceFields(t *testing.T) {
 	require.Equal(t, gpuClaimedAt, *src.GPUClaimedAt)
 }
 
-func TestCloneStoredMetadataWithoutPendingStandbyCompression_ClearsPendingPlan(t *testing.T) {
+func TestCloneStoredMetadataForCopyClearsPendingWork(t *testing.T) {
 	t.Parallel()
 
 	level := 4
 	src := StoredMetadata{
+		ForkSourceRestorePending: true,
 		PendingStandbyCompression: &PendingStandbyCompression{
 			Policy: snapshotstore.SnapshotCompressionConfig{
 				Enabled:   true,
@@ -827,8 +828,10 @@ func TestCloneStoredMetadataWithoutPendingStandbyCompression_ClearsPendingPlan(t
 		},
 	}
 
-	cloned := cloneStoredMetadataWithoutPendingStandbyCompression(src)
+	cloned := cloneStoredMetadataForCopy(src)
 	assert.Nil(t, cloned.PendingStandbyCompression)
+	assert.False(t, cloned.ForkSourceRestorePending)
+	assert.True(t, src.ForkSourceRestorePending)
 	require.NotNil(t, src.PendingStandbyCompression)
 }
 

@@ -9,7 +9,11 @@ to work across implementations.
 - **Standby source**: clone data + snapshot artifacts, then adapt snapshot
   identity for the fork (paths, network, vsock behavior varies by hypervisor).
 - **Running source**: transition source to standby, fork from that standby
-  snapshot, then restore the source.
+  snapshot, then restore the source. Before standby, Hypeman records that the
+  source must be running again. On restart it deletes unfinished children first,
+  then resumes or restores marked sources. If it cannot verify the source is
+  running, it keeps the record for another restore rather than cold-booting it.
+  A fork that is still pending cannot itself be used as a source.
 
 For networked forks, the fork gets a fresh host/guest identity (IP, MAC, TAP)
 instead of reusing the source identity.

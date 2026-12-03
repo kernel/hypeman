@@ -248,6 +248,8 @@ func TestPendingForkCannotBeBroughtUpOrReplaced(t *testing.T) {
 	refused(err)
 	_, err = mgr.RestoreInstance(ctx, fork.Id)
 	refused(err)
+	_, err = mgr.ForkInstance(ctx, fork.Id, ForkInstanceRequest{Name: "child-of-pending"})
+	refused(err)
 	_, err = mgr.CreateSnapshot(ctx, fork.Id, CreateSnapshotRequest{Kind: SnapshotKindStopped, Name: "fork-refused-of-fork"})
 	refused(err)
 

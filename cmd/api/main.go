@@ -371,11 +371,13 @@ func run() error {
 		logger.Warn("failed to setup HTB on bridge (network rate limiting disabled)", "error", err)
 	}
 
-	// Delete interrupted forks before either reconciler touches their devices.
+	// Source restores during fork recovery must go through ordinary resource admission.
+	app.InstanceManager.SetResourceValidator(app.ResourceManager)
+	// Recover interrupted forks before either device reconciler runs.
 	if parkedErr != nil {
-		logger.Warn("skipping interrupted fork deletion: source aliases need repair", "error", parkedErr)
+		logger.Warn("skipping interrupted fork recovery: source aliases need repair", "error", parkedErr)
 	} else if r, ok := app.InstanceManager.(interface{ RecoverInterruptedForks(context.Context) }); ok {
-		r.RecoverInterruptedForks(app.Ctx)
+		r.RecoverInterruptedForks(ctx)
 	} else {
 		logger.Warn("instance manager does not implement RecoverInterruptedForks")
 	}
@@ -392,12 +394,6 @@ func run() error {
 	} else {
 		logger.Warn("instance manager does not implement StartVGPUReconciler")
 	}
-
-	// Wire up resource validator for aggregate limit checking
-	// This enables the instance manager to validate CPU, memory, network, and GPU
-	// availability before creating or starting instances.
-	app.InstanceManager.SetResourceValidator(app.ResourceManager)
-	logger.Info("Resource validator configured")
 
 	// Initialize ingress manager (starts Caddy daemon and DNS server for dynamic upstreams)
 	logger.Info("Initializing ingress manager...")

@@ -288,8 +288,8 @@ func (m *manager) walkCanonicalMetadataFiles(timings *metadataScanTimings) ([]st
 	return m.walkMetadataFiles(timings)
 }
 
-// walkMetadataFiles returns readable metadata paths plus one error per
-// instance whose metadata could not be stat'd for a reason other than absence.
+// walkMetadataFiles omits absent records, but includes uncertain paths so a
+// listing can report their guests as Unknown and preserve their TAPs.
 // It adds the time spent listing and stat'ing to timings.
 func (m *manager) walkMetadataFiles(timings *metadataScanTimings) ([]string, []error, error) {
 	guestsDir := m.paths.GuestsDir()
@@ -316,11 +316,13 @@ func (m *manager) walkMetadataFiles(timings *metadataScanTimings) ([]string, []e
 		metaPath := filepath.Join(guestsDir, entry.Name(), "metadata.json")
 		_, err := os.Stat(metaPath)
 		start = timings.lap(metadataScanStepStat, entry.Name(), start)
-		if err == nil {
-			metaFiles = append(metaFiles, metaPath)
-		} else if !os.IsNotExist(err) {
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
 			statErrs = append(statErrs, fmt.Errorf("stat metadata for instance %s: %w", entry.Name(), err))
 		}
+		metaFiles = append(metaFiles, metaPath)
 	}
 
 	return metaFiles, statErrs, nil

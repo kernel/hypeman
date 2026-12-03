@@ -23,8 +23,13 @@ func (m *manager) forkNetworkReservation(meta *metadata) func(*network.NetworkCo
 	}
 }
 
+// Both the child and the source can be mid-launch when recovery starts.
+func (s *StoredMetadata) forkLaunchTracked() bool {
+	return s.ForkPending || s.ForkSourceRestorePending
+}
+
 func (m *manager) forkLaunchContext(ctx context.Context, stored *StoredMetadata) context.Context {
-	if !stored.ForkPending || (runtime.GOOS != "linux" && !stored.NetworkEnabled) {
+	if !stored.forkLaunchTracked() || (runtime.GOOS != "linux" && !stored.NetworkEnabled) {
 		return ctx
 	}
 	return hypervisor.WithVMMProcessStart(ctx, func(cmd *exec.Cmd) error {
@@ -90,19 +95,34 @@ func (m *manager) startForkProcess(stored *StoredMetadata, cmd *exec.Cmd) error 
 // Record a socket owner's boot-scoped identity before teardown removes the
 // listener. A retry can then confirm exit even if the API died during delete.
 func (m *manager) recordInterruptedForkOwner(meta *metadata) error {
+	if err := identifyInterruptedForkOwner(meta); err != nil {
+		return err
+	}
+	return m.saveMetadata(meta)
+}
+
+func identifyInterruptedForkOwner(meta *metadata) error {
 	pid, err := resolveLiveHypervisorPID(meta.HypervisorProcessIdentity, meta.SocketPath)
 	if err != nil {
 		return err
 	}
+	if pid <= 0 {
+		return fmt.Errorf("no live hypervisor for %s", meta.SocketPath)
+	}
 	var identity HypervisorProcessIdentity
 	identity.Set(pid)
+	if runtime.GOOS != "linux" {
+		// resolveLiveHypervisorPID already verified the unique shim on Darwin.
+		meta.HypervisorProcessIdentity = identity
+		return nil
+	}
 	owner, err := hypervisor.ResolveProcessPIDForOwner(meta.SocketPath, pid)
 	if err != nil {
 		return fmt.Errorf("verify interrupted fork socket owner: %w", err)
 	}
-	if pid <= 0 || identity.HypervisorStartTime == 0 || owner != pid {
+	if identity.HypervisorStartTime == 0 || owner != pid {
 		return fmt.Errorf("cannot confirm interrupted fork owner for %s", meta.SocketPath)
 	}
 	meta.HypervisorProcessIdentity = identity
-	return m.saveMetadata(meta)
+	return nil
 }

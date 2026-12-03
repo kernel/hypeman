@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/kernel/hypeman/cmd/api/config"
 	"github.com/kernel/hypeman/lib/hypervisor"
@@ -200,5 +201,28 @@ func TestInterruptedOwnerCleanupRetriesAfterListenerExits(t *testing.T) {
 	release.err = nil
 	m.RecoverInterruptedForks(t.Context())
 	require.Equal(t, []string{id, id}, release.ids)
+	require.NoDirExists(t, m.paths.InstanceDir(id))
+}
+
+func TestInterruptedForkSourceDoesNotBootTwice(t *testing.T) {
+	m, id := newLifecycleNoopManagerWithInstance(t, StateStandby, time.Now().UTC())
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	meta.ForkSourceRestorePending = true
+	require.NoError(t, m.saveMetadata(meta))
+	child := exec.Command("sleep", "60")
+	require.NoError(t, hypervisor.StartVMMProcess(m.forkLaunchContext(t.Context(), &meta.StoredMetadata), child))
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	m.RecoverInterruptedForks(t.Context())
+	_, err = m.RestoreInstance(t.Context(), id)
+	require.ErrorIs(t, err, ErrInvalidState)
+	_, err = m.StandbyInstance(t.Context(), id, StandbyInstanceRequest{})
+	require.ErrorIs(t, err, ErrInvalidState)
+	kept, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	require.True(t, kept.ForkSourceRestorePending)
+	require.True(t, ProcessExists(child.Process.Pid))
+	require.NoError(t, m.DeleteInstance(t.Context(), id))
+	require.False(t, ProcessExists(child.Process.Pid))
 	require.NoDirExists(t, m.paths.InstanceDir(id))
 }

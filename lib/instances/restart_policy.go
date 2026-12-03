@@ -146,7 +146,7 @@ func (m *manager) HandleHealthCheckUnhealthy(ctx context.Context, id string) err
 	if err != nil {
 		return err
 	}
-	if current.ForkPending || current.State != StateRunning {
+	if current.forkLaunchTracked() || current.State != StateRunning {
 		return nil
 	}
 
@@ -269,7 +269,7 @@ func (m *manager) reconcileRestartPolicyInstanceID(ctx context.Context, id strin
 }
 
 func (m *manager) reconcileRestartPolicyInstance(ctx context.Context, inst *Instance, log *slog.Logger) error {
-	if inst == nil || inst.ForkPending {
+	if inst == nil || inst.forkLaunchTracked() {
 		return nil
 	}
 	policy, err := restartpolicy.NormalizePolicy(inst.RestartPolicy)

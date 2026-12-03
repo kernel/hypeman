@@ -154,7 +154,7 @@ func (m *manager) allocationFromStoredMetadata(stored *StoredMetadata, active bo
 }
 
 func admissionMetadataActive(stored *StoredMetadata) bool {
-	if stored.ForkPending {
+	if stored.forkLaunchTracked() {
 		return admissionSocketActive(stored)
 	}
 	return stored.HypervisorPID != nil
@@ -167,7 +167,7 @@ func admissionSocketActive(stored *StoredMetadata) bool {
 	if _, err := os.Stat(stored.SocketPath); err == nil && !macOSShimRefusing(stored) {
 		return true
 	}
-	if stored.ForkPending {
+	if stored.forkLaunchTracked() {
 		// Recovery can retain a live or unconfirmed launch without a socket.
 		pid, err := resolveLiveHypervisorPID(stored.HypervisorProcessIdentity, stored.SocketPath)
 		return pid != 0 || err != nil
@@ -176,7 +176,7 @@ func admissionSocketActive(stored *StoredMetadata) bool {
 }
 
 func (m *manager) finishFailedBootReservation(stored *StoredMetadata) {
-	if stored.ForkPending {
+	if stored.forkLaunchTracked() {
 		m.setAdmissionAllocationActive(stored, admissionSocketActive(stored))
 	}
 	m.resourceValidator.FinishAllocation(stored.Id)

@@ -55,19 +55,27 @@ type stateResult struct {
 	BootMarkersHydrated bool
 }
 
+type stateQueryMode int
+
+const (
+	stateCached stateQueryMode = iota
+	stateHydrated
+	stateFresh
+)
+
 // deriveState determines instance state by checking socket and querying the hypervisor.
 // Returns StateUnknown with an error message if the socket exists but hypervisor is unreachable.
 func (m *manager) deriveState(ctx context.Context, stored *StoredMetadata) stateResult {
-	return m.deriveStateWithOptions(ctx, stored, true)
+	return m.deriveStateWithOptions(ctx, stored, stateHydrated)
 }
 
 // deriveStateWithoutHydration determines instance state without scanning serial logs
 // to hydrate missing boot markers.
 func (m *manager) deriveStateWithoutHydration(ctx context.Context, stored *StoredMetadata) stateResult {
-	return m.deriveStateWithOptions(ctx, stored, false)
+	return m.deriveStateWithOptions(ctx, stored, stateCached)
 }
 
-func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMetadata, hydrateBootMarkers bool) stateResult {
+func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMetadata, mode stateQueryMode) stateResult {
 	ctx, span := m.tracerOrDefault().Start(ctx, "instances.derive_state",
 		traceWithInstanceID(stored.Id),
 	)
@@ -90,7 +98,7 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 	// cache (populated by lifecycle events and prior queries) and falling
 	// back to a time-bounded /vm.info call.
 	var hvState hypervisor.VMState
-	if cached, ok := m.loadCachedHypervisorState(stored.Id); ok {
+	if cached, ok := m.loadCachedHypervisorState(stored.Id); ok && mode != stateFresh {
 		span.SetAttributes(attribute.Bool("hypervisor_state.cache_hit", true))
 		hvState = cached
 	} else {
@@ -138,7 +146,7 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 		return stateResult{State: StateCreated}
 	case hypervisor.StateRunning:
 		hydrated := false
-		if hydrateBootMarkers {
+		if mode == stateHydrated {
 			hydrated = m.hydrateBootMarkersFromLogs(ctx, stored)
 		}
 		return stateResult{

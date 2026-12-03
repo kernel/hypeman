@@ -22,7 +22,7 @@ const (
 func TAPPreserveIDs(instances []Instance) []string {
 	ids := make([]string, 0, len(instances))
 	for _, inst := range instances {
-		if inst.ForkPending || inst.State == StateUnknown || inst.State == StatePaused ||
+		if inst.forkLaunchTracked() || inst.State == StateUnknown || inst.State == StatePaused ||
 			inst.State == StateRunning || inst.State == StateInitializing {
 			ids = append(ids, inst.Id)
 		}

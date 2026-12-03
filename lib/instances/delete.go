@@ -104,7 +104,7 @@ func (m *manager) deleteInstanceWithOptions(
 	}
 	stored = &meta.StoredMetadata
 
-	if stored.ForkPending && stored.HypervisorPID == nil && stored.HypervisorBootID != "" && stored.HypervisorBootID == hostBootID() {
+	if stored.forkLaunchTracked() && stored.HypervisorPID == nil && stored.HypervisorBootID != "" && stored.HypervisorBootID == hostBootID() {
 		if err := m.recordInterruptedForkOwner(meta); err != nil {
 			return err
 		}
@@ -134,7 +134,7 @@ func (m *manager) deleteInstanceWithOptions(
 	// Also attempt kill for StateUnknown since we can't be sure if hypervisor is running.
 	// A pending fork's VMM can exist before its control socket does, while its
 	// derived state is still Stopped or Standby.
-	if !gracefulShutdown && (inst.State.RequiresVMM() || inst.State == StateUnknown || stored.ForkPending) {
+	if !gracefulShutdown && (inst.State.RequiresVMM() || inst.State == StateUnknown || stored.forkLaunchTracked()) {
 		log.DebugContext(ctx, "stopping hypervisor", "instance_id", id, "state", inst.State)
 		killCtx, killSpanEnd := m.startLifecycleStep(ctx, "force_kill_hypervisor",
 			attribute.String("instance_id", id),
@@ -158,6 +158,13 @@ func (m *manager) deleteInstanceWithOptions(
 	hypervisor.ReleaseVMMState(inst.HypervisorType, inst.SocketPath)
 	if dialer, err := hypervisor.NewVsockDialer(inst.HypervisorType, inst.VsockSocket, inst.VsockCID); err == nil {
 		guest.CloseConn(dialer.Key())
+	}
+
+	if stored.ForkSourceRestorePending {
+		stored.HypervisorProcessIdentity.Clear()
+		if err := m.clearForkSourceRestore(meta); err != nil {
+			return fmt.Errorf("cancel fork source restore after shutdown: %w", err)
+		}
 	}
 
 	// Release before deleting metadata so a failed release can be retried safely.
