@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/kernel/hypeman/lib/accesstoken"
+	"github.com/kernel/hypeman/lib/jwtauth"
 	"github.com/kernel/hypeman/lib/snapshot"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/env"
@@ -608,6 +610,12 @@ func Load(configPath string) (*Config, error) {
 	}
 	cfg.expandPathFields()
 
+	// Empty is allowed here (the server fails later); a shipped placeholder is
+	// never acceptable, so refuse to start with a key anyone can read.
+	if cfg.JwtSecret != "" && jwtauth.IsWeakSecret(cfg.JwtSecret) {
+		return nil, errors.New("jwt_secret is a published placeholder, not a secret; set a unique random value (openssl rand -hex 32)")
+	}
+
 	return &cfg, nil
 }
 
@@ -643,8 +651,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("data_dir must not be empty")
 	}
 	for i, secret := range c.JwtVerificationSecrets {
-		if secret == "" {
-			return fmt.Errorf("jwt_verification_secrets entry %d must not be empty", i)
+		if jwtauth.IsWeakSecret(secret) {
+			return fmt.Errorf("jwt_verification_secrets entry %d must not be empty or a value published in the examples; set a unique random value or drop it", i)
 		}
 	}
 	if _, err := accesstoken.New(c.OAuth, nil, nil); err != nil {
