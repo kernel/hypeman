@@ -288,7 +288,8 @@ func mirrorImage(ctx context.Context, registry string, img prewarmImage) (*image
 		fmt.Printf("prewarm image %s rate limited, retrying in %s\n", img.Source, wait.Round(time.Second))
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			// Still rate limited: return that error so main exits with exitRateLimited.
+			return nil, err
 		case <-time.After(wait):
 		}
 		backoff = min(2*backoff, 5*time.Minute)
