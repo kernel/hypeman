@@ -393,7 +393,6 @@ func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(htt
 					log.InfoContext(r.Context(), "registry request with auth header",
 						"path", r.URL.Path,
 						"method", r.Method,
-						"auth_type", strings.Split(authHeader, " ")[0],
 						"remote_addr", r.RemoteAddr)
 					token, authType, err := extractTokenFromAuth(authHeader)
 					if err == nil {
