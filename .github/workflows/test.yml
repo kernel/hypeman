@@ -2,6 +2,9 @@ name: Test
 
 on:
   push: {}
+  # Fork pull requests run here once a maintainer approves the workflow run.
+  # Branches in this repository are already tested on push.
+  pull_request: {}
   workflow_dispatch:
     inputs:
       pr_head_repo:
@@ -38,7 +41,7 @@ env:
 jobs:
   test:
     # Test the commit selected by GitHub, not a dispatch-supplied checkout.
-    if: ${{ github.repository == 'kernel/hypeman' && (!inputs.pr_head_repo || inputs.pr_head_repo == github.repository) && (!inputs.pr_head_sha || inputs.pr_head_sha == github.sha) }}
+    if: ${{ github.repository == 'kernel/hypeman' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) && (!inputs.pr_head_repo || inputs.pr_head_repo == github.repository) && (!inputs.pr_head_sha || inputs.pr_head_sha == github.sha) }}
     runs-on: [self-hosted, linux, x64, kvm]
     permissions:
       contents: read
@@ -170,6 +173,8 @@ jobs:
         run: echo "DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/docker-config.XXXXXX")" >> "$GITHUB_ENV"
 
       - name: Login to Docker Hub with OIDC
+        # Fork pull request runs get no OIDC token.
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v4.7.0
         with:
           username: onkernel
@@ -320,7 +325,7 @@ jobs:
             --field target_url="$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID"
 
   test-darwin:
-    if: ${{ github.repository == 'kernel/hypeman' && (!inputs.pr_head_repo || inputs.pr_head_repo == github.repository) && (!inputs.pr_head_sha || inputs.pr_head_sha == github.sha) }}
+    if: ${{ github.repository == 'kernel/hypeman' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) && (!inputs.pr_head_repo || inputs.pr_head_repo == github.repository) && (!inputs.pr_head_sha || inputs.pr_head_sha == github.sha) }}
     runs-on: [self-hosted, macos, arm64]
     permissions:
       contents: read
@@ -368,6 +373,8 @@ jobs:
 
           docker info
       - name: Login to Docker Hub with OIDC
+        # Fork pull request runs get no OIDC token.
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v4.7.0
         with:
           username: onkernel
@@ -473,6 +480,8 @@ jobs:
           # what is stale, and fall back to a full prune when host disk is low.
           bash scripts/docker-ci-cleanup.sh
       - name: Login to Docker Hub with OIDC
+        # Fork pull request runs get no OIDC token.
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v4.7.0
         with:
           username: onkernel
