@@ -186,6 +186,10 @@ type StoredMetadata struct {
 	// Persisted so server restarts can recover delayed or interrupted jobs.
 	PendingStandbyCompression *PendingStandbyCompression
 
+	// Network limits in effect when the standby snapshot was taken, or nil if
+	// unknown. Restore re-applies the current limits to the VMM only when they differ.
+	SnapshotNetworkLimits *NetworkLimits
+
 	// Automatic standby policy driven by host-observed inbound TCP activity.
 	AutoStandby *autostandby.Policy
 
@@ -303,13 +307,16 @@ type StartInstanceRequest struct {
 
 // UpdateInstanceRequest is the domain request for updating mutable instance properties.
 type UpdateInstanceRequest struct {
-	Env              map[string]string     // Updated environment variables (merged with existing)
-	AutoStandby      *autostandby.Policy   // Replaces the persisted auto-standby policy when non-nil
-	HealthCheck      *healthcheck.Policy   // Replaces the persisted health check policy when non-nil
-	RestartPolicy    *restartpolicy.Policy // Replaces the persisted restart policy when non-nil
-	RestartPolicySet bool                  // True when restart policy was present in the update request
-	TTL              *time.Duration        // Relative lifetime from when the update is committed; zero disables expiration
-	ExpiresAt        *time.Time            // Absolute expiration time; mutually exclusive with TTL
+	Env              map[string]string         // Updated environment variables (merged with existing)
+	AutoStandby      *autostandby.PolicyUpdate // Changes the set fields of the persisted auto-standby policy when non-nil
+	HealthCheck      *healthcheck.Policy       // Replaces the persisted health check policy when non-nil
+	RestartPolicy    *restartpolicy.Policy     // Replaces the persisted restart policy when non-nil
+	RestartPolicySet bool                      // True when restart policy was present in the update request
+	TTL              *time.Duration            // Relative lifetime from when the update is committed; zero disables expiration
+	ExpiresAt        *time.Time                // Absolute expiration time; mutually exclusive with TTL
+
+	NetworkBandwidthDownload *int64 // Replaces the download rate limit in bytes/sec when non-nil
+	NetworkBandwidthUpload   *int64 // Replaces the upload rate limit in bytes/sec when non-nil
 }
 
 // ForkInstanceRequest is the domain request for forking an instance.
@@ -380,6 +387,12 @@ type SnapshotPolicy struct {
 type PendingStandbyCompression struct {
 	Policy    snapshot.SnapshotCompressionConfig
 	NotBefore time.Time
+}
+
+// NetworkLimits is a pair of network rate limits in bytes/sec.
+type NetworkLimits struct {
+	Download int64
+	Upload   int64
 }
 
 // AttachVolumeRequest is the domain request for attaching a volume (used for API compatibility)

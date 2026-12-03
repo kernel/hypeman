@@ -6,7 +6,7 @@ owns the behavior.
 
 | Area | Status | Notes | Owner |
 | --- | --- | --- | --- |
-| Create, get, list, start, stop, delete | Supported | Start cold-boots the disk. CPU and memory default to the image; cold-create overrides are supported (at least 2 CPUs and 4 GiB in whole MiB, within VZ host limits). The API's Linux defaults (`size` 1GB, `vcpus` 2, `overlay_size` 10GB) do not apply: the request validator fills them in, so a macOS create ignores them unless the client sent the field. To tell the two apart, a macOS host refuses create bodies over 1 MiB with 413. | PR 1 |
+| Create, get, list, start, stop, delete | Supported | Start cold-boots the disk. CPU and memory default to the image; cold-create overrides are supported (at least 2 CPUs and 4 GiB in whole MiB, within VZ host limits). The API's Linux defaults (`size` 1GB, `vcpus` 2, `overlay_size` 10GB) do not apply: the request validator fills them in, so a macOS create ignores them unless the client sent the field. To tell the two apart, a macOS host refuses create bodies over 1 MiB with 413. Each create gets a fresh machine identifier and MAC, so instances of one image can run at once; SSH host keys still come from the image. | PR 1 |
 | Image import (offline bundle) | Supported | Local ready `darwin/arm64` image. | PR 1 |
 | Image pull (OCI machine image) | Partial | Repository-scoped. No tag promotion. | PR 2 |
 | Exec, file copy, stat | Agent-gated | Needs the shared guest agent declared by the image. | PR 3 |
@@ -30,4 +30,5 @@ owns the behavior.
 
 Limits that apply everywhere: one active VM per machine identifier, no clean-base
 sanitation audit, and no external review verdict. Same-instance memory restore
-preserves identity; stopped clones get fresh machine identifiers and SSH host keys.
+preserves identity; new instances get fresh machine identifiers and MACs, and stopped
+clones also get fresh SSH host keys.

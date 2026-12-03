@@ -283,6 +283,22 @@ func (h *tracingHypervisor) GetTargetGuestMemoryBytes(ctx context.Context) (_ in
 	return h.next.GetTargetGuestMemoryBytes(ctx)
 }
 
+func (h *tracingHypervisor) UpdateNetworkRateLimits(ctx context.Context, downloadBps, uploadBps int64) (err error) {
+	updater, ok := h.next.(NetworkRateLimitUpdater)
+	if !ok {
+		return ErrNotSupported
+	}
+	ctx, span := startTraceSpan(ctx, h.tracer, "hypervisor.update_network_rate_limits",
+		h.spanAttrs(
+			attribute.String("operation", "update_network_rate_limits"),
+			attribute.Int64("download_bps", downloadBps),
+			attribute.Int64("upload_bps", uploadBps),
+		)...,
+	)
+	defer func() { finishTraceSpan(span, err) }()
+	return updater.UpdateNetworkRateLimits(ctx, downloadBps, uploadBps)
+}
+
 func (s *tracingVMStarter) SocketName() string {
 	return s.next.SocketName()
 }

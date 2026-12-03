@@ -189,9 +189,10 @@ reads as Stopped and its resources are released for admission. If the API dies
 mid-boot or mid-restore, the shim it started may still be loading the VM before
 it opens its socket. Start and restore return 409 while such a shim runs, and
 stop and delete find it by its socket path even when its PID was never recorded.
-Guest identity, host keys, user secrets and MAC are preserved. Only one active
-instance with a given Mac identifier is allowed. Do not run the source bundle
-or an external clone concurrently. Production provisioning needs identity and
+Each instance gets a fresh machine identifier and MAC at create, so instances of
+one image can run at the same time. Host keys and user secrets come from the image.
+Only one active instance with a given Mac identifier is allowed. Do not run the
+source bundle or an external clone concurrently. Production provisioning needs identity and
 credential rekeying; this spike is not a multi-tenant image format.
 
 `POST /instances/{id}/stop` attempts orderly GuestService shutdown for opted-in

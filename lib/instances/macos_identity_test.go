@@ -8,6 +8,7 @@ import (
 
 	"github.com/kernel/hypeman/lib/images"
 	"github.com/kernel/hypeman/lib/network"
+	"github.com/kernel/hypeman/lib/paths"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,6 +53,33 @@ func TestPrepareMacOSCloneRefusesWithoutGuestAgent(t *testing.T) {
 		require.ErrorIs(t, prepareMacOSClone(clone), ErrInvalidRequest)
 		require.False(t, clone.IdentityRekeyPending)
 	}
+}
+
+func TestPrepareMacOSCreateIdentityGivesEachGuestItsOwn(t *testing.T) {
+	p := paths.New(t.TempDir())
+	m := &manager{paths: p}
+	image := testMacOSSource().MacOS
+
+	first := StoredMetadata{Id: "first", DataDir: p.InstanceDir("first"), NetworkEnabled: true, MacOS: macOSPlatformForCreate(image, 8<<30, 4)}
+	require.NoError(t, m.ensureDirectories(first.Id))
+	require.NoError(t, m.prepareMacOSCreateIdentity(&first))
+	require.NoError(t, m.saveMetadata(&metadata{StoredMetadata: first}))
+	second := StoredMetadata{Id: "second", NetworkEnabled: true, MacOS: macOSPlatformForCreate(image, 8<<30, 4)}
+	require.NoError(t, m.prepareMacOSCreateIdentity(&second))
+
+	require.NotEqual(t, image.MachineIdentifier, first.MacOS.MachineIdentifier)
+	require.NotEqual(t, first.MacOS.MachineIdentifier, second.MacOS.MachineIdentifier)
+	require.NotEqual(t, image.MAC, first.MAC)
+	require.NotEqual(t, first.MAC, second.MAC)
+	require.Equal(t, second.MAC, second.MacOS.MAC)
+	require.False(t, second.IdentityRekeyPending)
+	require.Equal(t, []byte("source-identifier"), image.MachineIdentifier, "the image keeps its own identity")
+	require.Equal(t, "a6:fd:95:db:a2:62", image.MAC)
+
+	offline := StoredMetadata{Id: "offline", MacOS: macOSPlatformForCreate(image, 8<<30, 4)}
+	require.NoError(t, m.prepareMacOSCreateIdentity(&offline))
+	require.NotEqual(t, image.MachineIdentifier, offline.MacOS.MachineIdentifier)
+	require.Empty(t, offline.MAC, "a guest without networking gets no MAC")
 }
 
 func TestNewUniqueMACAvoidsUsedAddresses(t *testing.T) {
