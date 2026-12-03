@@ -624,22 +624,30 @@ func TestValidateTokens_RejectEmptySecret(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestRegistryRequestLogOmitsCredential(t *testing.T) {
+func TestAuthLogsOmitCredential(t *testing.T) {
 	var logs bytes.Buffer
 	ctx := logger.AddToContext(context.Background(), slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	handler := JwtAuth(newTestVerifier(t, testJWTSecret), nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	token := generateUserToken(t, "log-user")
 
-	// A header without a scheme is the whole credential up to its first space.
-	for header, status := range map[string]int{token: http.StatusUnauthorized, "Bearer " + token: http.StatusOK} {
-		req := httptest.NewRequest(http.MethodGet, "/v2/", nil).WithContext(ctx)
-		req.Header.Set("Authorization", header)
-		rr := httptest.NewRecorder()
-		handler.ServeHTTP(rr, req)
-		assert.Equal(t, status, rr.Code)
+	// A header without a scheme starts with the credential, and one with words
+	// after it puts the credential where a scheme belongs.
+	for _, path := range []string{"/v2/", "/instances"} {
+		for header, status := range map[string]int{
+			token:             http.StatusUnauthorized,
+			token + " extra":  http.StatusUnauthorized,
+			"Bearer " + token: http.StatusOK,
+		} {
+			req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+			req.Header.Set("Authorization", header)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			assert.Equal(t, status, rr.Code, path)
+		}
 	}
 	assert.Contains(t, logs.String(), "registry request with auth header")
-	assert.NotContains(t, logs.String(), token)
+	assert.Contains(t, logs.String(), "unsupported authorization scheme")
+	assert.NotContains(t, strings.ToLower(logs.String()), strings.ToLower(token))
 }
 
 func TestRevokedTokensAreRejected(t *testing.T) {

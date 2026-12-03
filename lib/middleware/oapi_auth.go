@@ -125,7 +125,7 @@ func extractBearerToken(authHeader string) (string, error) {
 
 	scheme := strings.ToLower(parts[0])
 	if scheme != "bearer" {
-		return "", fmt.Errorf("unsupported authorization scheme: %s", scheme)
+		return "", errors.New("unsupported authorization scheme")
 	}
 
 	return parts[1], nil
@@ -167,7 +167,7 @@ func extractTokenFromAuth(authHeader string) (string, string, error) {
 		}
 		return "", "", fmt.Errorf("empty credentials")
 	default:
-		return "", "", fmt.Errorf("unsupported authorization scheme: %s", scheme)
+		return "", "", errors.New("unsupported authorization scheme")
 	}
 }
 
