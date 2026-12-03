@@ -278,7 +278,7 @@ func (s *Starter) startShim(ctx context.Context, p *paths.Paths, version string,
 		Setpgid: true,
 	}
 
-	if err := cmd.Start(); err != nil {
+	if err := hypervisor.StartVMMProcess(ctx, cmd); err != nil {
 		return 0, nil, fmt.Errorf("start vz-shim: %w", err)
 	}
 

@@ -104,6 +104,13 @@ func (m *manager) deleteInstanceWithOptions(
 	}
 	stored = &meta.StoredMetadata
 
+	if stored.forkLaunchTracked() && stored.HypervisorPID == nil && stored.HypervisorBootID != "" && stored.HypervisorBootID == hostBootID() {
+		if err := m.recordInterruptedForkOwner(meta); err != nil {
+			return err
+		}
+		inst.HypervisorProcessIdentity = stored.HypervisorProcessIdentity
+	}
+
 	// 4. If active, try graceful guest shutdown before force kill.
 	gracefulShutdown := false
 	if !options.SkipGracefulShutdown && (inst.State == StateRunning || inst.State == StateInitializing) {
@@ -124,8 +131,10 @@ func (m *manager) deleteInstanceWithOptions(
 	}
 
 	// 5. If hypervisor might be running, force kill it
-	// Also attempt kill for StateUnknown since we can't be sure if hypervisor is running
-	if !gracefulShutdown && (inst.State.RequiresVMM() || inst.State == StateUnknown) {
+	// Also attempt kill for StateUnknown since we can't be sure if hypervisor is running.
+	// A pending fork's VMM can exist before its control socket does, while its
+	// derived state is still Stopped or Standby.
+	if !gracefulShutdown && (inst.State.RequiresVMM() || inst.State == StateUnknown || stored.forkLaunchTracked()) {
 		log.DebugContext(ctx, "stopping hypervisor", "instance_id", id, "state", inst.State)
 		killCtx, killSpanEnd := m.startLifecycleStep(ctx, "force_kill_hypervisor",
 			attribute.String("instance_id", id),
@@ -151,6 +160,13 @@ func (m *manager) deleteInstanceWithOptions(
 		guest.CloseConn(dialer.Key())
 	}
 
+	if stored.ForkSourceRestorePending {
+		stored.HypervisorProcessIdentity.Clear()
+		if err := m.clearForkSourceRestore(meta); err != nil {
+			return fmt.Errorf("cancel fork source restore after shutdown: %w", err)
+		}
+	}
+
 	// Release before deleting metadata so a failed release can be retried safely.
 	if storedVGPUDevicePath(stored) != "" {
 		log.InfoContext(ctx, "destroying vGPU", "instance_id", id, "uuid", stored.GPUMdevUUID)
@@ -169,29 +185,25 @@ func (m *manager) deleteInstanceWithOptions(
 			attribute.String("hypervisor", string(stored.HypervisorType)),
 			attribute.String("operation", "release_network"),
 		)
-		err := m.networkManager.ReleaseAllocation(releaseNetworkCtx, networkAlloc)
+		var err error
+		if networkAlloc == nil && stored.ForkPending && !stored.ForkTAPUnallocated {
+			// Older forks may own a TAP without a saved IP and MAC.
+			err = m.networkManager.ReleaseByInstanceID(releaseNetworkCtx, id)
+		} else {
+			err = m.networkManager.ReleaseAllocation(releaseNetworkCtx, networkAlloc)
+		}
 		releaseNetworkSpanEnd(err)
 		if err != nil {
-			// Log error but continue with cleanup
+			if stored.ForkPending {
+				return fmt.Errorf("release pending fork network: %w", err)
+			}
 			log.WarnContext(ctx, "failed to release network, continuing with cleanup", "instance_id", id, "error", err)
 		}
 	}
 
 	// 7. Detach and auto-unbind devices from VFIO
-	if len(inst.Devices) > 0 && m.deviceManager != nil {
-		for _, deviceID := range inst.Devices {
-			log.DebugContext(ctx, "detaching device", "id", id, "device", deviceID)
-			// Mark device as detached
-			if err := m.deviceManager.MarkDetached(ctx, deviceID); err != nil {
-				log.WarnContext(ctx, "failed to mark device as detached", "id", id, "device", deviceID, "error", err)
-			}
-			// Auto-unbind from VFIO so native driver can reclaim it
-			log.InfoContext(ctx, "auto-unbinding device from VFIO", "id", id, "device", deviceID)
-			if err := m.deviceManager.UnbindFromVFIO(ctx, deviceID); err != nil {
-				// Log but continue - device might already be unbound or in use by another instance
-				log.WarnContext(ctx, "failed to unbind device from VFIO", "id", id, "device", deviceID, "error", err)
-			}
-		}
+	if err := m.releasePCIDevices(ctx, stored); err != nil {
+		return err
 	}
 
 	// 7b. Detach volumes

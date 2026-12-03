@@ -124,6 +124,12 @@ func (m *manager) standbyInstance(
 		return nil, err
 	}
 
+	// A later explicit standby may supersede an interrupted fork. No earlier
+	// checkpoint is valid once we start replacing it.
+	if err := m.invalidateForkSourceCheckpoint(meta); err != nil {
+		return nil, err
+	}
+
 	// 6. Transition: Running → Paused
 	log.DebugContext(ctx, "pausing VM", "instance_id", id)
 	pauseCtx, pauseSpanEnd := m.startLifecycleStep(ctx, "pause_vm",
@@ -134,8 +140,8 @@ func (m *manager) standbyInstance(
 	if err := hv.Pause(pauseCtx); err != nil {
 		pauseSpanEnd(err)
 		log.ErrorContext(ctx, "failed to pause VM", "instance_id", id, "error", err)
-		if stored.MacOS != nil {
-			if resumeErr := resumeSnapshotAfterError(ctx, stored, hv); resumeErr != nil {
+		if stored.MacOS != nil || ctx.Err() != nil {
+			if resumeErr := resumeSnapshotAfterError(ctx, hv); resumeErr != nil {
 				log.ErrorContext(ctx, "failed to resume VM after pause error", "instance_id", id, "error", resumeErr)
 			}
 		}
@@ -152,7 +158,7 @@ func (m *manager) standbyInstance(
 		var err error
 		promotedExistingBase, err = prepareRetainedSnapshotTarget(snapshotDir, retainedBaseDir)
 		if err != nil {
-			if resumeErr := resumeSnapshotAfterError(ctx, stored, hv); resumeErr != nil {
+			if resumeErr := resumeSnapshotAfterError(ctx, hv); resumeErr != nil {
 				log.ErrorContext(ctx, "failed to resume VM after retained snapshot target preparation error", "instance_id", id, "error", resumeErr)
 			}
 			return nil, fmt.Errorf("prepare retained snapshot target: %w", err)
@@ -161,7 +167,7 @@ func (m *manager) standbyInstance(
 		// place; if fanout forks still hardlink its inode, replace it with a
 		// private copy first so their memory is never mutated.
 		if err := ensureExclusiveSnapshotMemoryOwnership(ctx, snapshotDir); err != nil {
-			if resumeErr := resumeSnapshotAfterError(ctx, stored, hv); resumeErr != nil {
+			if resumeErr := resumeSnapshotAfterError(ctx, hv); resumeErr != nil {
 				log.ErrorContext(ctx, "failed to resume VM after snapshot memory unshare error", "instance_id", id, "error", resumeErr)
 			}
 			if promotedExistingBase {
@@ -183,7 +189,7 @@ func (m *manager) standbyInstance(
 		snapshotSpanEnd(err)
 		// Snapshot failed - try to resume VM
 		log.ErrorContext(ctx, "snapshot failed, attempting to resume VM", "instance_id", id, "error", err)
-		if resumeErr := resumeSnapshotAfterError(ctx, stored, hv); resumeErr != nil {
+		if resumeErr := resumeSnapshotAfterError(ctx, hv); resumeErr != nil {
 			log.ErrorContext(ctx, "failed to resume VM after snapshot error", "instance_id", id, "error", resumeErr)
 		}
 		if promotedExistingBase {
@@ -194,6 +200,13 @@ func (m *manager) standbyInstance(
 		return nil, fmt.Errorf("create snapshot: %w", err)
 	}
 	snapshotSpanEnd(nil)
+	if stored.ForkSourceRestorePending {
+		if err := m.publishForkSourceCheckpoint(meta); err != nil {
+			// The fork caller recovers the still-paused source, revoking any
+			// marker installed by a rename whose directory sync failed.
+			return nil, fmt.Errorf("publish fork source checkpoint: %w", err)
+		}
+	}
 
 	// 8. Stop VMM gracefully (snapshot is complete)
 	log.DebugContext(ctx, "shutting down hypervisor", "instance_id", id)
@@ -204,29 +217,18 @@ func (m *manager) standbyInstance(
 	)
 	if err := m.shutdownHypervisor(shutdownCtx, &inst); err != nil {
 		shutdownSpanEnd(err)
-		// The hypervisor may still be running: releasing its TAP or clearing
-		// its identity now would orphan a live VMM. The snapshot on disk is
-		// harmless and a retried standby redoes it.
-		if resumeErr := resumeSnapshotAfterError(ctx, stored, hv); resumeErr != nil {
-			log.ErrorContext(ctx, "failed to resume VM after shutdown error", "instance_id", id, "error", resumeErr)
+		// The fork recovery path checks whether shutdown took effect before
+		// it revokes the checkpoint and resumes a still-live source.
+		if !stored.ForkSourceRestorePending {
+			if resumeErr := resumeSnapshotAfterError(ctx, hv); resumeErr != nil {
+				log.ErrorContext(ctx, "failed to resume VM after shutdown error", "instance_id", id, "error", resumeErr)
+			}
 		}
 		return nil, fmt.Errorf("shutdown hypervisor: %w", err)
 	}
 	shutdownSpanEnd(nil)
 
-	// Firecracker vsock sockets can persist across standby/restore if the process
-	// exits ungracefully. Remove stale sockets before restore attempts.
-	_ = os.Remove(inst.VsockSocket)
-	if matches, err := filepath.Glob(inst.VsockSocket + "_*"); err == nil {
-		for _, match := range matches {
-			_ = os.Remove(match)
-		}
-	}
-	// Standby/restore keeps the same vsock identity, so any pooled guest-agent
-	// gRPC connection now points at a dead VM and must be recreated on restore.
-	if dialer, err := hypervisor.NewVsockDialer(inst.HypervisorType, inst.VsockSocket, inst.VsockCID); err == nil {
-		guest.CloseConn(dialer.Key())
-	}
+	clearStandbyVsock(stored)
 
 	// 9. Release network allocation (delete TAP device)
 	// TAP devices with explicit Owner/Group fields do NOT auto-delete when VMM exits
@@ -307,6 +309,31 @@ func (m *manager) standbyInstance(
 
 	log.InfoContext(ctx, "instance put in standby successfully", "instance_id", id, "state", finalInst.State)
 	return &finalInst, nil
+}
+
+func clearStandbyVsock(stored *StoredMetadata) {
+	// Firecracker vsock sockets can persist across standby/restore if the process
+	// exits ungracefully. Remove stale sockets before restore attempts.
+	if stored.VsockSocket != "" {
+		_ = os.Remove(stored.VsockSocket)
+		if matches, err := filepath.Glob(stored.VsockSocket + "_*"); err == nil {
+			for _, match := range matches {
+				_ = os.Remove(match)
+			}
+		}
+	}
+	// Standby/restore keeps the same vsock identity, so any pooled guest-agent
+	// gRPC connection now points at a dead VM and must be recreated on restore.
+	if dialer, err := hypervisor.NewVsockDialer(stored.HypervisorType, stored.VsockSocket, stored.VsockCID); err == nil {
+		guest.CloseConn(dialer.Key())
+	}
+}
+
+// A disconnected caller must not leave the source paused.
+func resumeSnapshotAfterError(ctx context.Context, hv hypervisor.Hypervisor) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return hv.Resume(ctx)
 }
 
 // createSnapshot creates a snapshot using the hypervisor interface

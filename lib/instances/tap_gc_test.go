@@ -3,6 +3,7 @@ package instances
 import (
 	"context"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +36,8 @@ func TestTAPPreserveIDs(t *testing.T) {
 			} else {
 				assert.Empty(t, ids)
 			}
+			inst.ForkPending = true
+			require.Equal(t, []string{"guest"}, TAPPreserveIDs([]Instance{inst}))
 		})
 	}
 	assert.Empty(t, TAPPreserveIDs(nil))
@@ -78,4 +81,44 @@ func TestReconcileTAPsPreservesPausedGuest(t *testing.T) {
 	require.NoError(t, os.Remove(m.paths.InstanceDir("paused")+"/fc.sock"))
 	m.reconcileTAPs(context.Background())
 	assert.Equal(t, []string{"running"}, net.preserved)
+}
+
+func TestTAPInventoryIncludesGuestWhoseMetadataCannotBeStatted(t *testing.T) {
+	m, id := newLifecycleNoopManagerWithInstance(t, StateRunning, time.Now().UTC())
+	const other = "unreadable"
+	require.NoError(t, m.ensureDirectories(other))
+	// ELOOP works under root as well as an unprivileged test user.
+	require.NoError(t, os.Symlink("metadata.json", m.paths.InstanceMetadata(other)))
+	listed, err := m.ListInstances(t.Context(), nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{id, other}, TAPPreserveIDs(listed), "startup cleanup")
+	net := &tapGCNetwork{}
+	m.networkManager = net
+	m.reconcileTAPs(t.Context())
+	require.ElementsMatch(t, []string{id, other}, net.preserved, "periodic cleanup")
+}
+
+func TestTAPPreserveListWaitsForParkedSource(t *testing.T) {
+	m, id := newLifecycleNoopManagerWithInstance(t, StateRunning, time.Now().UTC())
+	source := m.paths.InstanceDir(id)
+	parked := paths.ForkBackupPath(source, 1)
+	unlock := sync.OnceFunc(hypervisor.LockSnapshotSourceAliasMutation())
+	defer unlock()
+	require.NoError(t, os.Rename(source, parked))
+	started := make(chan struct{})
+	listed := make(chan []Instance, 1)
+	go func() {
+		close(started)
+		instances, _ := m.ListInstances(t.Context(), nil)
+		listed <- instances
+	}()
+	<-started
+	select {
+	case <-listed:
+		t.Fatal("inventory completed while source was parked")
+	case <-time.After(25 * time.Millisecond):
+	}
+	require.NoError(t, os.Rename(parked, source))
+	unlock()
+	require.Contains(t, TAPPreserveIDs(<-listed), id)
 }

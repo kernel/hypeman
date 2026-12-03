@@ -97,7 +97,7 @@ func (s *Starter) StartVM(ctx context.Context, p *paths.Paths, version string, s
 	}
 
 	_, processSpan := hypervisor.StartProcessSpan(ctx, hypervisor.TypeFirecracker)
-	pid, err := startProcess(binaryPath, socketPath, jl)
+	pid, err := startProcess(ctx, binaryPath, socketPath, jl)
 	hypervisor.FinishTraceSpan(processSpan, err)
 	if err != nil {
 		return 0, nil, fmt.Errorf("start firecracker process: %w", err)
@@ -166,7 +166,7 @@ func (s *Starter) RestoreVM(ctx context.Context, p *paths.Paths, version string,
 		defer os.RemoveAll(filepath.Join(jl.root, jailedSnapshotDir))
 	}
 	_, processSpan := hypervisor.StartProcessSpan(ctx, hypervisor.TypeFirecracker)
-	pid, err := startProcess(binaryPath, socketPath, jl)
+	pid, err := startProcess(ctx, binaryPath, socketPath, jl)
 	hypervisor.FinishTraceSpan(processSpan, err)
 	if err != nil {
 		return 0, nil, fmt.Errorf("start firecracker process: %w", err)
@@ -216,6 +216,15 @@ func cleanupFailedRestore(pid int, socketPath string) {
 	_ = os.Remove(socketPath)
 }
 
+// SnapshotSourceAlias returns the source path recorded for the fallback, if any.
+func SnapshotSourceAlias(instanceDir string) (string, error) {
+	meta, err := loadRestoreMetadata(instanceDir)
+	if err != nil {
+		return "", err
+	}
+	return meta.SnapshotSourceDataDir, nil
+}
+
 func withSnapshotSourceDirAlias(meta *restoreMetadata, targetDataDir string, run func() error) error {
 	if meta == nil || meta.SnapshotSourceDataDir == "" {
 		return run()
@@ -239,12 +248,19 @@ func withSnapshotSourceDirAlias(meta *restoreMetadata, targetDataDir string, run
 
 	backupDataDir := ""
 	if _, err := os.Stat(sourceDataDir); err == nil {
-		backupDataDir = fmt.Sprintf("%s.fork-bak.%d", sourceDataDir, time.Now().UnixNano())
+		backupDataDir = paths.ForkBackupPath(sourceDataDir, time.Now().UnixNano())
 		if err := os.Rename(sourceDataDir, backupDataDir); err != nil {
 			return fmt.Errorf("backup snapshot source data dir: %w", err)
 		}
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("stat snapshot source data dir: %w", err)
+	} else {
+		// A restore killed while its source directory did not exist leaves its
+		// link here, and the link dangles once that fork is deleted. Stat
+		// follows links, so anything still at this path is such a link.
+		if err := os.Remove(sourceDataDir); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove dangling snapshot source alias: %w", err)
+		}
 	}
 
 	if err := os.Symlink(targetDataDir, sourceDataDir); err != nil {
@@ -290,7 +306,7 @@ func needsSnapshotSourceDirAlias(meta *restoreMetadata, targetDataDir string) bo
 }
 
 // startProcess starts firecracker (or the jailer when jl is set) and waits for its API socket.
-func startProcess(binaryPath string, socketPath string, jl *jailLaunch) (int, error) {
+func startProcess(ctx context.Context, binaryPath string, socketPath string, jl *jailLaunch) (int, error) {
 	if isSocketInUse(socketPath) {
 		return 0, fmt.Errorf("socket already in use, firecracker may already be running at %s", socketPath)
 	}
@@ -325,7 +341,7 @@ func startProcess(binaryPath string, socketPath string, jl *jailLaunch) (int, er
 	cmd.Stdout = vmmLogFile
 	cmd.Stderr = vmmLogFile
 
-	if err := cmd.Start(); err != nil {
+	if err := hypervisor.StartVMMProcess(ctx, cmd); err != nil {
 		return 0, fmt.Errorf("start firecracker: %w", err)
 	}
 

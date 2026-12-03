@@ -92,7 +92,7 @@ func (m *manager) startInstance(
 		reservedResources = true
 		defer func() {
 			if reservedResources {
-				m.resourceValidator.FinishAllocation(id)
+				m.finishFailedBootReservation(stored)
 			}
 		}()
 	}
@@ -131,8 +131,9 @@ func (m *manager) startInstance(
 			attribute.Bool("network_enabled", true),
 		)
 		netConfig, err = m.networkManager.CreateAllocation(networkCtx, network.AllocateRequest{
-			InstanceID:   id,
-			InstanceName: stored.Name,
+			BeforeCreateTAP: m.forkNetworkReservation(meta),
+			InstanceID:      id,
+			InstanceName:    stored.Name,
 		})
 		networkSpanEnd(err)
 		if err != nil {
@@ -142,13 +143,15 @@ func (m *manager) startInstance(
 		// Update stored metadata with new IP/MAC
 		stored.IP = netConfig.IP
 		stored.MAC = netConfig.MAC
-		// Add network cleanup to stack
-		cu.Add(func() {
-			m.networkManager.ReleaseAllocation(ctx, &network.Allocation{
-				InstanceID: id,
-				TAPDevice:  netConfig.TAPDevice,
+		// A pending fork owns its network until delete confirms VMM exit.
+		if !stored.ForkPending {
+			cu.Add(func() {
+				m.networkManager.ReleaseAllocation(ctx, &network.Allocation{
+					InstanceID: id,
+					TAPDevice:  netConfig.TAPDevice,
+				})
 			})
-		})
+		}
 	}
 
 	var proxyGuestConfig *egressproxy.GuestConfig
@@ -158,7 +161,7 @@ func (m *manager) startInstance(
 			log.ErrorContext(ctx, "failed to configure egress proxy", "instance_id", id, "error", err)
 			return nil, fmt.Errorf("configure egress proxy: %w", err)
 		}
-		if proxyGuestConfig != nil {
+		if proxyGuestConfig != nil && !stored.ForkPending {
 			cu.Add(func() {
 				m.unregisterEgressProxyInstance(ctx, id)
 			})
@@ -215,6 +218,10 @@ func (m *manager) startInstance(
 		log.WarnContext(ctx, "failed to archive app log before start", "instance_id", id, "error", err)
 	}
 
+	if len(stored.Devices) > 0 {
+		defer m.lockPCIDevices(stored.Devices)()
+	}
+
 	// 6. Start hypervisor and boot VM (reuses logic from create)
 	bootStart := time.Now().UTC()
 	stored.StartedAt = &bootStart
@@ -253,7 +260,9 @@ func (m *manager) startInstance(
 	stored.Phases.Record(initialBootPhase(stored), time.Now().UTC())
 	meta = &metadata{StoredMetadata: *stored}
 	if err := m.saveMetadata(meta); err != nil {
-		// VM is running but metadata failed - log but don't fail
+		if meta.ForkPending {
+			return nil, fmt.Errorf("save fork metadata after start: %w", err)
+		}
 		log.WarnContext(ctx, "failed to update metadata after VM start", "instance_id", id, "error", err)
 	}
 

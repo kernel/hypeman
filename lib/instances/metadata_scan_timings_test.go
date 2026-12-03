@@ -67,7 +67,7 @@ func TestFindExactNameAttributesAliasLockWait(t *testing.T) {
 	assert.Less(t, attrs["read_ms"].AsInt64(), int64(50))
 	assert.Equal(t, "alias_lock_wait", attrs["slowest_step"].AsString())
 	assert.GreaterOrEqual(t, attrs["slowest_step_ms"].AsInt64(), int64(50))
-	assert.Equal(t, "aaa", attrs["slowest_step_instance_id"].AsString())
+	assert.Empty(t, attrs["slowest_step_instance_id"].AsString(), "the directory walk waits before any instance is selected")
 	assert.NotContains(t, attrs, attribute.Key("hydrate_ms"))
 }
 
