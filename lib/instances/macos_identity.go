@@ -44,7 +44,7 @@ func (b *boundedBuffer) String() string { return string(b.buf) }
 
 // prepareMacOSClone gives a stopped macOS clone its own identity: a fresh Apple machine
 // identifier and a pending SSH host key rekey. Its MAC is assigned under the fork
-// admission lock. The macOS struct is copied so the clone never aliases its source.
+// admission lock.
 func prepareMacOSClone(clone *StoredMetadata) error {
 	if clone.MacOS == nil {
 		return nil
@@ -52,16 +52,42 @@ func prepareMacOSClone(clone *StoredMetadata) error {
 	if !clone.MacOS.GuestAgent || clone.SkipGuestAgent {
 		return fmt.Errorf("%w: macOS clone needs the guest agent to rekey its identity", ErrInvalidRequest)
 	}
-	macos := *clone.MacOS
-	macos.HardwareModel = append([]byte(nil), clone.MacOS.HardwareModel...)
+	if err := rebindMacOSMachineIdentifier(clone); err != nil {
+		return err
+	}
+	clone.IP = ""
+	clone.IdentityRekeyPending = true
+	return nil
+}
+
+// prepareMacOSCreateIdentity gives a new macOS guest a fresh Apple machine identifier
+// and, when networked, its own MAC. Guests created from one image would otherwise share
+// the image's, and only one of them could run at a time. SSH host keys still come from
+// the image.
+func (m *manager) prepareMacOSCreateIdentity(stored *StoredMetadata) error {
+	if stored.MacOS == nil {
+		return nil
+	}
+	if err := rebindMacOSMachineIdentifier(stored); err != nil {
+		return err
+	}
+	if !stored.NetworkEnabled {
+		return nil
+	}
+	return m.assignMacOSMAC(stored)
+}
+
+// rebindMacOSMachineIdentifier gives a guest a fresh Apple machine identifier. The macOS
+// struct is copied so the guest never aliases its source.
+func rebindMacOSMachineIdentifier(stored *StoredMetadata) error {
+	macos := *stored.MacOS
+	macos.HardwareModel = append([]byte(nil), stored.MacOS.HardwareModel...)
 	id, err := newMacMachineIdentifierData()
 	if err != nil {
 		return fmt.Errorf("generate macOS machine identifier: %w", err)
 	}
 	macos.MachineIdentifier = id
-	clone.IP = ""
-	clone.MacOS = &macos
-	clone.IdentityRekeyPending = true
+	stored.MacOS = &macos
 	return nil
 }
 

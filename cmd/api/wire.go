@@ -53,11 +53,10 @@ type application struct {
 }
 
 // initializeApp is the injector function
-func initializeApp() (*application, func(), error) {
+func initializeApp(cfg *config.Config) (*application, func(), error) {
 	panic(wire.Build(
 		providers.ProvideLogger,
 		providers.ProvideContext,
-		providers.ProvideConfig,
 		providers.ProvidePaths,
 		providers.ProvideImageManager,
 		providers.ProvideSystemManager,
