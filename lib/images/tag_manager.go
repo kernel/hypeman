@@ -11,6 +11,13 @@ func tagKey(repository, tag string) string {
 	return repository + ":" + tag
 }
 
+// splitTagKey reverses tagKey. It splits on the last colon because the
+// repository may include a registry port.
+func splitTagKey(key string) (repository, tag string) {
+	i := strings.LastIndex(key, ":")
+	return key[:i], key[i+1:]
+}
+
 func (m *manager) ensureTagState() {
 	if m.tagGenerations == nil {
 		m.tagGenerations = make(map[string]uint64)
@@ -158,7 +165,7 @@ func (m *manager) clearRequestedDigest(digestHex string) {
 	for key, current := range m.requestedTags {
 		if current == digestHex {
 			delete(m.requestedTags, key)
-			repo, tag, _ := strings.Cut(key, ":")
+			repo, tag := splitTagKey(key)
 			if next := m.findPendingDigestForTag(repo, tag, digestHex); next != "" {
 				m.requestedTags[key] = next
 			}
@@ -308,7 +315,7 @@ func (m *manager) claimRequestedTags(ref *ResolvedRef, meta *imageMetadata) bool
 		if requestedDigest != digestHex {
 			continue
 		}
-		repo, tag, _ := strings.Cut(key, ":")
+		repo, tag := splitTagKey(key)
 		if err := createTagSymlink(m.paths, repo, tag, digestHex); err != nil {
 			slog.Warn("failed to claim image tag", "repository", repo, "tag", tag, "digest", digestHex, "error", err)
 			continue

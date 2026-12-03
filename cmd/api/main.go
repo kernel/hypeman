@@ -527,6 +527,7 @@ func run() error {
 			},
 			ErrorHandler: mw.OapiErrorHandler,
 		}
+		r.Use(mw.DropUnauthenticatedBody(jwtVerifier, revokedTokens))
 		r.Use(nethttpmiddleware.OapiRequestValidatorWithOptions(spec, validatorOptions))
 
 		// Scoped permissions — enforce per-route scope requirements

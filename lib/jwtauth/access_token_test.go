@@ -26,7 +26,7 @@ func hmacToken(t *testing.T, secret string, header map[string]any) string {
 
 func TestAccessTokensAreVerifiedAgainstTheAuthorizationServerOnly(t *testing.T) {
 	server := accesstokentest.NewServer(t)
-	hmacOnly, err := NewVerifier("secret", nil, noop.NewMeterProvider().Meter("test"))
+	hmacOnly, err := NewVerifier("test-secret", nil, noop.NewMeterProvider().Meter("test"))
 	require.NoError(t, err)
 	verifier := hmacOnly.WithAccessTokens(server.Verifier(t))
 
@@ -61,15 +61,15 @@ func TestAccessTokensAreVerifiedAgainstTheAuthorizationServerOnly(t *testing.T) 
 
 	// Tokens signed with the server's own secret work as before.
 	claims = jwt.MapClaims{}
-	_, err = verifier.ParseWithClaims(context.Background(), hmacToken(t, "secret", nil), claims)
+	_, err = verifier.ParseWithClaims(context.Background(), hmacToken(t, "test-secret", nil), claims)
 	require.NoError(t, err)
 	require.Equal(t, "admin", claims["sub"])
 	require.NotContains(t, claims, "permissions")
 
 	// Neither kind of key accepts the other kind of token.
-	_, err = verifier.ParseWithClaims(context.Background(), hmacToken(t, "secret", map[string]any{"typ": "at+jwt"}), jwt.MapClaims{})
+	_, err = verifier.ParseWithClaims(context.Background(), hmacToken(t, "test-secret", map[string]any{"typ": "at+jwt"}), jwt.MapClaims{})
 	require.ErrorIs(t, err, accesstoken.ErrToken, "the secret does not sign access tokens")
-	_, err = verifier.ParseWithClaims(context.Background(), hmacToken(t, "secret", map[string]any{"typ": "at+jwt", "pad": strings.Repeat("a", 20<<10)}), jwt.MapClaims{})
+	_, err = verifier.ParseWithClaims(context.Background(), hmacToken(t, "test-secret", map[string]any{"typ": "at+jwt", "pad": strings.Repeat("a", 20<<10)}), jwt.MapClaims{})
 	require.ErrorIs(t, err, accesstoken.ErrToken, "nor a large one")
 	_, err = verifier.ParseWithClaims(context.Background(), server.Token(t, accessClaims, map[string]any{"typ": "JWT"}), jwt.MapClaims{})
 	require.Error(t, err, "an authorization server key does not sign other tokens")
