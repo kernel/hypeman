@@ -167,7 +167,7 @@ func extractBearerToken(authHeader string) (string, error) {
 
 	scheme := strings.ToLower(parts[0])
 	if scheme != "bearer" {
-		return "", fmt.Errorf("unsupported authorization scheme: %s", scheme)
+		return "", errors.New("unsupported authorization scheme")
 	}
 
 	return parts[1], nil
@@ -209,7 +209,7 @@ func extractTokenFromAuth(authHeader string) (string, string, error) {
 		}
 		return "", "", fmt.Errorf("empty credentials")
 	default:
-		return "", "", fmt.Errorf("unsupported authorization scheme: %s", scheme)
+		return "", "", errors.New("unsupported authorization scheme")
 	}
 }
 
@@ -435,7 +435,6 @@ func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(htt
 					log.InfoContext(r.Context(), "registry request with auth header",
 						"path", r.URL.Path,
 						"method", r.Method,
-						"auth_type", strings.Split(authHeader, " ")[0],
 						"remote_addr", r.RemoteAddr)
 					token, authType, err := extractTokenFromAuth(authHeader)
 					if err == nil {

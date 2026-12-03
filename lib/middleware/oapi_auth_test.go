@@ -1,12 +1,14 @@
 package middleware
 
 import (
+	"bytes"
 	"context"
 	"crypto/elliptic"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +21,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/kernel/hypeman/lib/accesstoken/accesstokentest"
 	"github.com/kernel/hypeman/lib/jwtauth"
+	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/scopes"
 	"github.com/kernel/hypeman/lib/tokenrevocation"
 	"github.com/stretchr/testify/assert"
@@ -619,6 +622,32 @@ func TestValidateTokens_RejectEmptySecret(t *testing.T) {
 
 	_, err = validateRegistryToken(context.Background(), forged, &jwtauth.Verifier{}, nil, "/v2/", http.MethodGet)
 	assert.Error(t, err)
+}
+
+func TestAuthLogsOmitCredential(t *testing.T) {
+	var logs bytes.Buffer
+	ctx := logger.AddToContext(context.Background(), slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	handler := JwtAuth(newTestVerifier(t, testJWTSecret), nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	token := generateUserToken(t, "log-user")
+
+	// A header without a scheme starts with the credential, and one with words
+	// after it puts the credential where a scheme belongs.
+	for _, path := range []string{"/v2/", "/instances"} {
+		for header, status := range map[string]int{
+			token:             http.StatusUnauthorized,
+			token + " extra":  http.StatusUnauthorized,
+			"Bearer " + token: http.StatusOK,
+		} {
+			req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+			req.Header.Set("Authorization", header)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			assert.Equal(t, status, rr.Code, path)
+		}
+	}
+	assert.Contains(t, logs.String(), "registry request with auth header")
+	assert.Contains(t, logs.String(), "unsupported authorization scheme")
+	assert.NotContains(t, strings.ToLower(logs.String()), strings.ToLower(token))
 }
 
 func TestRevokedTokensAreRejected(t *testing.T) {
