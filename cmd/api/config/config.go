@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/go-viper/mapstructure/v2"
+	"github.com/kernel/hypeman/lib/accesstoken"
 	"github.com/kernel/hypeman/lib/jwtauth"
 	"github.com/kernel/hypeman/lib/snapshot"
 	"github.com/knadh/koanf/parsers/yaml"
@@ -184,6 +186,10 @@ type AutoStandbyConfig struct {
 	// MaxConcurrent caps how many auto-standby operations (VM pause + memory
 	// snapshot write) run at once per host.
 	MaxConcurrent int `koanf:"max_concurrent"`
+	// MaxHold caps how long an auto-standby hold lasts. A hold only needs to
+	// cover connection setup, not the instance's whole idle timeout.
+	MaxHold         string        `koanf:"max_hold"`
+	MaxHoldDuration time.Duration `koanf:"-"` // parsed by Validate
 }
 
 // RegistryConfig holds OCI registry settings.
@@ -299,6 +305,10 @@ type Config struct {
 	// even though they are signed with JwtSecret and not yet expired.
 	RevokedTokenHashes []string `koanf:"revoked_token_hashes"`
 
+	// OAuth names the authorization servers whose access tokens are accepted
+	// as API tokens, and the audiences those tokens must be issued for.
+	OAuth accesstoken.Config `koanf:"oauth"`
+
 	Network          NetworkConfig          `koanf:"network"`
 	Caddy            CaddyConfig            `koanf:"caddy"`
 	ACME             ACMEConfig             `koanf:"acme"`
@@ -325,8 +335,12 @@ type Config struct {
 func GetDefaultConfigPaths() []string {
 	home, _ := os.UserHomeDir()
 	if runtime.GOOS == "darwin" {
+		// /etc/hypeman is where a system install keeps the config. Tools run
+		// without HOME (metro-api starts hypeman-token with an empty
+		// environment) only find it there.
 		return []string{
 			filepath.Join(home, ".config", "hypeman", "config.yaml"),
+			"/etc/hypeman/config.yaml",
 		}
 	}
 	// Linux: check /etc first, then user config
@@ -443,6 +457,7 @@ func defaultConfig() *Config {
 
 		AutoStandby: AutoStandbyConfig{
 			MaxConcurrent: 16,
+			MaxHold:       "10s",
 		},
 
 		Registry: RegistryConfig{
@@ -582,6 +597,17 @@ func Load(configPath string) (*Config, error) {
 	if err := k.Unmarshal("", &cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
+	// Decode the oauth block again, rejecting unknown keys: a misspelled key
+	// would otherwise be dropped and leave the block meaning something else.
+	cfg.OAuth = accesstoken.Config{}
+	if err := k.UnmarshalWithConf("oauth", &cfg.OAuth, koanf.UnmarshalConf{DecoderConfig: &mapstructure.DecoderConfig{
+		TagName:          "koanf",
+		WeaklyTypedInput: true,
+		ErrorUnused:      true,
+		Result:           &cfg.OAuth,
+	}}); err != nil {
+		return nil, fmt.Errorf("invalid oauth config: %w", err)
+	}
 	cfg.expandPathFields()
 
 	// Empty is allowed here (the server fails later); a shipped placeholder is
@@ -594,7 +620,10 @@ func Load(configPath string) (*Config, error) {
 }
 
 func (c *Config) expandPathFields() {
-	c.DataDir = expandHomePath(c.DataDir)
+	if c.DataDir != "" {
+		// Direct lookups of data_dir must agree with filepath.Join's handling of "..".
+		c.DataDir = filepath.Clean(expandHomePath(c.DataDir))
+	}
 	c.Build.SecretsDir = expandHomePath(c.Build.SecretsDir)
 	c.Build.DockerSocket = expandHomePath(c.Build.DockerSocket)
 	c.Registry.CACertFile = expandHomePath(c.Registry.CACertFile)
@@ -618,10 +647,16 @@ func expandHomePath(path string) string {
 // Validate checks configuration values for correctness.
 // Returns an error if any configuration value is invalid.
 func (c *Config) Validate() error {
+	if c.DataDir == "" {
+		return fmt.Errorf("data_dir must not be empty")
+	}
 	for i, secret := range c.JwtVerificationSecrets {
 		if jwtauth.IsWeakSecret(secret) {
 			return fmt.Errorf("jwt_verification_secrets entry %d must not be empty or a value published in the examples; set a unique random value or drop it", i)
 		}
+	}
+	if _, err := accesstoken.New(c.OAuth, nil, nil); err != nil {
+		return err
 	}
 	if c.MacOSOnly && (runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || c.Hypervisor.Default != "vz") {
 		return fmt.Errorf("macos_only requires vz on Apple silicon")
@@ -765,6 +800,14 @@ func (c *Config) Validate() error {
 	if c.AutoStandby.MaxConcurrent <= 0 {
 		return fmt.Errorf("auto_standby.max_concurrent must be positive, got %d", c.AutoStandby.MaxConcurrent)
 	}
+	maxHold, err := time.ParseDuration(c.AutoStandby.MaxHold)
+	if err != nil {
+		return fmt.Errorf("auto_standby.max_hold must be a valid duration, got %q: %w", c.AutoStandby.MaxHold, err)
+	}
+	if maxHold <= 0 {
+		return fmt.Errorf("auto_standby.max_hold must be positive, got %q", c.AutoStandby.MaxHold)
+	}
+	c.AutoStandby.MaxHoldDuration = maxHold
 	if err := validateDuration("images.auto_delete.unused_for", c.Images.AutoDelete.UnusedFor); err != nil {
 		return err
 	}

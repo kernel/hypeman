@@ -36,57 +36,56 @@ import (
 // Injectors from wire.go:
 
 // initializeApp is the injector function
-func initializeApp() (*application, func(), error) {
-	config := providers.ProvideConfig()
-	paths := providers.ProvidePaths(config)
+func initializeApp(cfg *config.Config) (*application, func(), error) {
+	paths := providers.ProvidePaths(cfg)
 	logger := providers.ProvideLogger(paths)
 	context := providers.ProvideContext(logger)
-	manager, err := providers.ProvideImageManager(paths, config)
+	manager, err := providers.ProvideImageManager(paths, cfg)
 	if err != nil {
 		return nil, nil, err
 	}
 	systemManager := providers.ProvideSystemManager(paths)
-	networkManager := providers.ProvideNetworkManager(paths, config)
+	networkManager := providers.ProvideNetworkManager(paths, cfg)
 	devicesManager := providers.ProvideDeviceManager(paths)
-	volumesManager, err := providers.ProvideVolumeManager(paths, config)
+	volumesManager, err := providers.ProvideVolumeManager(paths, cfg)
 	if err != nil {
 		return nil, nil, err
 	}
-	instancesManager, err := providers.ProvideInstanceManager(paths, config, manager, systemManager, networkManager, devicesManager, volumesManager)
+	instancesManager, err := providers.ProvideInstanceManager(paths, cfg, manager, systemManager, networkManager, devicesManager, volumesManager)
 	if err != nil {
 		return nil, nil, err
 	}
-	buildersManager, err := providers.ProvideBuilderManager(paths, config, instancesManager, volumesManager, logger)
+	buildersManager, err := providers.ProvideBuilderManager(paths, cfg, instancesManager, volumesManager, logger)
 	if err != nil {
 		return nil, nil, err
 	}
-	ingressManager, err := providers.ProvideIngressManager(paths, config, instancesManager)
+	ingressManager, err := providers.ProvideIngressManager(paths, cfg, instancesManager)
 	if err != nil {
 		return nil, nil, err
 	}
-	buildsManager, err := providers.ProvideBuildManager(paths, config, instancesManager, volumesManager, buildersManager, manager, networkManager, logger)
+	buildsManager, err := providers.ProvideBuildManager(paths, cfg, instancesManager, volumesManager, buildersManager, manager, networkManager, logger)
 	if err != nil {
 		return nil, nil, err
 	}
-	imagepushManager, err := providers.ProvidePushManager(paths, config, manager)
+	imagepushManager, err := providers.ProvidePushManager(paths, cfg, manager)
 	if err != nil {
 		return nil, nil, err
 	}
-	resourcesManager, err := providers.ProvideResourceManager(context, config, paths, manager, instancesManager, volumesManager)
+	resourcesManager, err := providers.ProvideResourceManager(context, cfg, paths, manager, instancesManager, volumesManager)
 	if err != nil {
 		return nil, nil, err
 	}
-	controller, err := providers.ProvideGuestMemoryController(instancesManager, config, logger)
+	controller, err := providers.ProvideGuestMemoryController(instancesManager, cfg, logger)
 	if err != nil {
 		return nil, nil, err
 	}
-	autostandbyController := providers.ProvideAutoStandbyController(instancesManager, config, logger)
+	autostandbyController := providers.ProvideAutoStandbyController(instancesManager, cfg, logger)
 	healthCheckController := providers.ProvideHealthCheckController(instancesManager, logger)
 	vgpuSentinelController, err := providers.ProvideVGPUSentinelController(instancesManager, logger)
 	if err != nil {
 		return nil, nil, err
 	}
-	vm_metricsManager, err := providers.ProvideVMMetricsManager(instancesManager, config, logger)
+	vm_metricsManager, err := providers.ProvideVMMetricsManager(instancesManager, cfg, logger)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -94,11 +93,11 @@ func initializeApp() (*application, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	apiService := api.New(config, manager, instancesManager, volumesManager, buildersManager, networkManager, devicesManager, ingressManager, buildsManager, imagepushManager, resourcesManager, controller, autostandbyController, vm_metricsManager)
+	apiService := api.New(cfg, manager, instancesManager, volumesManager, buildersManager, networkManager, devicesManager, ingressManager, buildsManager, imagepushManager, resourcesManager, controller, autostandbyController, vm_metricsManager)
 	mainApplication := &application{
 		Ctx:                    context,
 		Logger:                 logger,
-		Config:                 config,
+		Config:                 cfg,
 		ImageManager:           manager,
 		SystemManager:          systemManager,
 		NetworkManager:         networkManager,
