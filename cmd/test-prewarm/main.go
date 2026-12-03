@@ -42,6 +42,8 @@ type prewarmImage struct {
 var defaultImages = []prewarmImage{
 	{Source: "docker.io/library/alpine:latest"},
 	{Source: "docker.io/library/alpine:3.18"},
+	// Keep in sync with alpineBaseImage in lib/system/initrd.go.
+	{Source: "docker.io/library/alpine:3.22"},
 	{Source: "docker.io/library/debian:12-slim"},
 	{Source: "docker.io/library/nginx:alpine"},
 	// Keep in sync with redisEntrypointEnvImage in lib/instances tests.

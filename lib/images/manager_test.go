@@ -42,13 +42,13 @@ func TestCreateImage(t *testing.T) {
 
 	ctx := context.Background()
 	req := CreateImageRequest{
-		Name: "docker.io/library/alpine:latest",
+		Name: testImageRef(t, "docker.io/library/alpine:latest"),
 	}
 
 	img, err := mgr.CreateImage(ctx, req)
 	require.NoError(t, err)
 	require.NotNil(t, img)
-	require.Equal(t, "docker.io/library/alpine:latest", img.Name)
+	require.Equal(t, req.Name, img.Name)
 
 	waitForReady(t, mgr, ctx, img.Name)
 
@@ -114,13 +114,13 @@ func TestCreateImageDifferentTag(t *testing.T) {
 
 	ctx := context.Background()
 	req := CreateImageRequest{
-		Name: "docker.io/library/alpine:3.18",
+		Name: testImageRef(t, "docker.io/library/alpine:3.18"),
 	}
 
 	img, err := mgr.CreateImage(ctx, req)
 	require.NoError(t, err)
 	require.NotNil(t, img)
-	require.Equal(t, "docker.io/library/alpine:3.18", img.Name)
+	require.Equal(t, req.Name, img.Name)
 
 	waitForReady(t, mgr, ctx, img.Name)
 
@@ -136,7 +136,7 @@ func TestCreateImageDuplicate(t *testing.T) {
 
 	ctx := context.Background()
 	req := CreateImageRequest{
-		Name: "docker.io/library/alpine:latest",
+		Name: testImageRef(t, "docker.io/library/alpine:latest"),
 	}
 
 	img1, err := mgr.CreateImage(ctx, req)
@@ -203,7 +203,7 @@ func TestListImages(t *testing.T) {
 	require.Len(t, images, 0)
 
 	req1 := CreateImageRequest{
-		Name: "docker.io/library/alpine:latest",
+		Name: testImageRef(t, "docker.io/library/alpine:latest"),
 	}
 	img1, err := mgr.CreateImage(ctx, req1)
 	require.NoError(t, err)
@@ -214,7 +214,7 @@ func TestListImages(t *testing.T) {
 	images, err = mgr.ListImages(ctx)
 	require.NoError(t, err)
 	require.Len(t, images, 1)
-	require.Equal(t, "docker.io/library/alpine:latest", images[0].Name)
+	require.Equal(t, req1.Name, images[0].Name)
 	require.Equal(t, StatusReady, images[0].Status)
 	require.NotEmpty(t, images[0].Digest)
 }
@@ -248,7 +248,7 @@ func TestGetImage(t *testing.T) {
 
 	ctx := context.Background()
 	req := CreateImageRequest{
-		Name: "docker.io/library/alpine:latest",
+		Name: testImageRef(t, "docker.io/library/alpine:latest"),
 	}
 
 	created, err := mgr.CreateImage(ctx, req)
@@ -283,7 +283,7 @@ func TestDeleteImage(t *testing.T) {
 
 	ctx := context.Background()
 	req := CreateImageRequest{
-		Name: "docker.io/library/alpine:latest",
+		Name: testImageRef(t, "docker.io/library/alpine:latest"),
 	}
 
 	created, err := mgr.CreateImage(ctx, req)
@@ -351,7 +351,7 @@ func TestDeleteImagePreservesSharedDigest(t *testing.T) {
 
 	ctx := context.Background()
 	req := CreateImageRequest{
-		Name: "docker.io/library/alpine:latest",
+		Name: testImageRef(t, "docker.io/library/alpine:latest"),
 	}
 
 	created, err := mgr.CreateImage(ctx, req)
@@ -384,12 +384,12 @@ func TestDeleteImagePreservesSharedDigest(t *testing.T) {
 	require.NoError(t, err, "digest directory should be preserved when other tags reference it")
 
 	// Second tag should still work
-	img2, err := mgr.GetImage(ctx, "docker.io/library/alpine:v1.0")
+	img2, err := mgr.GetImage(ctx, ref.Repository()+":v1.0")
 	require.NoError(t, err)
 	assert.Equal(t, img.Digest, img2.Digest)
 
 	// Now delete the second tag
-	err = mgr.DeleteImage(ctx, "docker.io/library/alpine:v1.0")
+	err = mgr.DeleteImage(ctx, ref.Repository()+":v1.0")
 	require.NoError(t, err)
 
 	// Now the digest directory should be deleted
@@ -465,13 +465,15 @@ func TestLayerCaching(t *testing.T) {
 	// 1. Pull alpine:latest by tag
 	t.Log("Pulling alpine:latest by tag...")
 	alpine1, err := mgr.CreateImage(ctx, CreateImageRequest{
-		Name: "docker.io/library/alpine:latest",
+		Name: testImageRef(t, "docker.io/library/alpine:latest"),
 	})
 	require.NoError(t, err)
 	require.NotEmpty(t, alpine1.Digest, "should have digest")
 
 	// Wait for first pull to complete (poll by digest)
-	alpine1Ref := "docker.io/library/alpine@" + alpine1.Digest
+	alpine1Parsed, err := ParseNormalizedRef(alpine1.Name)
+	require.NoError(t, err)
+	alpine1Ref := alpine1Parsed.Repository() + "@" + alpine1.Digest
 	waitForReady(t, mgr, ctx, alpine1Ref)
 
 	// Count blobs after first pull
@@ -504,8 +506,6 @@ func TestLayerCaching(t *testing.T) {
 		"Pulling same digest with different reference should not download any new blobs (everything cached)")
 
 	// 4. Verify both references work and point to functional images
-	alpine1Parsed, err := ParseNormalizedRef(alpine1.Name)
-	require.NoError(t, err)
 	alpine2Parsed, err := ParseNormalizedRef(alpine2.Name)
 	require.NoError(t, err)
 
