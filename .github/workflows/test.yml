@@ -235,9 +235,16 @@ jobs:
           export HYPEMAN_TEST_PREWARM_DIR="/ci/prewarm/linux-amd64"
           mkdir -p "$HYPEMAN_TEST_PREWARM_DIR"
           sudo chown -R "$(id -u):$(id -g)" "$HYPEMAN_TEST_PREWARM_DIR"
+          go build -o "$RUNNER_TEMP/test-prewarm" ./cmd/test-prewarm
           for attempt in 1 2 3; do
-            if go run ./cmd/test-prewarm; then
+            status=0
+            "$RUNNER_TEMP/test-prewarm" || status=$?
+            if [ "$status" -eq 0 ]; then
               exit 0
+            fi
+            # 2: still rate limited after test-prewarm's own 30-minute backoff.
+            if [ "$status" -eq 2 ]; then
+              exit 1
             fi
             if [ "$attempt" -lt 3 ]; then
               echo "prewarm failed (attempt ${attempt}/3); retrying in 10 seconds..."
