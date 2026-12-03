@@ -3,6 +3,7 @@ package qemu
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/digitalocean/go-qemu/qemu"
@@ -72,7 +73,12 @@ func (c *Client) Status() (qemu.Status, error) {
 
 // StatusInfo returns detailed status information from the raw monitor.
 func (c *Client) StatusInfo() (raw.StatusInfo, error) {
-	return c.raw.QueryStatus()
+	info, err := c.raw.QueryStatus()
+	// Keep Domain.Status's shutdown result when the monitor reports that the domain is not running.
+	if err != nil && strings.Contains(err.Error(), "not running") {
+		return raw.StatusInfo{Status: raw.RunStateShutdown}, nil
+	}
+	return info, err
 }
 
 // Quit shuts down QEMU (QMP 'quit' command).

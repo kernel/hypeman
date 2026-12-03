@@ -17,12 +17,12 @@ func (m *manager) restoreRunningForkSource(ctx context.Context, id string) error
 	if !forkTargetStateAlreadyApplied(inst, StateRunning) {
 		return fmt.Errorf("%w: fork source %s did not return to Running", ErrInvalidState, id)
 	}
-	return m.finishForkSourceRestore(ctx, id)
+	return m.finishForkSourceRestore(ctx, id, true)
 }
 
 // Called under the source lock. Do not use the Running cache entry that Resume
 // publishes: the source can exit before the fork is committed.
-func (m *manager) finishForkSourceRestore(ctx context.Context, id string) error {
+func (m *manager) finishForkSourceRestore(ctx context.Context, id string, restoredFromDisk bool) error {
 	meta, err := m.loadMetadata(id)
 	if err != nil {
 		return err
@@ -41,9 +41,14 @@ func (m *manager) finishForkSourceRestore(ctx context.Context, id string) error 
 				return err
 			}
 		}
-		// Pause or Resume may have been interrupted before snapshot-latest
-		// was removed. It must not outlive a guest that is writing its disk.
-		return os.RemoveAll(m.paths.InstanceSnapshotLatest(id))
+		if restoredFromDisk && m.supportsSnapshotBaseReuse(meta.HypervisorType) {
+			if err := restoreRetainedSnapshotBase(m.paths.InstanceSnapshotLatest(id), m.paths.InstanceSnapshotBase(id)); err != nil {
+				return fmt.Errorf("retain fork source snapshot base: %w", err)
+			}
+		} else if err := os.RemoveAll(m.paths.InstanceSnapshotLatest(id)); err != nil {
+			return err
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -86,6 +91,23 @@ func (m *manager) acceptInactiveForkSource(inst *Instance) (*Instance, error) {
 	if err := requireForkSourceDown(&meta.StoredMetadata); err != nil {
 		return nil, err
 	}
+	switch inst.State {
+	case StateStandby:
+		if err := m.prepareForkSourceCheckpointRestore(meta, m.paths.InstanceSnapshotLatest(meta.Id)); err != nil {
+			return nil, err
+		}
+	case StateStopped:
+		// Display state alone doesn't distinguish a missing snapshot from an unreadable one.
+		err := withSnapshotSourceAliasReadLock(func() error {
+			_, err := os.Lstat(m.paths.InstanceSnapshotLatest(meta.Id))
+			return err
+		})
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("%w: cannot confirm removal of fork source checkpoint for %s", ErrInvalidState, meta.Id)
+		}
+	default:
+		return nil, fmt.Errorf("%w: fork source %s is %s", ErrInvalidState, meta.Id, inst.State)
+	}
 	meta.HypervisorProcessIdentity.Clear()
 	if err := m.clearForkSourceRestore(meta); err != nil {
 		return nil, err
@@ -95,7 +117,12 @@ func (m *manager) acceptInactiveForkSource(inst *Instance) (*Instance, error) {
 }
 
 func (m *manager) clearForkSourceRestore(meta *metadata) error {
+	// Once unmarked, ordinary restore trusts snapshot-latest. Persist any removal or rename first.
+	if err := withSnapshotSourceAliasReadLock(func() error { return syncPath(m.paths.InstanceSnapshots(meta.Id)) }); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	meta.ForkSourceRestorePending = false
+	meta.ForkSourceCheckpointReady = false
 	return m.saveMetadataDurably(meta)
 }
 
@@ -119,7 +146,7 @@ func (m *manager) recoverForkSourceLocked(ctx context.Context, id string) error 
 	if err := m.admitGuestOperation(&meta.StoredMetadata); err != nil {
 		return err
 	}
-	restore, err := m.prepareForkSourceRecovery(ctx, &meta.StoredMetadata)
+	restore, err := m.prepareForkSourceRecovery(ctx, meta)
 	if err != nil {
 		return err
 	}
@@ -127,38 +154,110 @@ func (m *manager) recoverForkSourceLocked(ctx context.Context, id string) error 
 		m.setAdmissionAllocationActive(&meta.StoredMetadata, false)
 		return m.restoreRunningForkSource(ctx, id)
 	}
-	return m.finishForkSourceRestore(ctx, id)
+	return m.finishForkSourceRestore(ctx, id, false)
 }
 
 // A paused source still owns its disk and can resume in place. Restore from
 // disk only after ruling out even a launch that has not opened its socket.
-func (m *manager) prepareForkSourceRecovery(ctx context.Context, stored *StoredMetadata) (restore bool, err error) {
-	defer hypervisor.LockSnapshotSourceAliasReaders()()
+func (m *manager) prepareForkSourceRecovery(ctx context.Context, meta *metadata) (restore bool, err error) {
+	stored := &meta.StoredMetadata
+	unlock := hypervisor.LockSnapshotSourceAliasReaders()
 	state := m.deriveStateWithOptions(ctx, stored, stateFresh).State
+	unlock()
 	switch state {
 	case StateRunning, StateInitializing:
+		if stored.ForkSourceCheckpointReady {
+			return false, m.invalidateForkSourceCheckpoint(meta)
+		}
 		return false, nil
 	case StatePaused:
-		hv, err := m.getHypervisor(stored.SocketPath, stored.HypervisorType)
-		if err != nil {
+		if err := m.invalidateForkSourceCheckpoint(meta); err != nil {
 			return false, err
 		}
-		return false, hv.Resume(ctx)
+		return false, withSnapshotSourceAliasReadLock(func() error {
+			hv, err := m.getHypervisor(stored.SocketPath, stored.HypervisorType)
+			if err != nil {
+				return err
+			}
+			return hv.Resume(ctx)
+		})
+	case StateCreated:
+		if stored.HypervisorType != hypervisor.TypeFirecracker {
+			break
+		}
+		if err := m.stopEmptyFirecracker(ctx, meta); err != nil {
+			return false, err
+		}
+		fallthrough
 	case StateStandby, StateUnknown:
+		defer hypervisor.LockSnapshotSourceAliasReaders()()
 		if err := requireForkSourceDown(stored); err != nil {
+			return false, err
+		}
+		if err := requireForkSourceCheckpoint(stored); err != nil {
 			return false, err
 		}
 		if !m.hasSnapshot(stored.DataDir) {
 			break
 		}
-		if state == StateUnknown {
-			// VMM exit can precede removal of the control socket.
-			if err := os.Remove(stored.SocketPath); err != nil && !os.IsNotExist(err) {
-				return false, err
-			}
+		// VMM exit can precede removal of the control socket.
+		if err := os.Remove(stored.SocketPath); err != nil && !os.IsNotExist(err) {
+			return false, err
 		}
 		clearStandbyVsock(stored)
 		return true, nil
 	}
 	return false, fmt.Errorf("%w: cannot safely recover fork source %s from %s", ErrInvalidState, stored.Id, state)
+}
+
+// RestoreVM can leave a Firecracker process listening before loading any guest.
+// Only stop it when both the launch identity and the live listener agree.
+func (m *manager) stopEmptyFirecracker(ctx context.Context, meta *metadata) error {
+	if err := requireForkSourceCheckpoint(&meta.StoredMetadata); err != nil {
+		return err
+	}
+	if meta.HypervisorBootID == "" || meta.HypervisorBootID != hostBootID() {
+		return fmt.Errorf("%w: no same-boot restore launch for %s", ErrInvalidState, meta.Id)
+	}
+	if meta.HypervisorPID == nil {
+		// Save the owner before stopping it. After a second interruption the
+		// socket alone would no longer distinguish this launch from a live one.
+		if err := withSnapshotSourceAliasReadLock(func() error { return identifyInterruptedForkOwner(meta) }); err != nil {
+			return err
+		}
+		if err := m.saveMetadata(meta); err != nil {
+			return err
+		}
+	}
+	defer hypervisor.LockSnapshotSourceAliasReaders()()
+	if !m.hasSnapshot(meta.DataDir) || m.deriveStateWithOptions(ctx, &meta.StoredMetadata, stateFresh).State != StateCreated {
+		return fmt.Errorf("%w: source %s is not an unloaded Firecracker with a checkpoint", ErrInvalidState, meta.Id)
+	}
+	pid := *meta.HypervisorPID
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	defer proc.Release()
+	// Require a pidfd: the PID could be reused between verification and Kill.
+	if err := proc.WithHandle(func(uintptr) {}); err != nil {
+		return fmt.Errorf("pin Firecracker process %d: %w", pid, err)
+	}
+	owner, err := hypervisor.ResolveProcessPIDForOwner(meta.SocketPath, pid)
+	if err != nil {
+		return err
+	}
+	if owner != pid || meta.HypervisorStartTime == 0 || processStartTime(pid) != meta.HypervisorStartTime {
+		return fmt.Errorf("%w: source %s socket does not match its recorded restore process", ErrInvalidState, meta.Id)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := proc.Kill(); err != nil {
+		return err
+	}
+	if !WaitForProcessExit(pid, hypervisorSIGKILLWaitTimeout) {
+		return fmt.Errorf("unloaded Firecracker process %d did not exit", pid)
+	}
+	return nil
 }

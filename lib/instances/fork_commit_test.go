@@ -125,7 +125,7 @@ func TestFailedForkCommitAndDeleteCanBeRecovered(t *testing.T) {
 	var forkID string
 	m.syncMetadataDirFn = func(dir string) error {
 		if forkID != "" {
-			return syncDir(dir)
+			return syncPath(dir)
 		}
 		forkID = filepath.Base(dir)
 		data, err := os.ReadFile(m.paths.InstanceMetadata(forkID))

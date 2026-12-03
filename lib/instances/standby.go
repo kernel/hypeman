@@ -124,6 +124,12 @@ func (m *manager) standbyInstance(
 		return nil, err
 	}
 
+	// A later explicit standby may supersede an interrupted fork. No earlier
+	// checkpoint is valid once we start replacing it.
+	if err := m.invalidateForkSourceCheckpoint(meta); err != nil {
+		return nil, err
+	}
+
 	// 6. Transition: Running → Paused
 	log.DebugContext(ctx, "pausing VM", "instance_id", id)
 	pauseCtx, pauseSpanEnd := m.startLifecycleStep(ctx, "pause_vm",
@@ -194,6 +200,13 @@ func (m *manager) standbyInstance(
 		return nil, fmt.Errorf("create snapshot: %w", err)
 	}
 	snapshotSpanEnd(nil)
+	if stored.ForkSourceRestorePending {
+		if err := m.publishForkSourceCheckpoint(meta); err != nil {
+			// The fork caller recovers the still-paused source, revoking any
+			// marker installed by a rename whose directory sync failed.
+			return nil, fmt.Errorf("publish fork source checkpoint: %w", err)
+		}
+	}
 
 	// 8. Stop VMM gracefully (snapshot is complete)
 	log.DebugContext(ctx, "shutting down hypervisor", "instance_id", id)
@@ -204,11 +217,12 @@ func (m *manager) standbyInstance(
 	)
 	if err := m.shutdownHypervisor(shutdownCtx, &inst); err != nil {
 		shutdownSpanEnd(err)
-		// The hypervisor may still be running: releasing its TAP or clearing
-		// its identity now would orphan a live VMM. The snapshot on disk is
-		// harmless and a retried standby redoes it.
-		if resumeErr := resumeSnapshotAfterError(ctx, hv); resumeErr != nil {
-			log.ErrorContext(ctx, "failed to resume VM after shutdown error", "instance_id", id, "error", resumeErr)
+		// The fork recovery path checks whether shutdown took effect before
+		// it revokes the checkpoint and resumes a still-live source.
+		if !stored.ForkSourceRestorePending {
+			if resumeErr := resumeSnapshotAfterError(ctx, hv); resumeErr != nil {
+				log.ErrorContext(ctx, "failed to resume VM after shutdown error", "instance_id", id, "error", resumeErr)
+			}
 		}
 		return nil, fmt.Errorf("shutdown hypervisor: %w", err)
 	}

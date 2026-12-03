@@ -184,7 +184,7 @@ func (m *manager) writeMetadataFile(meta *metadata, durable bool) error {
 		// The rename lasts only once the directory is synced too.
 		sync := m.syncMetadataDirFn
 		if sync == nil {
-			sync = syncDir
+			sync = syncPath
 		}
 		if err := sync(filepath.Dir(metaPath)); err != nil {
 			return fmt.Errorf("sync instance directory: %w", err)
@@ -194,13 +194,13 @@ func (m *manager) writeMetadataFile(meta *metadata, durable bool) error {
 	return nil
 }
 
-func syncDir(path string) error {
-	dir, err := os.Open(path)
+func syncPath(path string) error {
+	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
-	return dir.Sync()
+	defer f.Close()
+	return f.Sync()
 }
 
 // createOverlayDisk creates a sparse overlay disk for the instance

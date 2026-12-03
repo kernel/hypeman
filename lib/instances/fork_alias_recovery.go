@@ -70,7 +70,7 @@ func RecoverParkedForkSources(p *paths.Paths) error {
 		changed = changed || removed
 	}
 	if changed {
-		if err := syncDir(p.GuestsDir()); err != nil {
+		if err := syncPath(p.GuestsDir()); err != nil {
 			errs = append(errs, err)
 		}
 	}

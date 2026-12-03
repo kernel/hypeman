@@ -13,6 +13,12 @@ to work across implementations.
   source must be running again. On restart it deletes unfinished children first,
   then resumes or restores marked sources. If it cannot verify the source is
   running, it keeps the record for another restore rather than cold-booting it.
+  Recovery only loads a checkpoint that finished and was synced during this
+  fork, and only if the source has not since been allowed to resume. A retained
+  base, partial checkpoint, or older pending record without this proof is not
+  replayed. An unloaded Firecracker restore process is replaced only after
+  verifying its identity and socket owner. QEMU recovery reads the guest CID
+  from the checkpoint and requires QMP to report execution, not just a live process.
   A fork that is still pending cannot itself be used as a source.
 
 For networked forks, the fork gets a fresh host/guest identity (IP, MAC, TAP)

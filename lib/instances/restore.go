@@ -67,6 +67,13 @@ func (m *manager) restoreInstance(
 		return nil, fmt.Errorf("no snapshot available for instance %s", id)
 	}
 
+	snapshotDir := m.paths.InstanceSnapshotLatest(id)
+	if stored.ForkSourceRestorePending {
+		if err := m.prepareForkSourceCheckpointRestore(meta, snapshotDir); err != nil {
+			return nil, err
+		}
+	}
+
 	// 2a. Validate the instance's image (rootfs) still exists before reserving
 	// resources or invoking the hypervisor shim. A deleted image otherwise fails
 	// deep in storage configuration ("disk image not found"), retrying for ~60s
@@ -105,8 +112,6 @@ func (m *manager) restoreInstance(
 		}()
 	}
 
-	// 3. Get snapshot directory
-	snapshotDir := m.paths.InstanceSnapshotLatest(id)
 	restoreCompression := m.restoreCompressionConfigForMetrics(stored, snapshotDir)
 	prepareSnapshotCtx, prepareSnapshotSpanEnd := m.startLifecycleStep(ctx, "prepare_snapshot_memory",
 		attribute.String("instance_id", id),
@@ -345,6 +350,11 @@ func (m *manager) restoreInstance(
 		}
 	}
 
+	if err := m.invalidateForkSourceCheckpoint(meta); err != nil {
+		// The paused VMM may still own the disk and TAP. Leave it for recovery.
+		return nil, fmt.Errorf("invalidate fork source checkpoint before resume: %w", err)
+	}
+
 	// 6. Transition: Paused → Running (resume)
 	resumeCtx, resumeSpanEnd := m.startLifecycleStep(ctx, "resume_vm",
 		attribute.String("instance_id", id),
@@ -355,8 +365,10 @@ func (m *manager) restoreInstance(
 	if err := hv.Resume(resumeCtx); err != nil {
 		resumeSpanEnd(err)
 		log.ErrorContext(ctx, "failed to resume VM", "instance_id", id, "error", err)
-		// Cleanup on failure
-		hv.Shutdown(ctx)
+		// A lost reply can leave a marked source running. Recovery will query it again.
+		if !stored.ForkSourceRestorePending {
+			hv.Shutdown(ctx)
+		}
 		releaseNetwork()
 		return nil, fmt.Errorf("resume vm failed: %w", err)
 	}
@@ -394,22 +406,15 @@ func (m *manager) restoreInstance(
 	}
 	releaseRestoreSlotOnce()
 
-	if stored.ForkSourceRestorePending {
-		if err := m.requireRunningForkSource(ctx, stored); err != nil {
-			return nil, err
+	// A fork source keeps its checkpoint until the final live state check.
+	if !stored.ForkSourceRestorePending {
+		if m.supportsSnapshotBaseReuse(stored.HypervisorType) {
+			if err := restoreRetainedSnapshotBase(snapshotDir, m.paths.InstanceSnapshotBase(id)); err != nil {
+				log.WarnContext(ctx, "failed to retain snapshot base after restore", "instance_id", id, "error", err)
+			}
+		} else if stored.MacOS == nil {
+			os.RemoveAll(snapshotDir) // Best effort, ignore errors
 		}
-	}
-
-	// 8. Delete snapshot after successful restore unless the hypervisor is keeping it
-	// as the base for the next standby snapshot.
-	if m.supportsSnapshotBaseReuse(stored.HypervisorType) {
-		retainedBaseDir := m.paths.InstanceSnapshotBase(id)
-		if err := restoreRetainedSnapshotBase(snapshotDir, retainedBaseDir); err != nil {
-			log.WarnContext(ctx, "failed to retain snapshot base after restore", "instance_id", id, "error", err)
-		}
-	} else if stored.MacOS == nil {
-		log.InfoContext(ctx, "deleting snapshot after successful restore", "instance_id", id)
-		os.RemoveAll(snapshotDir) // Best effort, ignore errors
 	}
 
 	// 9. Persist runtime metadata updates without resetting StartedAt.

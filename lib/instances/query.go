@@ -138,6 +138,9 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 		}
 		hvState = info.State
 		m.storeCachedHypervisorState(stored.Id, hvState)
+		if mode == stateFresh && info.RecoveryState != "" {
+			hvState = info.RecoveryState
+		}
 	}
 
 	// 3. Map hypervisor state to our state
@@ -548,20 +551,15 @@ func (m *manager) hasSnapshot(dataDir string) bool {
 
 // toInstance converts stored metadata to Instance with derived fields
 func (m *manager) toInstance(ctx context.Context, meta *metadata) Instance {
-	return m.toInstanceWithStateDerivation(ctx, meta, true)
+	return m.toInstanceWithStateDerivation(ctx, meta, stateHydrated)
 }
 
 func (m *manager) toInstanceWithoutHydration(ctx context.Context, meta *metadata) Instance {
-	return m.toInstanceWithStateDerivation(ctx, meta, false)
+	return m.toInstanceWithStateDerivation(ctx, meta, stateCached)
 }
 
-func (m *manager) toInstanceWithStateDerivation(ctx context.Context, meta *metadata, hydrateBootMarkers bool) Instance {
-	var result stateResult
-	if hydrateBootMarkers {
-		result = m.deriveState(ctx, &meta.StoredMetadata)
-	} else {
-		result = m.deriveStateWithoutHydration(ctx, &meta.StoredMetadata)
-	}
+func (m *manager) toInstanceWithStateDerivation(ctx context.Context, meta *metadata, mode stateQueryMode) Instance {
+	result := m.deriveStateWithOptions(ctx, &meta.StoredMetadata, mode)
 
 	inst := Instance{
 		StoredMetadata:      meta.StoredMetadata,

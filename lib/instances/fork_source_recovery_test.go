@@ -2,6 +2,7 @@ package instances
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os"
 	"os/exec"
@@ -28,6 +29,7 @@ func TestRecoverRunningForkBeforeChildExists(t *testing.T) {
 		})
 		meta, err := m.loadMetadata(id)
 		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(p.InstanceOverlay(id), []byte("disk"), 0600))
 		writeLifecycleNoopSocket(t, meta.SocketPath, hypervisor.StateRunning)
 		hypervisor.RegisterClientFactory(lifecycleNoopHypervisorType, func(string) (hypervisor.Hypervisor, error) {
 			return checkpointForkSource{lifecycleNoopHypervisor{state: hypervisor.StateRunning}}, nil
@@ -100,6 +102,7 @@ func TestRunningForkRejectsInactiveRestoredSource(t *testing.T) {
 			meta, err := m.loadMetadata(id)
 			require.NoError(t, err)
 			meta.ForkSourceRestorePending, meta.SkipGuestAgent = true, true
+			meta.ForkSourceCheckpointReady = true
 			require.NoError(t, m.saveMetadata(meta))
 			m.imageManager = readyFixtureImageManager{name: meta.Image}
 			m.vmStarters = map[hypervisor.Type]hypervisor.VMStarter{lifecycleNoopHypervisorType: inactiveSourceStarter{t: t, state: state}}
@@ -112,6 +115,7 @@ func TestRunningForkRejectsInactiveRestoredSource(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, meta.ForkSourceRestorePending)
 			require.DirExists(t, m.paths.InstanceSnapshotLatest(id), "keep the checkpoint when Resume did not bring back the source")
+			require.False(t, meta.ForkSourceCheckpointReady, "a Resume was issued; the source may have written to disk")
 		})
 	}
 }
@@ -144,6 +148,7 @@ func TestForkSourceRecoveryRespectsLaterStandby(t *testing.T) {
 	meta, err := m.loadMetadata(id)
 	require.NoError(t, err)
 	meta.ForkSourceRestorePending = true
+	meta.ForkSourceCheckpointReady = true
 	require.NoError(t, m.saveMetadata(meta))
 	m.imageManager = readyFixtureImageManager{name: meta.Image}
 	// No starter is registered. Failed recovery must leave the obligation in place.
@@ -175,6 +180,7 @@ func TestRunningForkCommitsRequestedChildState(t *testing.T) {
 			m, id := newLifecycleNoopManagerWithInstance(t, StateRunning, time.Now().UTC())
 			meta, err := m.loadMetadata(id)
 			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(m.paths.InstanceOverlay(id), []byte("disk"), 0600))
 			meta.HypervisorType, meta.SkipGuestAgent = typ, true
 			require.NoError(t, m.saveMetadata(meta))
 			m.imageManager = readyFixtureImageManager{name: meta.Image}
@@ -190,4 +196,80 @@ func TestRunningForkCommitsRequestedChildState(t *testing.T) {
 			require.Equal(t, StateRunning, source.State)
 		})
 	}
+}
+
+func TestForkSourceRejectsUnfinishedCheckpoint(t *testing.T) {
+	m, id := newLifecycleNoopManagerWithInstance(t, StateRunning, time.Now().UTC())
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	meta.ForkSourceRestorePending, meta.SkipGuestAgent = true, true
+	require.NoError(t, m.saveMetadataDurably(meta))
+
+	// Firecracker promotes the previous standby base before updating its memory in place.
+	base, latest := m.paths.InstanceSnapshotBase(id), m.paths.InstanceSnapshotLatest(id)
+	require.NoError(t, os.MkdirAll(base, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(base, "memory"), []byte("old memory"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(base, "state"), []byte("old state"), 0644))
+	_, err = prepareRetainedSnapshotTarget(latest, base)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(meta.SocketPath)) // host lost power before Snapshot completed
+	m = &manager{paths: m.paths, imageManager: readyFixtureImageManager{name: meta.Image}, vmStarters: map[hypervisor.Type]hypervisor.VMStarter{meta.HypervisorType: forkCommitTestStarter{t: t}}}
+	m.RecoverInterruptedForks(t.Context())
+	got, err := m.GetInstance(t.Context(), id)
+	require.NoError(t, err)
+	require.True(t, got.ForkSourceRestorePending, "a nonempty directory is not proof of a fresh checkpoint")
+	_, err = m.RestoreInstance(t.Context(), id)
+	require.ErrorIs(t, err, ErrInvalidState)
+	_, err = m.StandbyInstance(t.Context(), id, StandbyInstanceRequest{})
+	require.ErrorIs(t, err, ErrInvalidState, "standby must not make the stale checkpoint restorable")
+	require.NoFileExists(t, meta.SocketPath)
+	require.FileExists(t, filepath.Join(latest, "memory"))
+}
+
+type lostForkResume struct {
+	lifecycleNoopHypervisor
+	resume func() error
+}
+
+func (h lostForkResume) Resume(context.Context) error { return h.resume() }
+
+func TestForkSourceDoesNotReplayAfterLostResumeReply(t *testing.T) {
+	m, id := newLifecycleNoopManagerWithInstance(t, StatePaused, time.Now().UTC())
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	const typ hypervisor.Type = "fork-lost-resume-reply-test"
+	meta.HypervisorType, meta.SkipGuestAgent = typ, true
+	meta.ForkSourceRestorePending, meta.ForkSourceCheckpointReady = true, true
+	require.NoError(t, m.saveMetadataDurably(meta))
+	writeLifecycleNoopSnapshot(t, m.paths, id)
+	lostReply := errors.New("resume reply lost")
+	resumes := 0
+	hv := lostForkResume{lifecycleNoopHypervisor{state: hypervisor.StatePaused}, func() error {
+		resumes++
+		// The guest ran and then exited before its Resume reply reached the API.
+		require.NoError(t, os.WriteFile(m.paths.InstanceOverlay(id), []byte("after resume"), 0600))
+		require.NoError(t, os.Remove(meta.SocketPath))
+		return lostReply
+	}}
+	hypervisor.RegisterClientFactory(typ, func(string) (hypervisor.Hypervisor, error) { return hv, nil })
+
+	syncFailure := errors.New("directory sync failed after rename")
+	m.syncMetadataDirFn = func(string) error { return syncFailure }
+	_, err = m.RestoreInstance(t.Context(), id)
+	require.ErrorIs(t, err, syncFailure)
+	require.Zero(t, resumes)
+	m.syncMetadataDirFn = nil
+	_, err = m.RestoreInstance(t.Context(), id)
+	require.ErrorIs(t, err, lostReply)
+	require.Equal(t, 1, resumes)
+
+	fresh := &manager{paths: m.paths, imageManager: readyFixtureImageManager{name: meta.Image}, vmStarters: map[hypervisor.Type]hypervisor.VMStarter{typ: forkCommitTestStarter{t: t}}}
+	_, err = fresh.RestoreInstance(t.Context(), id)
+	require.ErrorIs(t, err, ErrInvalidState)
+	remaining, err := fresh.loadMetadata(id)
+	require.NoError(t, err)
+	require.True(t, remaining.ForkSourceRestorePending)
+	require.False(t, remaining.ForkSourceCheckpointReady)
+	require.FileExists(t, filepath.Join(fresh.paths.InstanceSnapshotLatest(id), "memory"))
+	require.NoFileExists(t, meta.SocketPath)
 }

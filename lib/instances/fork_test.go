@@ -817,7 +817,8 @@ func TestCloneStoredMetadataForCopyClearsPendingWork(t *testing.T) {
 
 	level := 4
 	src := StoredMetadata{
-		ForkSourceRestorePending: true,
+		ForkSourceRestorePending:  true,
+		ForkSourceCheckpointReady: true,
 		PendingStandbyCompression: &PendingStandbyCompression{
 			Policy: snapshotstore.SnapshotCompressionConfig{
 				Enabled:   true,
@@ -831,6 +832,7 @@ func TestCloneStoredMetadataForCopyClearsPendingWork(t *testing.T) {
 	cloned := cloneStoredMetadataForCopy(src)
 	assert.Nil(t, cloned.PendingStandbyCompression)
 	assert.False(t, cloned.ForkSourceRestorePending)
+	assert.False(t, cloned.ForkSourceCheckpointReady)
 	assert.True(t, src.ForkSourceRestorePending)
 	require.NotNil(t, src.PendingStandbyCompression)
 }

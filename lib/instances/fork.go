@@ -71,11 +71,15 @@ func (m *manager) forkInstance(ctx context.Context, id string, req ForkInstanceR
 		if err := m.validateForkSupport(ctx, source.HypervisorType); err != nil {
 			return nil, "", false, err
 		}
+		if err := validateForkVolumeSafety(meta.Volumes); err != nil {
+			return nil, "", false, err
+		}
 		if err := ensureGuestAgentReadyForRunningFork(ctx, &source.StoredMetadata); err != nil {
 			return nil, "", false, err
 		}
 
 		meta.ForkSourceRestorePending = true
+		meta.ForkSourceCheckpointReady = false
 		if err := m.saveMetadataDurably(meta); err != nil {
 			return nil, "", false, fmt.Errorf("record running fork source before standby: %w", err)
 		}
@@ -224,7 +228,7 @@ func (m *manager) rotateSourceVsockForRestore(ctx context.Context, sourceID, for
 		return fmt.Errorf("get vm starter: %w", err)
 	}
 
-	prepareResult, err := starter.PrepareFork(ctx, hypervisor.ForkPrepareRequest{
+	prepareResult, err := prepareForkWithAliasReadLock(ctx, starter, hypervisor.ForkPrepareRequest{
 		SnapshotConfigPath: m.paths.InstanceSnapshotConfig(sourceID),
 		VsockCID:           newCID,
 		VsockSocket:        stored.VsockSocket,
@@ -631,8 +635,7 @@ func (m *manager) completeFork(ctx context.Context, id string, target State) (*I
 	}
 	// The child lock was released while the source was restored. Check the
 	// guest we are committing, not the earlier transition result.
-	m.invalidateCachedHypervisorState(id)
-	inst := m.toInstanceWithoutHydration(ctx, meta)
+	inst := m.toInstanceWithStateDerivation(ctx, meta, stateFresh)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -864,6 +867,7 @@ func cloneStoredMetadataForCopy(src StoredMetadata) StoredMetadata {
 	dst := cloneStoredMetadata(src)
 	dst.PendingStandbyCompression = nil
 	dst.ForkSourceRestorePending = false
+	dst.ForkSourceCheckpointReady = false
 	return dst
 }
 

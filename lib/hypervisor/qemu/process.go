@@ -670,7 +670,8 @@ func (s *Starter) RestoreVM(ctx context.Context, p *paths.Paths, version string,
 	// The "file:" protocol is deprecated in QEMU 7.2+, use "exec:cat < path" instead
 	memoryFile := filepath.Join(snapshotPath, "memory")
 	incomingURI := "exec:cat < " + memoryFile
-	args = append(args, "-incoming", incomingURI)
+	// Keep vCPUs stopped until the manager records that the checkpoint may no longer be replayed.
+	args = append(args, "-S", "-incoming", incomingURI)
 
 	pid, hv, cu, err := s.startConfiguredProcess(ctx, p, version, socketPath, config, args)
 	if err != nil {
