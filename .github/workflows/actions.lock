@@ -3,6 +3,10 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/auth-image.yml':
+        - 'actions/checkout@v4.4.0'
+        - 'aws-actions/configure-aws-credentials@v4.3.1'
+        - 'docker/setup-buildx-action@v3.12.0'
     '.github/workflows/breakglass.yml': []
     '.github/workflows/builder-image.yml':
         - 'actions/checkout@v4.4.0'
@@ -10,7 +14,7 @@ workflows:
         - 'aws-actions/configure-aws-credentials@v4.3.1'
         - 'docker/setup-buildx-action@v3.12.0'
     '.github/workflows/deploy-staging.yml':
-        - 'actions/create-github-app-token@v1.12.0'
+        - 'actions/create-github-app-token@v3.3.0'
     '.github/workflows/deploy.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-go@v6.5.0'
@@ -26,7 +30,7 @@ workflows:
     '.github/workflows/semgrep.yml': []
     '.github/workflows/stlc-generate.yml':
         - 'actions/checkout@v4.4.0'
-        - 'actions/create-github-app-token@v1.12.0'
+        - 'actions/create-github-app-token@v3.3.0'
         - 'actions/setup-go@v5.6.0'
         - 'actions/setup-node@v4.4.0'
         - 'pnpm/action-setup@v4.3.0'
@@ -35,7 +39,7 @@ workflows:
     '.github/workflows/test.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-go@v6.5.0'
-        - 'docker/login-action@v3.7.0'
+        - 'docker/login-action@v4.7.0'
     '.github/workflows/vuln-remediation.yml': []
 dependencies:
     'actions/checkout@v4.4.0':
@@ -43,9 +47,9 @@ dependencies:
         commit: 'sha1-11d5960a326750d5838078e36cf38b85af677262'
         owner_id: 44036562
         repo_id: 197814629
-    'actions/create-github-app-token@v1.12.0':
-        ref: 'v1.12.0'
-        commit: 'sha1-d72941d797fd3113feb6b93fd0dec494b13a2547'
+    'actions/create-github-app-token@v3.3.0':
+        ref: 'v3.3.0'
+        commit: 'sha1-64ab729a6294000f5aa4a4bc0b73d1f32bc45510'
         owner_id: 44036562
         repo_id: 642580244
     'actions/setup-go@v5.6.0':
@@ -68,9 +72,9 @@ dependencies:
         commit: 'sha1-7474bc4690e29a8392af63c5b98e7449536d5c3a'
         owner_id: 57468012
         repo_id: 220391287
-    'docker/login-action@v3.7.0':
-        ref: 'v3.7.0'
-        commit: 'sha1-c94ce9fb468520275223c153574b00df6fe4bcc9'
+    'docker/login-action@v4.7.0':
+        ref: 'v4.7.0'
+        commit: 'sha1-81c6f93d4bc991e510b342a00b419b3bb4efc5c6'
         owner_id: 5429470
         repo_id: 287743349
     'docker/setup-buildx-action@v3.12.0':

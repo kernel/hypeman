@@ -49,6 +49,12 @@ func (m *manager) addVMClass(ctx context.Context, bridgeName, tapName string, ra
 	return "", nil
 }
 
+func (m *manager) setUploadRateLimit(ctx context.Context, bridgeName, tapName string, rateBps, ceilBps int64) (string, error) {
+	return "", nil
+}
+
+func (m *manager) removeRateLimit(tapName string) {}
+
 // deleteTAPDevice is a no-op on macOS as we use NAT networking.
 func (m *manager) deleteTAPDevice(ctx context.Context, tapName string) error {
 	return nil

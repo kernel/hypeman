@@ -451,7 +451,7 @@ func TestAutoStandbyFirecrackerDisabledStaysRunning(t *testing.T) {
 	instanceID := inst.Id
 
 	_, err := mgr.UpdateInstance(ctx, instanceID, UpdateInstanceRequest{
-		AutoStandby: &autostandby.Policy{Enabled: false, IdleTimeout: "3s"},
+		AutoStandby: &autostandby.PolicyUpdate{Enabled: new(false), IdleTimeout: new("3s")},
 	})
 	require.NoError(t, err)
 
@@ -464,9 +464,10 @@ func TestAutoStandbyFirecrackerDisabledStaysRunning(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, StateRunning, current.State, "a pinned instance must not go to standby while idle")
 
-	// Re-enable the policy: the same idle instance must now reach standby.
+	// Re-enable the policy, which keeps the idle timeout set while pinned: the
+	// same idle instance must now reach standby.
 	_, err = mgr.UpdateInstance(ctx, instanceID, UpdateInstanceRequest{
-		AutoStandby: &autostandby.Policy{Enabled: true, IdleTimeout: "3s"},
+		AutoStandby: &autostandby.PolicyUpdate{Enabled: new(true)},
 	})
 	require.NoError(t, err)
 	inst, err = waitForInstanceState(ctx, mgr, instanceID, StateStandby, 45*time.Second)
