@@ -11,6 +11,7 @@ import (
 const fileConfig = `
 issuer: https://auth.example.test
 otel_endpoint: http://collector.example.test:4317
+env: staging
 signing_key:
   file: /etc/hypeman-auth/signing-key.pem
 published_keys:
@@ -54,6 +55,7 @@ func TestLoadFile(t *testing.T) {
 	require.Equal(t, []Key{{PEM: "previous"}}, cfg.PublishedKeys)
 	require.Equal(t, "postgres://file", cfg.ReplayStore.PostgresURL)
 	require.Equal(t, "http://collector.example.test:4317", cfg.OtelEndpoint)
+	require.Equal(t, "staging", cfg.Env)
 	require.Len(t, cfg.OIDC.FederationRules, 1)
 	rule := cfg.OIDC.FederationRules[0]
 	require.Equal(t, "12", rule.Match.RepositoryID)
@@ -69,6 +71,7 @@ func TestEnvironmentOverridesTheFile(t *testing.T) {
 	t.Setenv("SIGNING_KEY__PEM", "from the environment")
 	t.Setenv("REPLAY_STORE__POSTGRES_URL", "postgres://env")
 	t.Setenv("OTEL_ENDPOINT", "https://env.example.test:4317")
+	t.Setenv("ENV", "production")
 	t.Setenv("PUBLISHED_KEYS", `[{"pem":"one"},{"file":"/keys/two.pem"}]`)
 	t.Setenv("OIDC", `{"issuers":[{"name":"cluster","preset_type":"kubernetes","issuer_url":"https://cluster.example.test"}]}`)
 	// The rest of the environment is not configuration.
@@ -85,6 +88,7 @@ func TestEnvironmentOverridesTheFile(t *testing.T) {
 		require.Equal(t, Key{PEM: "from the environment"}, cfg.SigningKey, "the file's key path is gone with it")
 		require.Equal(t, "postgres://env", cfg.ReplayStore.PostgresURL)
 		require.Equal(t, "https://env.example.test:4317", cfg.OtelEndpoint)
+		require.Equal(t, "production", cfg.Env)
 		require.Equal(t, []Key{{PEM: "one"}, {File: "/keys/two.pem"}}, cfg.PublishedKeys)
 		// The block from the environment replaces the file's as a whole.
 		require.Len(t, cfg.OIDC.Issuers, 1)

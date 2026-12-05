@@ -62,6 +62,9 @@ type Config struct {
 	// OtelEndpoint is the URL of an OTLP gRPC collector that metrics are
 	// pushed to, such as http://collector:4317. Empty turns the push off.
 	OtelEndpoint string `koanf:"otel_endpoint"`
+	// Env names the deployment in the server's telemetry, as the
+	// deployment.environment.name attribute. It has no other effect.
+	Env string `koanf:"env"`
 }
 
 // environment maps the environment variables that override the file to their
@@ -74,6 +77,7 @@ var environment = map[string]string{
 	"SIGNING_KEY__FILE":          "signing_key.file",
 	"REPLAY_STORE__POSTGRES_URL": "replay_store.postgres_url",
 	"OTEL_ENDPOINT":              "otel_endpoint",
+	"ENV":                        "env",
 }
 
 // structured are the environment variables that hold a JSON document and
