@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/kernel/hypeman/cmd/auth/config"
 	"github.com/kernel/hypeman/lib/authserver"
 	"github.com/kernel/hypeman/lib/oidcfederation"
@@ -39,7 +40,10 @@ func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	telemetryConfig := otel.Config{ServiceName: "hypeman-auth"}
+	// Instances behind one address push the same metrics. Without an ID of
+	// its own each one overwrites the others' series at the collector.
+	instanceID := uuid.NewString()
+	telemetryConfig := otel.Config{ServiceName: "hypeman-auth", ServiceInstanceID: instanceID}
 	if cfg.OtelEndpoint != "" {
 		// Only the scheme, host and port reach the gRPC client, so anything
 		// else in the URL would be dropped without a word.
@@ -127,7 +131,7 @@ func run(log *slog.Logger) error {
 			}
 		}()
 	}
-	log.Info("hypeman-auth started", "issuer", cfg.Issuer, "listen_address", cfg.ListenAddress, "key_id", key.ID, "published_keys", len(published), "federation_rules", len(cfg.OIDC.FederationRules), "replay_store", options.Spent != nil)
+	log.Info("hypeman-auth started", "issuer", cfg.Issuer, "listen_address", cfg.ListenAddress, "instance_id", instanceID, "key_id", key.ID, "published_keys", len(published), "federation_rules", len(cfg.OIDC.FederationRules), "replay_store", options.Spent != nil)
 
 	select {
 	case err = <-failed:
