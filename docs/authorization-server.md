@@ -51,6 +51,7 @@ oidc:
 | `replay_store.postgres_url` | `REPLAY_STORE__POSTGRES_URL` | A PostgreSQL database shared by every instance; see [Single use](#single-use). |
 | `oidc` | `OIDC` (JSON) | The trusted identity issuers and the federation rules. From the environment it replaces the file's block as a whole. |
 | `otel_endpoint` | `OTEL_ENDPOINT` | An OTLP gRPC collector to push metrics to, as scheme, host and optional port, such as `http://collector:4317`; `http` means without TLS. Off by default. |
+| `env` | `ENV` | The deployment's name in the server's metrics, such as `production`, as the `deployment.environment.name` attribute. Empty by default. |
 
 Create a signing key with `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256`.
 

@@ -43,7 +43,7 @@ func run(log *slog.Logger) error {
 	// Instances behind one address push the same metrics. Without an ID of
 	// its own each one overwrites the others' series at the collector.
 	instanceID := uuid.NewString()
-	telemetryConfig := otel.Config{ServiceName: "hypeman-auth", ServiceInstanceID: instanceID}
+	telemetryConfig := otel.Config{ServiceName: "hypeman-auth", ServiceInstanceID: instanceID, Env: cfg.Env}
 	if cfg.OtelEndpoint != "" {
 		// Only the scheme, host and port reach the gRPC client, so anything
 		// else in the URL would be dropped without a word.
