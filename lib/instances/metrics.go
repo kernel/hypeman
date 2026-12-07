@@ -103,6 +103,7 @@ type Metrics struct {
 	lifecycleEventsDroppedTotal          metric.Int64Counter
 	forkMemFileShareFallbacksTotal       metric.Int64Counter
 	ttlReaperDeletionsTotal              metric.Int64Counter
+	snapshotTTLReaperDeletionsTotal      metric.Int64Counter
 	vgpuReconcileFailuresTotal           metric.Int64Counter
 	vgpuStaleReleaseFailuresTotal        metric.Int64Counter
 	vgpuLivenessUncertainTotal           metric.Int64Counter
@@ -277,6 +278,14 @@ func newInstanceMetrics(meter metric.Meter, tracer trace.Tracer, m *manager) (*M
 	ttlReaperDeletionsTotal, err := meter.Int64Counter(
 		"hypeman_instances_ttl_reaper_deletions_total",
 		metric.WithDescription("Total number of instance TTL reaper deletion attempts"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	snapshotTTLReaperDeletionsTotal, err := meter.Int64Counter(
+		"hypeman_snapshots_ttl_reaper_deletions_total",
+		metric.WithDescription("Total number of snapshot TTL reaper deletion attempts"),
 	)
 	if err != nil {
 		return nil, err
@@ -533,6 +542,7 @@ func newInstanceMetrics(meter metric.Meter, tracer trace.Tracer, m *manager) (*M
 		lifecycleEventsDroppedTotal:          lifecycleEventsDroppedTotal,
 		forkMemFileShareFallbacksTotal:       forkMemFileShareFallbacksTotal,
 		ttlReaperDeletionsTotal:              ttlReaperDeletionsTotal,
+		snapshotTTLReaperDeletionsTotal:      snapshotTTLReaperDeletionsTotal,
 		vgpuReconcileFailuresTotal:           vgpuReconcileFailuresTotal,
 		vgpuStaleReleaseFailuresTotal:        vgpuStaleReleaseFailuresTotal,
 		vgpuLivenessUncertainTotal:           vgpuLivenessUncertainTotal,

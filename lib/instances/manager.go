@@ -175,6 +175,7 @@ type manager struct {
 	limits                    ResourceLimits
 	resourceValidator         ResourceValidator // Optional validator for aggregate resource limits
 	instanceLocks             sync.Map          // map[string]*sync.RWMutex - per-instance locks
+	snapshotLocks             sync.Map          // map[string]*sync.RWMutex - held shared by forks and restores reading a snapshot
 	exportMu                  sync.Mutex
 	activeExports             map[string]context.CancelFunc
 	instanceMutations         map[string]int
@@ -412,6 +413,13 @@ func (m *manager) getInstanceLock(id string) *sync.RWMutex {
 	return lock
 }
 
+// getSnapshotLock returns the lock forks and restores hold shared while they
+// read a snapshot, so the TTL reaper never deletes one out from under them.
+func (m *manager) getSnapshotLock(snapshotID string) *sync.RWMutex {
+	lock, _ := m.snapshotLocks.LoadOrStore(snapshotID, &sync.RWMutex{})
+	return lock.(*sync.RWMutex)
+}
+
 func (m *manager) loadOrStoreInstanceLock(id string) (*sync.RWMutex, bool) {
 	lock, loaded := m.instanceLocks.LoadOrStore(id, &sync.RWMutex{})
 	return lock.(*sync.RWMutex), !loaded
@@ -617,7 +625,10 @@ func (m *manager) applyForkTargetStateWithSourceLock(ctx context.Context, source
 }
 
 func (m *manager) ForkSnapshot(ctx context.Context, snapshotID string, req ForkSnapshotRequest) (*Instance, error) {
+	snapshotLock := m.getSnapshotLock(snapshotID)
+	snapshotLock.RLock()
 	inst, err := m.forkSnapshot(ctx, snapshotID, req)
+	snapshotLock.RUnlock()
 	if err == nil {
 		m.notifyLifecycleEvent(ctx, LifecycleEventFork, inst)
 	}
@@ -709,7 +720,10 @@ func (m *manager) RestoreInstance(ctx context.Context, id string) (*Instance, er
 func (m *manager) RestoreSnapshot(ctx context.Context, id string, snapshotID string, req RestoreSnapshotRequest) (*Instance, error) {
 	unlock := m.lockPreemptingExports(id)
 	defer unlock()
+	snapshotLock := m.getSnapshotLock(snapshotID)
+	snapshotLock.RLock()
 	inst, err := m.restoreSnapshot(ctx, id, snapshotID, req)
+	snapshotLock.RUnlock()
 	if err == nil {
 		m.notifyLifecycleEvent(ctx, LifecycleEventRestore, inst)
 	}
