@@ -28,6 +28,7 @@ import (
 )
 
 type Manager interface {
+	StandbyMover
 	ListInstances(ctx context.Context, filter *ListInstancesFilter) ([]Instance, error)
 	ListSnapshots(ctx context.Context, filter *ListSnapshotsFilter) ([]Snapshot, error)
 	GetSnapshot(ctx context.Context, snapshotID string) (*Snapshot, error)

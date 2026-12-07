@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/kernel/hypeman/lib/hypervisor"
 )
 
 func prepareSnapshotDataDirForFork(snapshotConfigPath string, meta *restoreMetadata, sourceDir, targetDir string) (bool, error) {
@@ -87,5 +89,11 @@ func snapshotStatePathRewritesForFork(meta *restoreMetadata, sourceDataDir, targ
 		}
 	}
 
+	from, to := hypervisor.SnapshotDataRootDir(sourceDataDir), hypervisor.SnapshotDataRootDir(targetDataDir)
+	if from != "" && to != "" && from != to {
+		for _, dir := range []string{"images", "system"} {
+			add(filepath.Join(from, dir), filepath.Join(to, dir))
+		}
+	}
 	return rewrites
 }

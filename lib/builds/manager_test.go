@@ -25,6 +25,7 @@ import (
 
 // mockInstanceManager implements instances.Manager for testing
 type mockInstanceManager struct {
+	instances.StandbyMover
 	instances       map[string]*instances.Instance
 	createFunc      func(ctx context.Context, req instances.CreateInstanceRequest) (*instances.Instance, error)
 	getFunc         func(ctx context.Context, id string) (*instances.Instance, error)

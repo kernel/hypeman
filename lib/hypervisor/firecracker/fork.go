@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
@@ -56,6 +57,19 @@ func (s *Starter) PrepareFork(ctx context.Context, req hypervisor.ForkPrepareReq
 		// alias. Only the copied jail inputs point at the source directory.
 		if crossesDataDirs {
 			changed = rebaseJailInputs(meta.Jail, req.SourceDataDir, req.TargetDataDir) || changed
+			from, to := hypervisor.SnapshotDataRootDir(req.SourceDataDir), hypervisor.SnapshotDataRootDir(req.TargetDataDir)
+			if from != "" && to != "" && from != to {
+				changed = rebaseJailInputs(meta.Jail, from, to) || changed
+			}
+		}
+		if req.TargetInitrdPath != "" {
+			if !getJailerConfig().Enabled {
+				return result, fmt.Errorf("destination cannot restore a jailed snapshot: %w", hypervisor.ErrNotSupported)
+			}
+			if meta.Jail.InitrdPath != "" && meta.Jail.InitrdPath != req.TargetInitrdPath {
+				meta.Jail.InitrdPath = req.TargetInitrdPath
+				changed = true
+			}
 		}
 	case crossesDataDirs:
 		updated, err := prepareSnapshotDataDirForFork(req.SnapshotConfigPath, meta, req.SourceDataDir, req.TargetDataDir)

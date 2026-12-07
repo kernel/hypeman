@@ -13,6 +13,7 @@ import (
 
 // stubManager is a minimal Manager implementation for unit-testing WaitForState.
 type stubManager struct {
+	StandbyMover
 	subs        *lifecycleSubscribers
 	getInstance func(ctx context.Context, id string) (*Instance, error)
 }

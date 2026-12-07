@@ -266,8 +266,9 @@ type ForkPrepareRequest struct {
 	// validate fork support and return without snapshot rewrites.
 	SnapshotConfigPath string
 
-	SourceDataDir string
-	TargetDataDir string
+	SourceDataDir    string
+	TargetDataDir    string
+	TargetInitrdPath string
 
 	VsockCID    int64
 	VsockSocket string

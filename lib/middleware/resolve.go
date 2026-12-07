@@ -71,6 +71,11 @@ func ResolveResource(resolvers Resolvers, errResponder ErrorResponder) func(http
 
 			switch {
 			case strings.HasPrefix(path, "/instances/"):
+				// The source instance is deleted when the move completes.
+				if rctx := chi.RouteContext(ctx); r.Method == http.MethodGet && rctx != nil && rctx.RoutePattern() == "/instances/{id}/standby-moves/{moveId}" {
+					next.ServeHTTP(w, r)
+					return
+				}
 				resolver = resolvers.Instance
 				resourceType = "instance"
 				paramName = "id"

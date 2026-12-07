@@ -103,6 +103,8 @@ func rebaseJailInputs(in *jailInputs, from, to string) bool {
 		changed = true
 		return to + strings.TrimPrefix(p, from)
 	}
+	in.KernelPath = rebase(in.KernelPath)
+	in.InitrdPath = rebase(in.InitrdPath)
 	in.VsockSocket = rebase(in.VsockSocket)
 	in.SerialLogPath = rebase(in.SerialLogPath)
 	for i := range in.Disks {

@@ -42,8 +42,9 @@ const (
 // metadata wraps StoredMetadata for JSON serialization
 type metadata struct {
 	StoredMetadata
-	AutoStandbyRuntime *autostandby.Runtime `json:"auto_standby_runtime,omitempty"`
-	HealthCheckRuntime *healthcheck.Runtime `json:"health_check_runtime,omitempty"`
+	StandbyMoveSnapshotID string               `json:"standby_move_snapshot_id,omitempty"`
+	AutoStandbyRuntime    *autostandby.Runtime `json:"auto_standby_runtime,omitempty"`
+	HealthCheckRuntime    *healthcheck.Runtime `json:"health_check_runtime,omitempty"`
 }
 
 // ensureDirectories creates the instance directory structure

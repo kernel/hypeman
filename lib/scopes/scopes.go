@@ -272,10 +272,23 @@ var RouteScopes = map[string]Scope{
 	"POST /instances/{id}/volumes/{volumeId}":             VolumeWrite,
 
 	// Snapshots
-	"GET /snapshots":                    SnapshotRead,
-	"DELETE /snapshots/{snapshotId}":    SnapshotDelete,
-	"GET /snapshots/{snapshotId}":       SnapshotRead,
-	"POST /snapshots/{snapshotId}/fork": SnapshotWrite,
+	"GET /snapshots":                                                SnapshotRead,
+	"DELETE /snapshots/{snapshotId}":                                SnapshotDelete,
+	"GET /snapshots/{snapshotId}":                                   SnapshotRead,
+	"POST /snapshots/{snapshotId}/fork":                             SnapshotWrite,
+	"POST /instances/{id}/standby-moves":                            InstanceDelete,
+	"GET /instances/{id}/standby-moves/{moveId}":                    InstanceRead,
+	"POST /snapshots/{snapshotId}/transfers":                        SnapshotWrite,
+	"GET /snapshot-transfers":                                       SnapshotRead,
+	"GET /snapshot-transfers/{transferId}":                          SnapshotRead,
+	"POST /snapshot-transfers/{transferId}/cancel":                  SnapshotWrite,
+	"POST /snapshot-import-sessions/preflight":                      SnapshotWrite,
+	"POST /snapshot-import-sessions":                                SnapshotWrite,
+	"GET /snapshot-import-sessions/{sessionId}":                     SnapshotRead,
+	"PUT /snapshot-import-sessions/{sessionId}/chunks/{chunkIndex}": SnapshotWrite,
+	"POST /snapshot-import-sessions/{sessionId}/complete":           SnapshotWrite,
+	"POST /snapshot-import-sessions/{sessionId}/restore-standby":    InstanceWrite,
+	"POST /snapshot-import-sessions/{sessionId}/cancel":             SnapshotWrite,
 
 	// Volumes
 	"GET /volumes":               VolumeRead,

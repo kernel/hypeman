@@ -14,6 +14,7 @@ import (
 	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/oapi"
 	"github.com/kernel/hypeman/lib/resources"
+	"github.com/kernel/hypeman/lib/snapshottransfer"
 	"github.com/kernel/hypeman/lib/vm_metrics"
 	"github.com/kernel/hypeman/lib/volumes"
 )
@@ -29,6 +30,7 @@ type ApiService struct {
 	DeviceManager         devices.Manager
 	IngressManager        ingress.Manager
 	BuildManager          builds.Manager
+	SnapshotTransfer      snapshottransfer.Manager
 	PushManager           imagepush.Manager
 	ResourceManager       *resources.Manager
 	GuestMemoryController guestmemory.Controller
@@ -50,6 +52,7 @@ func New(
 	ingressManager ingress.Manager,
 	buildManager builds.Manager,
 	pushManager imagepush.Manager,
+	snapshotTransferManager snapshottransfer.Manager,
 	resourceManager *resources.Manager,
 	guestMemoryController guestmemory.Controller,
 	autoStandbyController *autostandby.Controller,
@@ -65,6 +68,7 @@ func New(
 		DeviceManager:         deviceManager,
 		IngressManager:        ingressManager,
 		BuildManager:          buildManager,
+		SnapshotTransfer:      snapshotTransferManager,
 		PushManager:           pushManager,
 		ResourceManager:       resourceManager,
 		GuestMemoryController: guestMemoryController,

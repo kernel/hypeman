@@ -22,6 +22,7 @@ import (
 	"github.com/kernel/hypeman/lib/providers"
 	"github.com/kernel/hypeman/lib/registry"
 	"github.com/kernel/hypeman/lib/resources"
+	"github.com/kernel/hypeman/lib/snapshottransfer"
 	"github.com/kernel/hypeman/lib/system"
 	"github.com/kernel/hypeman/lib/vm_metrics"
 	"github.com/kernel/hypeman/lib/volumes"
@@ -41,6 +42,7 @@ type application struct {
 	BuilderManager         builders.Manager
 	IngressManager         ingress.Manager
 	BuildManager           builds.Manager
+	SnapshotTransfer       snapshottransfer.Manager
 	PushManager            imagepush.Manager
 	ResourceManager        *resources.Manager
 	GuestMemoryController  guestmemory.Controller
@@ -68,6 +70,7 @@ func initializeApp(cfg *config.Config) (*application, func(), error) {
 		providers.ProvideIngressManager,
 		providers.ProvideBuildManager,
 		providers.ProvidePushManager,
+		providers.ProvideSnapshotTransferManager,
 		providers.ProvideResourceManager,
 		providers.ProvideGuestMemoryController,
 		providers.ProvideAutoStandbyController,

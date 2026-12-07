@@ -30,6 +30,7 @@ import (
 	"github.com/kernel/hypeman/lib/registry"
 	"github.com/kernel/hypeman/lib/resources"
 	"github.com/kernel/hypeman/lib/snapshot"
+	"github.com/kernel/hypeman/lib/snapshottransfer"
 	"github.com/kernel/hypeman/lib/system"
 	"github.com/kernel/hypeman/lib/vm_metrics"
 	"github.com/kernel/hypeman/lib/volumes"
@@ -466,4 +467,9 @@ func builderRegistryURL(configuredURL string, networkManager network.Manager) (s
 	}
 	port := strings.SplitN(registryURL, ":", 2)[1]
 	return defaultNetwork.Gateway + ":" + port, nil
+}
+
+// ProvideSnapshotTransferManager provides the cross-server snapshot transfer manager.
+func ProvideSnapshotTransferManager(p *paths.Paths, cfg *config.Config, instances instances.Manager) snapshottransfer.Manager {
+	return snapshottransfer.NewManager(p, cfg.SnapshotTransfer.MaxConcurrent, instances)
 }

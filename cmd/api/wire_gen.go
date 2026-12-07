@@ -23,6 +23,7 @@ import (
 	"github.com/kernel/hypeman/lib/providers"
 	"github.com/kernel/hypeman/lib/registry"
 	"github.com/kernel/hypeman/lib/resources"
+	"github.com/kernel/hypeman/lib/snapshottransfer"
 	"github.com/kernel/hypeman/lib/system"
 	"github.com/kernel/hypeman/lib/vm_metrics"
 	"github.com/kernel/hypeman/lib/volumes"
@@ -67,6 +68,7 @@ func initializeApp(cfg *config.Config) (*application, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	snapshottransferManager := providers.ProvideSnapshotTransferManager(paths, cfg, instancesManager)
 	imagepushManager, err := providers.ProvidePushManager(paths, cfg, manager)
 	if err != nil {
 		return nil, nil, err
@@ -93,7 +95,7 @@ func initializeApp(cfg *config.Config) (*application, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	apiService := api.New(cfg, manager, instancesManager, volumesManager, buildersManager, networkManager, devicesManager, ingressManager, buildsManager, imagepushManager, resourcesManager, controller, autostandbyController, vm_metricsManager)
+	apiService := api.New(cfg, manager, instancesManager, volumesManager, buildersManager, networkManager, devicesManager, ingressManager, buildsManager, imagepushManager, snapshottransferManager, resourcesManager, controller, autostandbyController, vm_metricsManager)
 	mainApplication := &application{
 		Ctx:                    context,
 		Logger:                 logger,
@@ -107,6 +109,7 @@ func initializeApp(cfg *config.Config) (*application, func(), error) {
 		BuilderManager:         buildersManager,
 		IngressManager:         ingressManager,
 		BuildManager:           buildsManager,
+		SnapshotTransfer:       snapshottransferManager,
 		PushManager:            imagepushManager,
 		ResourceManager:        resourcesManager,
 		GuestMemoryController:  controller,
@@ -137,6 +140,7 @@ type application struct {
 	BuilderManager         builders.Manager
 	IngressManager         ingress.Manager
 	BuildManager           builds.Manager
+	SnapshotTransfer       snapshottransfer.Manager
 	PushManager            imagepush.Manager
 	ResourceManager        *resources.Manager
 	GuestMemoryController  guestmemory.Controller

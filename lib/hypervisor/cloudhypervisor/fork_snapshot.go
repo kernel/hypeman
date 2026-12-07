@@ -22,15 +22,25 @@ func rewriteSnapshotConfigForFork(configPath string, req hypervisor.ForkPrepareR
 	}
 
 	if req.SourceDataDir != "" && req.TargetDataDir != "" && req.SourceDataDir != req.TargetDataDir {
+		sourceRoot := hypervisor.SnapshotDataRootDir(req.SourceDataDir)
+		targetRoot := hypervisor.SnapshotDataRootDir(req.TargetDataDir)
 		configAny := rewriteStringValues(config, func(s string) string {
 			if s == req.SourceDataDir || strings.HasPrefix(s, req.SourceDataDir+"/") {
 				return req.TargetDataDir + strings.TrimPrefix(s, req.SourceDataDir)
+			}
+			if sourceRoot != "" && targetRoot != "" && (s == sourceRoot || strings.HasPrefix(s, sourceRoot+"/")) {
+				return targetRoot + strings.TrimPrefix(s, sourceRoot)
 			}
 			return s
 		})
 		config = configAny.(map[string]any)
 	}
 
+	if req.TargetInitrdPath != "" {
+		if payload, ok := config["payload"].(map[string]any); ok && payload["initramfs"] != nil {
+			payload["initramfs"] = req.TargetInitrdPath
+		}
+	}
 	updateVsockConfig(config, req.VsockCID, req.VsockSocket)
 	if req.SerialLogPath != "" {
 		updateSerialConfig(config, req.SerialLogPath)

@@ -680,6 +680,10 @@ func run() error {
 	}
 
 	logger.Info("hypeman initialization complete", "duration", time.Since(startupStarted))
+	if err := app.SnapshotTransfer.Start(gctx); err != nil {
+		logger.Error("failed to start snapshot transfer manager", "error", err)
+		return err
+	}
 
 	// Run the server
 	grp.Go(func() error {
