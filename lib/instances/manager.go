@@ -28,7 +28,7 @@ import (
 )
 
 type Manager interface {
-	StandbyMover
+	StandbyCopies
 	ListInstances(ctx context.Context, filter *ListInstancesFilter) ([]Instance, error)
 	ListSnapshots(ctx context.Context, filter *ListSnapshotsFilter) ([]Snapshot, error)
 	GetSnapshot(ctx context.Context, snapshotID string) (*Snapshot, error)
@@ -620,6 +620,19 @@ func (m *manager) RestoreInstance(ctx context.Context, id string) (*Instance, er
 	current, err := m.currentInstanceWithoutHydration(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if current.State == StatePaused || current.State == StateRunning || current.State == StateInitializing {
+		meta, err := m.loadMetadata(id)
+		if err != nil {
+			return nil, err
+		}
+		if meta.PreparedStandbyCopy {
+			inst, err := m.resumeStandbyCopy(ctx, meta, current.State)
+			if err == nil {
+				m.notifyLifecycleEvent(ctx, LifecycleEventRestore, inst)
+			}
+			return inst, err
+		}
 	}
 	if current.State == StateRunning || current.State == StateInitializing {
 		// A running macOS guest has consumed its checkpoint. One still on disk means an

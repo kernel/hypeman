@@ -10,52 +10,56 @@ import (
 	"github.com/kernel/hypeman/lib/snapshottransfer"
 )
 
-func (s *ApiService) StartStandbyMove(ctx context.Context, req oapi.StartStandbyMoveRequestObject) (oapi.StartStandbyMoveResponseObject, error) {
-	if req.Body == nil {
-		return oapi.StartStandbyMove400JSONResponse{Code: "invalid_request", Message: "request body is required"}, nil
-	}
-	job, err := s.SnapshotTransfer.StartStandbyMove(ctx, req.Id, snapshottransfer.StartTransferRequest{
-		DestinationURL: req.Body.DestinationUrl,
-	}, req.Params.XHypemanDestinationToken)
+func (s *ApiService) ExportStandbyCopy(ctx context.Context, req oapi.ExportStandbyCopyRequestObject) (oapi.ExportStandbyCopyResponseObject, error) {
+	copy, err := s.InstanceManager.ExportStandbyCopy(ctx, req.Id)
 	switch {
 	case err == nil:
-		return oapi.StartStandbyMove202JSONResponse(toOAPISnapshotTransfer(*job)), nil
-	case errors.Is(err, snapshottransfer.ErrInvalidRequest), errors.Is(err, instances.ErrInvalidRequest):
-		return oapi.StartStandbyMove400JSONResponse{Code: "invalid_request", Message: err.Error()}, nil
+		return oapi.ExportStandbyCopy201JSONResponse(toOAPIStandbyCopy(*copy)), nil
 	case errors.Is(err, instances.ErrNotFound):
-		return oapi.StartStandbyMove404JSONResponse{Code: "not_found", Message: "instance not found"}, nil
-	case errors.Is(err, snapshottransfer.ErrConflict), errors.Is(err, instances.ErrInvalidState), errors.Is(err, instances.ErrNotSupported):
-		return oapi.StartStandbyMove409JSONResponse{Code: "conflict", Message: err.Error()}, nil
+		return oapi.ExportStandbyCopy404JSONResponse{Code: "not_found", Message: "instance not found"}, nil
+	case errors.Is(err, instances.ErrInvalidState), errors.Is(err, instances.ErrNotSupported):
+		return oapi.ExportStandbyCopy409JSONResponse{Code: "conflict", Message: err.Error()}, nil
 	default:
-		logger.FromContext(ctx).ErrorContext(ctx, "start standby move failed", "instance_id", req.Id, "error", err)
-		return oapi.StartStandbyMove500JSONResponse{Code: "internal_error", Message: "failed to start standby move"}, nil
+		logger.FromContext(ctx).ErrorContext(ctx, "export standby copy failed", "instance_id", req.Id, "error", err)
+		return oapi.ExportStandbyCopy500JSONResponse{Code: "internal_error", Message: "failed to export standby copy"}, nil
 	}
 }
 
-func (s *ApiService) GetStandbyMove(ctx context.Context, req oapi.GetStandbyMoveRequestObject) (oapi.GetStandbyMoveResponseObject, error) {
-	job, err := s.SnapshotTransfer.GetStandbyMove(ctx, req.Id, req.MoveId)
+func (s *ApiService) DeleteStandbyCopy(ctx context.Context, req oapi.DeleteStandbyCopyRequestObject) (oapi.DeleteStandbyCopyResponseObject, error) {
+	err := s.InstanceManager.DeleteStandbyCopy(ctx, req.Id, instances.StandbyCopy{
+		InstanceID: req.Id,
+		Generation: req.Params.Generation,
+		Host:       req.Params.Host,
+		IP:         req.Params.Ip,
+	})
 	switch {
 	case err == nil:
-		return oapi.GetStandbyMove200JSONResponse(toOAPISnapshotTransfer(*job)), nil
-	case errors.Is(err, snapshottransfer.ErrTransferNotFound):
-		return oapi.GetStandbyMove404JSONResponse{Code: "not_found", Message: "standby move not found"}, nil
+		return oapi.DeleteStandbyCopy204Response{}, nil
+	case errors.Is(err, instances.ErrInvalidRequest):
+		return oapi.DeleteStandbyCopy400JSONResponse{Code: "invalid_request", Message: err.Error()}, nil
+	case errors.Is(err, instances.ErrInvalidState), errors.Is(err, instances.ErrSnapshotNotFound):
+		return oapi.DeleteStandbyCopy409JSONResponse{Code: "conflict", Message: err.Error()}, nil
 	default:
-		logger.FromContext(ctx).ErrorContext(ctx, "get standby move failed", "move_id", req.MoveId, "error", err)
-		return oapi.GetStandbyMove500JSONResponse{Code: "internal_error", Message: "failed to get standby move"}, nil
+		logger.FromContext(ctx).ErrorContext(ctx, "delete standby copy failed", "instance_id", req.Id, "error", err)
+		return oapi.DeleteStandbyCopy500JSONResponse{Code: "internal_error", Message: "failed to delete standby copy"}, nil
 	}
 }
 
-func (s *ApiService) RestoreImportedStandby(ctx context.Context, req oapi.RestoreImportedStandbyRequestObject) (oapi.RestoreImportedStandbyResponseObject, error) {
-	inst, err := s.SnapshotTransfer.RestoreImportedStandby(ctx, req.SessionId)
+func (s *ApiService) PrepareImportedStandby(ctx context.Context, req oapi.PrepareImportedStandbyRequestObject) (oapi.PrepareImportedStandbyResponseObject, error) {
+	session, err := s.SnapshotTransfer.PrepareImportedStandby(ctx, req.SessionId)
 	switch {
 	case err == nil:
-		return oapi.RestoreImportedStandby200JSONResponse(instanceToOAPI(*inst)), nil
-	case errors.Is(err, snapshottransfer.ErrSessionNotFound), errors.Is(err, instances.ErrSnapshotNotFound):
-		return oapi.RestoreImportedStandby404JSONResponse{Code: "not_found", Message: "import session or snapshot not found"}, nil
-	case errors.Is(err, snapshottransfer.ErrConflict), errors.Is(err, instances.ErrInvalidRequest), errors.Is(err, instances.ErrInvalidState), errors.Is(err, instances.ErrNotSupported), errors.Is(err, instances.ErrAlreadyExists):
-		return oapi.RestoreImportedStandby409JSONResponse{Code: "conflict", Message: err.Error()}, nil
+		return oapi.PrepareImportedStandby202JSONResponse(toOAPISnapshotImportSession(*session)), nil
+	case errors.Is(err, snapshottransfer.ErrSessionNotFound):
+		return oapi.PrepareImportedStandby404JSONResponse{Code: "not_found", Message: "import session not found"}, nil
+	case errors.Is(err, snapshottransfer.ErrConflict):
+		return oapi.PrepareImportedStandby409JSONResponse{Code: "conflict", Message: err.Error()}, nil
 	default:
-		logger.FromContext(ctx).ErrorContext(ctx, "restore imported standby failed", "session_id", req.SessionId, "error", err)
-		return oapi.RestoreImportedStandby500JSONResponse{Code: "internal_error", Message: "failed to restore imported standby"}, nil
+		logger.FromContext(ctx).ErrorContext(ctx, "queue paused import failed", "session_id", req.SessionId, "error", err)
+		return oapi.PrepareImportedStandby500JSONResponse{Code: "internal_error", Message: "failed to queue paused import"}, nil
 	}
+}
+
+func toOAPIStandbyCopy(copy instances.StandbyCopy) oapi.StandbyCopy {
+	return oapi.StandbyCopy{InstanceId: copy.InstanceID, Generation: copy.Generation, Host: copy.Host, Ip: copy.IP}
 }

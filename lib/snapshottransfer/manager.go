@@ -38,15 +38,13 @@ type Manager interface {
 	ListTransfers(ctx context.Context) ([]TransferJob, error)
 	GetTransfer(ctx context.Context, transferID string) (*TransferJob, error)
 	CancelTransfer(ctx context.Context, transferID string) error
-	StartStandbyMove(context.Context, string, StartTransferRequest, string) (*TransferJob, error)
-	GetStandbyMove(context.Context, string, string) (*TransferJob, error)
-	RestoreImportedStandby(context.Context, string) (*instances.Instance, error)
+	PrepareImportedStandby(context.Context, string) (*ImportSession, error)
 
 	PreflightImport(ctx context.Context, req PreflightRequest) error
 	CreateImportSession(ctx context.Context, req CreateSessionRequest) (*ImportSession, error)
 	GetImportSession(ctx context.Context, sessionID string) (*ImportSession, error)
 	UploadImportChunk(ctx context.Context, sessionID string, chunkIndex int, body io.Reader) error
-	CompleteImportSession(ctx context.Context, sessionID string) (*snapshotstore.Snapshot, error)
+	CompleteImportSession(ctx context.Context, sessionID string) (*ImportSession, error)
 	CancelImportSession(ctx context.Context, sessionID string) error
 }
 
@@ -56,25 +54,25 @@ type manager struct {
 	httpClient    *http.Client
 	maxConcurrent int
 	chunkSize     int64
-	instances     instances.StandbyMover
-	moveMu        sync.Mutex
+	instances     instances.StandbyCopies
 
 	mu          sync.Mutex
 	started     bool
 	queue       chan string
+	importQueue chan string
 	cancelFuncs map[string]context.CancelFunc
 	workerCtx   context.Context
 	workerStop  context.CancelFunc
 }
 
-func NewManager(p *paths.Paths, maxConcurrent int, mover instances.StandbyMover) Manager {
+func NewManager(p *paths.Paths, maxConcurrent int, copies instances.StandbyCopies) Manager {
 	if maxConcurrent < 1 {
 		maxConcurrent = 2
 	}
 	return &manager{
 		paths:     p,
 		store:     NewStore(p),
-		instances: mover,
+		instances: copies,
 		httpClient: &http.Client{
 			Timeout:       30 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -95,9 +93,11 @@ func (m *manager) Start(ctx context.Context) error {
 	m.workerCtx = workerCtx
 	m.workerStop = cancel
 	m.queue = make(chan string, 128)
+	m.importQueue = make(chan string, 128)
 	m.started = true
 	for i := 0; i < m.maxConcurrent; i++ {
 		go m.worker(workerCtx)
+		go m.importWorker(workerCtx)
 	}
 	m.mu.Unlock()
 
@@ -114,6 +114,15 @@ func (m *manager) Start(ctx context.Context) error {
 		rec.Error = ""
 		_ = m.store.SaveTransfer(&rec)
 		m.enqueue(rec.ID)
+	}
+	sessions, err := m.store.ListSessions()
+	if err != nil {
+		return err
+	}
+	for _, session := range sessions {
+		if importInProgress(session.Status) {
+			enqueueJob(workerCtx, m.importQueue, session.ID)
+		}
 	}
 	return nil
 }
@@ -138,6 +147,7 @@ func (m *manager) worker(ctx context.Context) {
 				now := time.Now()
 				rec.Status = StatusFailed
 				rec.Error = err.Error()
+				rec.DestinationToken = ""
 				rec.CompletedAt = &now
 				_ = m.store.SaveTransfer(rec)
 				logger.FromContext(ctx).ErrorContext(ctx, "snapshot transfer failed", "transfer_id", id, "error", err)
@@ -152,10 +162,20 @@ func (m *manager) enqueue(id string) {
 	if !m.started {
 		return
 	}
+	enqueueJob(m.workerCtx, m.queue, id)
+}
+
+func enqueueJob(ctx context.Context, queue chan<- string, id string) {
 	select {
-	case m.queue <- id:
+	case queue <- id:
+	case <-ctx.Done():
 	default:
-		go func() { m.queue <- id }()
+		go func() {
+			select {
+			case queue <- id:
+			case <-ctx.Done():
+			}
+		}()
 	}
 }
 
@@ -170,10 +190,6 @@ func (m *manager) processTransfer(ctx context.Context, transferID string) error 
 	if err := ValidateDestination(rec.DestinationURL, rec.DestinationToken); err != nil {
 		return err
 	}
-	if rec.DestinationStandby {
-		return m.finishTransfer(ctx, rec)
-	}
-
 	now := time.Now()
 	rec.Status = StatusRunning
 	if rec.StartedAt == nil {
@@ -247,11 +263,11 @@ func (m *manager) processTransfer(ctx context.Context, transferID string) error 
 		}
 	}
 
-	if err := m.completeDestinationSession(tctx, rec); err != nil {
-		return err
-	}
-
-	return m.finishTransfer(tctx, rec)
+	now = time.Now()
+	rec.Status = StatusCompleted
+	rec.CompletedAt = &now
+	rec.DestinationToken = ""
+	return m.store.SaveTransfer(rec)
 }
 
 func (m *manager) ensureTransferManifest(rec *TransferRecord, guestDir string) (Manifest, []extentRef, error) {
@@ -331,25 +347,6 @@ func (m *manager) uploadDestinationChunk(ctx context.Context, rec *TransferRecor
 	return nil
 }
 
-func (m *manager) completeDestinationSession(ctx context.Context, rec *TransferRecord) error {
-	url := strings.TrimRight(rec.DestinationURL, "/") + "/snapshot-import-sessions/" + rec.DestinationSessionID + "/complete"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+rec.DestinationToken)
-	resp, err := m.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("complete destination session failed: status=%d body=%s", resp.StatusCode, string(body))
-	}
-	return nil
-}
-
 func (m *manager) getRemoteSession(ctx context.Context, rec *TransferRecord, sessionID string) (*ImportSession, error) {
 	url := strings.TrimRight(rec.DestinationURL, "/") + "/snapshot-import-sessions/" + sessionID
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -388,10 +385,6 @@ func (m *manager) StartTransfer(ctx context.Context, snapshotID string, req Star
 	if err := ValidateDestination(req.DestinationURL, destinationToken); err != nil {
 		return nil, err
 	}
-	return m.startTransfer(ctx, snapshotID, req, destinationToken, "")
-}
-
-func (m *manager) startTransfer(ctx context.Context, snapshotID string, req StartTransferRequest, destinationToken, moveInstanceID string) (*TransferJob, error) {
 	record, _, err := m.loadSnapshotRecord(snapshotID)
 	if err != nil {
 		return nil, err
@@ -407,7 +400,6 @@ func (m *manager) startTransfer(ctx context.Context, snapshotID string, req Star
 		Snapshot:         desc,
 		DestinationURL:   strings.TrimRight(req.DestinationURL, "/"),
 		DestinationToken: destinationToken,
-		MoveInstanceID:   moveInstanceID,
 		Status:           StatusQueued,
 		CreatedAt:        now,
 	}
@@ -479,9 +471,6 @@ func (m *manager) CancelTransfer(ctx context.Context, transferID string) error {
 	rec, err := m.store.LoadTransfer(transferID)
 	if err != nil {
 		return err
-	}
-	if rec.MoveInstanceID != "" {
-		return ErrTransferNotFound
 	}
 	if isTransferTerminal(rec.Status) {
 		return nil
@@ -659,16 +648,6 @@ func (m *manager) checkConflicts(desc SnapshotDescriptor) error {
 		}
 		return err
 	}
-	sessions, err := m.store.ListSessions()
-	if err != nil {
-		return err
-	}
-	for i := range sessions {
-		s := sessions[i]
-		if s.SourceSnapshotID == desc.SourceSnapshotID && s.Status != SessionStatusCancelled && s.Status != SessionStatusCompleted {
-			return fmt.Errorf("%w: active import session exists for source snapshot %s", ErrConflict, desc.SourceSnapshotID)
-		}
-	}
 	return nil
 }
 
@@ -780,11 +759,19 @@ func (m *manager) CreateImportSession(ctx context.Context, req CreateSessionRequ
 		if s.SourceSnapshotID != req.Snapshot.SourceSnapshotID {
 			continue
 		}
-		if s.Status == SessionStatusCreated || s.Status == SessionStatusReceiving {
-			sess := toImportSession(&s)
-			return &sess, nil
+		oldManifest, err := json.Marshal(s.Manifest)
+		if err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("%w: previous session for source snapshot is terminal", ErrConflict)
+		newManifest, err := json.Marshal(req.Manifest)
+		if err != nil {
+			return nil, err
+		}
+		if s.Status == SessionStatusCancelled || !bytes.Equal(oldManifest, newManifest) {
+			return nil, fmt.Errorf("%w: previous session for source snapshot cannot be resumed", ErrConflict)
+		}
+		sess := toImportSession(&s)
+		return &sess, nil
 	}
 
 	now := time.Now()
@@ -825,9 +812,9 @@ func (m *manager) UploadImportChunk(ctx context.Context, sessionID string, chunk
 		m.mu.Unlock()
 		return err
 	}
-	if rec.Status == SessionStatusCancelled || rec.Status == SessionStatusCompleted {
+	if !importReceivesChunks(rec.Status) {
 		m.mu.Unlock()
-		return fmt.Errorf("%w: session is in terminal state", ErrConflict)
+		return fmt.Errorf("%w: session is not receiving chunks", ErrConflict)
 	}
 	if chunkIndex < 0 || chunkIndex >= len(rec.Manifest.Chunks) {
 		m.mu.Unlock()
@@ -856,14 +843,6 @@ func (m *manager) UploadImportChunk(ctx context.Context, sessionID string, chunk
 	if hex.EncodeToString(sum[:]) != chunk.SHA256 {
 		return fmt.Errorf("%w: chunk %d checksum mismatch", ErrInvalidRequest, chunkIndex)
 	}
-	chunkPath := m.paths.SnapshotImportSessionChunk(sessionID, chunkIndex)
-	if err := os.MkdirAll(filepath.Dir(chunkPath), 0700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(chunkPath, data, 0600); err != nil {
-		return err
-	}
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -871,8 +850,8 @@ func (m *manager) UploadImportChunk(ctx context.Context, sessionID string, chunk
 	if err != nil {
 		return err
 	}
-	if rec.Status == SessionStatusCancelled || rec.Status == SessionStatusCompleted {
-		return fmt.Errorf("%w: session is in terminal state", ErrConflict)
+	if !importReceivesChunks(rec.Status) {
+		return fmt.Errorf("%w: session is not receiving chunks", ErrConflict)
 	}
 	if rec.CommittedChunks[chunkIndex] {
 		return nil
@@ -881,48 +860,13 @@ func (m *manager) UploadImportChunk(ctx context.Context, sessionID string, chunk
 		return fmt.Errorf("%w: out-of-order chunk commit rejected for index %d", ErrConflict, chunkIndex)
 	}
 
+	if err := os.WriteFile(m.paths.SnapshotImportSessionChunk(sessionID, chunkIndex), data, 0600); err != nil {
+		return err
+	}
 	rec.CommittedChunks[chunkIndex] = true
 	rec.Status = SessionStatusReceiving
 	rec.UpdatedAt = time.Now()
 	return m.store.SaveSession(rec)
-}
-
-func (m *manager) CompleteImportSession(ctx context.Context, sessionID string) (*snapshotstore.Snapshot, error) {
-	_ = ctx
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	rec, err := m.store.LoadSession(sessionID)
-	if err != nil {
-		return nil, err
-	}
-	if rec.Status == SessionStatusCancelled {
-		return nil, fmt.Errorf("%w: session cancelled", ErrConflict)
-	}
-	if rec.Status == SessionStatusCompleted && rec.ImportedSnapshotID != "" {
-		store := snapshotstore.NewStore(m.paths)
-		snap, err := store.Get(rec.ImportedSnapshotID)
-		if err == nil {
-			return snap, nil
-		}
-	}
-	for _, ch := range rec.Manifest.Chunks {
-		if !rec.CommittedChunks[ch.Index] {
-			return nil, fmt.Errorf("%w: missing chunk %d", ErrConflict, ch.Index)
-		}
-	}
-
-	snap, err := m.materializeSnapshot(rec)
-	if err != nil {
-		return nil, err
-	}
-	rec.Status = SessionStatusCompleted
-	rec.ImportedSnapshotID = snap.Id
-	rec.UpdatedAt = time.Now()
-	if err := m.store.SaveSession(rec); err != nil {
-		return nil, err
-	}
-	return snap, nil
 }
 
 func (m *manager) CancelImportSession(ctx context.Context, sessionID string) error {
@@ -934,8 +878,8 @@ func (m *manager) CancelImportSession(ctx context.Context, sessionID string) err
 	if err != nil {
 		return err
 	}
-	if rec.Status == SessionStatusCompleted {
-		return fmt.Errorf("%w: cannot cancel completed session", ErrConflict)
+	if importInProgress(rec.Status) || rec.ImportedSnapshotID != "" {
+		return fmt.Errorf("%w: cannot cancel an active import or a materialized snapshot", ErrConflict)
 	}
 	rec.Status = SessionStatusCancelled
 	rec.UpdatedAt = time.Now()
@@ -945,8 +889,17 @@ func (m *manager) CancelImportSession(ctx context.Context, sessionID string) err
 	return m.store.SaveSession(rec)
 }
 
-func (m *manager) materializeSnapshot(session *ImportSessionRecord) (_ *snapshotstore.Snapshot, err error) {
+func (m *manager) materializeSnapshot(ctx context.Context, session *ImportSessionRecord) (_ *snapshotstore.Snapshot, err error) {
 	store := snapshotstore.NewStore(m.paths)
+	snapshotID := session.ID
+	if session.ImportedSnapshotID != "" {
+		return store.Get(session.ImportedSnapshotID)
+	}
+	if snap, err := store.Get(snapshotID); err == nil {
+		return snap, nil
+	} else if !errors.Is(err, snapshotstore.ErrNotFound) {
+		return nil, err
+	}
 
 	if err := store.EnsureNameAvailable(session.Snapshot.SourceInstanceID, session.Snapshot.Name); err != nil {
 		if errors.Is(err, snapshotstore.ErrNameExists) {
@@ -955,8 +908,10 @@ func (m *manager) materializeSnapshot(session *ImportSessionRecord) (_ *snapshot
 		return nil, err
 	}
 
-	snapshotID := cuid2.Generate()
 	snapshotDir := m.paths.SnapshotDir(snapshotID)
+	if err := os.RemoveAll(snapshotDir); err != nil {
+		return nil, fmt.Errorf("remove incomplete snapshot: %w", err)
+	}
 	guestDir := m.paths.SnapshotGuestDir(snapshotID)
 	if err := os.MkdirAll(guestDir, 0755); err != nil {
 		return nil, fmt.Errorf("create imported snapshot guest dir: %w", err)
@@ -1033,7 +988,7 @@ func (m *manager) materializeSnapshot(session *ImportSessionRecord) (_ *snapshot
 				f.Close()
 				return nil, err
 			}
-			if err := m.copySessionDataToWriter(session, ex.DataOffset, ex.Length, f); err != nil {
+			if err := m.copySessionDataToWriter(ctx, session, ex.DataOffset, ex.Length, f); err != nil {
 				f.Close()
 				return nil, err
 			}
@@ -1079,18 +1034,28 @@ func (m *manager) materializeSnapshot(session *ImportSessionRecord) (_ *snapshot
 		},
 		StoredMetadata: storedMetadata,
 	}
-	if err := store.SaveRecord(record); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	metadata, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := writeRecord(m.paths.SnapshotMetadata(snapshotID), metadata); err != nil {
 		return nil, err
 	}
 	return &record.Snapshot, nil
 }
 
-func (m *manager) copySessionDataToWriter(session *ImportSessionRecord, dataOffset, length int64, w io.Writer) error {
+func (m *manager) copySessionDataToWriter(ctx context.Context, session *ImportSessionRecord, dataOffset, length int64, w io.Writer) error {
 	if length == 0 {
 		return nil
 	}
 	end := dataOffset + length
 	for _, ch := range session.Manifest.Chunks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		chunkStart := ch.Offset
 		chunkEnd := ch.Offset + ch.Size
 		if chunkEnd <= dataOffset || chunkStart >= end {

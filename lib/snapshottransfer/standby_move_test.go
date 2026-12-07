@@ -2,50 +2,70 @@ package snapshottransfer
 
 import (
 	"context"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
+	"encoding/json"
 	"testing"
+	"time"
 
+	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/instances"
 	"github.com/kernel/hypeman/lib/paths"
+	snapshotstore "github.com/kernel/hypeman/lib/snapshot"
+	"github.com/stretchr/testify/require"
 )
 
-func TestStandbyMoveRetainsSourceWithoutDestinationStandby(t *testing.T) {
-	for _, response := range []string{
-		`{"id":"instance-1","state":"Running"}`,
-		`{"id":"other-instance","state":"Standby"}`,
-	} {
-		t.Run(response, func(t *testing.T) {
-			destination := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = fmt.Fprint(w, response)
-			}))
-			defer destination.Close()
-			source := &standbyMoveSource{}
-			mgr := NewManager(paths.New(t.TempDir()), 1, source).(*manager)
-			mgr.httpClient = destination.Client()
-			err := mgr.finishTransfer(context.Background(), &TransferRecord{
-				MoveInstanceID:       "instance-1",
-				DestinationURL:       destination.URL,
-				DestinationSessionID: "session-1",
-			})
-			if err == nil || source.committed {
-				t.Fatalf("expected a failed move with source intact: committed=%t, err=%v", source.committed, err)
-			}
-		})
+func TestPrepareStandbyImportSurvivesRestart(t *testing.T) {
+	p := paths.New(t.TempDir())
+	worker := &blockingStandbyImport{started: make(chan struct{}), release: make(chan struct{})}
+	mgr := NewManager(p, 1, worker).(*manager)
+	// Seed a committed import job as if the daemon stopped after returning 202.
+	require.NoError(t, mgr.store.SaveSession(&ImportSessionRecord{
+		ID:               "import-1",
+		SourceSnapshotID: "source-snapshot",
+		Snapshot: SnapshotDescriptor{
+			SourceSnapshotID: "source-snapshot",
+			SourceInstanceID: "instance-1",
+			Kind:             snapshotstore.SnapshotKindStandby,
+			SourceHypervisor: hypervisor.TypeFirecracker,
+		},
+		StoredMetadata: json.RawMessage(`{"ExpiresAt":"2030-01-01T00:00:00Z"}`),
+		Status:         SessionStatusPreparing,
+	}))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, mgr.Start(ctx))
+	select {
+	case <-worker.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("restore worker did not run")
 	}
+	session, err := mgr.PrepareImportedStandby(ctx, "import-1")
+	require.NoError(t, err)
+	require.Equal(t, SessionStatusPreparing, session.Status)
+	require.Nil(t, session.PreparedCopy)
+	close(worker.release)
+
+	require.Eventually(t, func() bool {
+		session, err = mgr.GetImportSession(ctx, "import-1")
+		return err == nil && session.Status == SessionStatusPrepared
+	}, 5*time.Second, 20*time.Millisecond)
+	require.Equal(t, "instance-1", session.PreparedCopy.InstanceID)
+	require.Equal(t, "172.29.79.2", session.PreparedCopy.IP)
+	record, err := snapshotstore.NewStore(p).LoadRecord(*session.ImportedSnapshotID)
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(record.StoredMetadata))
 }
 
-type standbyMoveSource struct {
-	instances.StandbyMover
-	committed bool
+type blockingStandbyImport struct {
+	instances.StandbyCopies
+	started, release chan struct{}
 }
 
-func (s *standbyMoveSource) CommitStandbyMove(context.Context, string, string) error {
-	s.committed = true
-	return nil
-}
-
-func (s *standbyMoveSource) DeleteSnapshot(context.Context, string) error {
-	return nil
+func (w *blockingStandbyImport) ImportStandbyCopy(ctx context.Context, snapshotID string) (*instances.StandbyCopy, error) {
+	close(w.started)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-w.release:
+		return &instances.StandbyCopy{InstanceID: "instance-1", Generation: snapshotID, Host: "destination", IP: "172.29.79.2"}, nil
+	}
 }

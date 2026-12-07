@@ -20,12 +20,11 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// RestoreInstance restores an instance from standby.
-// Multi-hop orchestration: Standby → Paused → Running.
-func (m *manager) restoreInstance(
-	ctx context.Context,
-	id string,
-) (_ *Instance, retErr error) {
+func (m *manager) restoreInstance(ctx context.Context, id string) (*Instance, error) {
+	return m.restoreStandby(ctx, id, false)
+}
+
+func (m *manager) restoreStandby(ctx context.Context, id string, pauseOnly bool) (_ *Instance, retErr error) {
 	start := time.Now()
 	log := logger.FromContext(ctx)
 	log.InfoContext(ctx, "restoring instance from standby", "instance_id", id)
@@ -53,6 +52,9 @@ func (m *manager) restoreInstance(
 
 	inst := m.toInstance(ctx, meta)
 	stored := &meta.StoredMetadata
+	if meta.PreparedStandbyCopy != pauseOnly {
+		return nil, fmt.Errorf("%w: standby import must be prepared before it can be resumed", ErrInvalidState)
+	}
 	ctx = enrichInstancesTrace(ctx, attribute.String("hypervisor", string(stored.HypervisorType)))
 	log.DebugContext(ctx, "loaded instance", "instance_id", id, "state", inst.State, "has_snapshot", inst.HasSnapshot)
 
@@ -297,6 +299,13 @@ func (m *manager) restoreInstance(
 	}
 	defer releaseRestoreSlotOnce()
 
+	if pauseOnly {
+		if err := m.saveMetadata(meta); err != nil {
+			releaseNetwork()
+			return nil, fmt.Errorf("save prepared network identity: %w", err)
+		}
+	}
+
 	// 5. Transition: Standby → Paused (start hypervisor + restore)
 	restoreCtx, restoreSpanEnd := m.startLifecycleStep(ctx, "restore_from_snapshot",
 		attribute.String("instance_id", id),
@@ -334,6 +343,26 @@ func (m *manager) restoreInstance(
 			hv.Shutdown(ctx)
 			return nil, err
 		}
+	}
+
+	if pauseOnly {
+		info, err := hv.GetVMInfo(ctx)
+		if err == nil && info.State != hypervisor.StatePaused {
+			err = fmt.Errorf("%w: imported VM is %s, expected paused", ErrInvalidState, info.State)
+		}
+		if err == nil {
+			err = m.saveMetadata(meta)
+		}
+		if err != nil {
+			if killErr := m.killHypervisor(context.WithoutCancel(ctx), &Instance{StoredMetadata: *stored}); killErr != nil {
+				return nil, errors.Join(err, killErr)
+			}
+			releaseNetwork()
+			return nil, fmt.Errorf("validate paused import: %w", err)
+		}
+		m.storeCachedHypervisorState(id, hypervisor.StatePaused)
+		inst := m.toInstanceWithoutHydration(ctx, meta)
+		return &inst, nil
 	}
 
 	// 6. Transition: Paused → Running (resume)
@@ -383,17 +412,7 @@ func (m *manager) restoreInstance(
 	}
 	releaseRestoreSlotOnce()
 
-	// 8. Delete snapshot after successful restore unless the hypervisor is keeping it
-	// as the base for the next standby snapshot.
-	if m.supportsSnapshotBaseReuse(stored.HypervisorType) {
-		retainedBaseDir := m.paths.InstanceSnapshotBase(id)
-		if err := restoreRetainedSnapshotBase(snapshotDir, retainedBaseDir); err != nil {
-			log.WarnContext(ctx, "failed to retain snapshot base after restore", "instance_id", id, "error", err)
-		}
-	} else if stored.MacOS == nil {
-		log.InfoContext(ctx, "deleting snapshot after successful restore", "instance_id", id)
-		os.RemoveAll(snapshotDir) // Best effort, ignore errors
-	}
+	m.finishRestoreSnapshot(ctx, stored, snapshotDir)
 
 	// 9. Persist runtime metadata updates without resetting StartedAt.
 	// Restore resumes an existing boot; preserving StartedAt keeps marker
@@ -423,6 +442,18 @@ func (m *manager) restoreInstance(
 	}
 	log.InfoContext(ctx, "instance restored successfully", "instance_id", id, "state", finalInst.State)
 	return &finalInst, nil
+}
+
+func (m *manager) finishRestoreSnapshot(ctx context.Context, stored *StoredMetadata, snapshotDir string) {
+	log := logger.FromContext(ctx)
+	if m.supportsSnapshotBaseReuse(stored.HypervisorType) {
+		if err := restoreRetainedSnapshotBase(snapshotDir, m.paths.InstanceSnapshotBase(stored.Id)); err != nil {
+			log.WarnContext(ctx, "failed to retain snapshot base after restore", "instance_id", stored.Id, "error", err)
+		}
+	} else if stored.MacOS == nil {
+		log.InfoContext(ctx, "deleting snapshot after successful restore", "instance_id", stored.Id)
+		_ = os.RemoveAll(snapshotDir)
+	}
 }
 
 func (m *manager) restoreCompressionConfigForMetrics(stored *StoredMetadata, snapshotDir string) *snapshotstore.SnapshotCompressionConfig {

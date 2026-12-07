@@ -49,6 +49,11 @@ func TestStartSnapshotTransferRejectsHTTP(t *testing.T) {
 
 func TestSnapshotImportSessionEndpoints(t *testing.T) {
 	svc := newTestService(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := svc.SnapshotTransfer.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	chunk0 := []byte("aaaa")
 	chunk1 := []byte("bbbb")
@@ -125,8 +130,8 @@ func TestSnapshotImportSessionEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompleteSnapshotImportSession returned error: %v", err)
 	}
-	if _, ok := completeResp.(oapi.CompleteSnapshotImportSession201JSONResponse); !ok {
-		t.Fatalf("expected 201 complete response, got %T", completeResp)
+	if _, ok := completeResp.(oapi.CompleteSnapshotImportSession202JSONResponse); !ok {
+		t.Fatalf("expected 202 complete response, got %T", completeResp)
 	}
 }
 

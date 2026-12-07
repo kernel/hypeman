@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
+	"github.com/kernel/hypeman/lib/instances"
 	snapshotstore "github.com/kernel/hypeman/lib/snapshot"
 	"github.com/kernel/hypeman/lib/tags"
 )
@@ -18,10 +19,14 @@ const (
 )
 
 const (
-	SessionStatusCreated   = "created"
-	SessionStatusReceiving = "receiving"
-	SessionStatusCompleted = "completed"
-	SessionStatusCancelled = "cancelled"
+	SessionStatusCreated    = "created"
+	SessionStatusReceiving  = "receiving"
+	SessionStatusFinalizing = "finalizing"
+	SessionStatusCompleted  = "completed"
+	SessionStatusPreparing  = "preparing"
+	SessionStatusPrepared   = "prepared"
+	SessionStatusFailed     = "failed"
+	SessionStatusCancelled  = "cancelled"
 )
 
 const (
@@ -98,8 +103,6 @@ type TransferRecord struct {
 	DestinationURL       string             `json:"destination_url"`
 	DestinationToken     string             `json:"destination_token"`
 	DestinationSessionID string             `json:"destination_session_id,omitempty"`
-	MoveInstanceID       string             `json:"move_instance_id,omitempty"`
-	DestinationStandby   bool               `json:"destination_standby,omitempty"`
 	Status               string             `json:"status"`
 	Error                string             `json:"error,omitempty"`
 	CreatedAt            time.Time          `json:"created_at"`
@@ -148,29 +151,33 @@ type CreateSessionRequest struct {
 
 // ImportSessionRecord is destination-side persisted import session state.
 type ImportSessionRecord struct {
-	ID                 string             `json:"id"`
-	SourceSnapshotID   string             `json:"source_snapshot_id"`
-	Snapshot           SnapshotDescriptor `json:"snapshot"`
-	Manifest           Manifest           `json:"manifest"`
-	StoredMetadata     json.RawMessage    `json:"stored_metadata"`
-	CommittedChunks    map[int]bool       `json:"committed_chunks"`
-	Status             string             `json:"status"`
-	ImportedSnapshotID string             `json:"imported_snapshot_id,omitempty"`
-	CreatedAt          time.Time          `json:"created_at"`
-	UpdatedAt          time.Time          `json:"updated_at"`
+	ID                 string                 `json:"id"`
+	SourceSnapshotID   string                 `json:"source_snapshot_id"`
+	Snapshot           SnapshotDescriptor     `json:"snapshot"`
+	Manifest           Manifest               `json:"manifest"`
+	StoredMetadata     json.RawMessage        `json:"stored_metadata"`
+	CommittedChunks    map[int]bool           `json:"committed_chunks"`
+	Status             string                 `json:"status"`
+	ImportedSnapshotID string                 `json:"imported_snapshot_id,omitempty"`
+	PreparedCopy       *instances.StandbyCopy `json:"prepared_copy,omitempty"`
+	Error              string                 `json:"error,omitempty"`
+	CreatedAt          time.Time              `json:"created_at"`
+	UpdatedAt          time.Time              `json:"updated_at"`
 }
 
 // ImportSession is API representation of destination session.
 type ImportSession struct {
-	ID                 string    `json:"id"`
-	SourceSnapshotID   string    `json:"source_snapshot_id"`
-	Status             string    `json:"status"`
-	CommittedChunkIDs  []int     `json:"committed_chunk_ids"`
-	ChunksTotal        int       `json:"chunks_total"`
-	DataSize           int64     `json:"data_size"`
-	ImportedSnapshotID *string   `json:"imported_snapshot_id,omitempty"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	ID                 string                 `json:"id"`
+	SourceSnapshotID   string                 `json:"source_snapshot_id"`
+	Status             string                 `json:"status"`
+	CommittedChunkIDs  []int                  `json:"committed_chunk_ids"`
+	ChunksTotal        int                    `json:"chunks_total"`
+	DataSize           int64                  `json:"data_size"`
+	ImportedSnapshotID *string                `json:"imported_snapshot_id,omitempty"`
+	PreparedCopy       *instances.StandbyCopy `json:"prepared_copy,omitempty"`
+	Error              *string                `json:"error,omitempty"`
+	CreatedAt          time.Time              `json:"created_at"`
+	UpdatedAt          time.Time              `json:"updated_at"`
 }
 
 func toTransferJob(rec *TransferRecord) TransferJob {
@@ -211,6 +218,10 @@ func toImportSession(rec *ImportSessionRecord) ImportSession {
 		s := rec.ImportedSnapshotID
 		imported = &s
 	}
+	var importError *string
+	if rec.Error != "" {
+		importError = &rec.Error
+	}
 	return ImportSession{
 		ID:                 rec.ID,
 		SourceSnapshotID:   rec.SourceSnapshotID,
@@ -219,6 +230,8 @@ func toImportSession(rec *ImportSessionRecord) ImportSession {
 		ChunksTotal:        len(rec.Manifest.Chunks),
 		DataSize:           rec.Manifest.DataSize,
 		ImportedSnapshotID: imported,
+		PreparedCopy:       rec.PreparedCopy,
+		Error:              importError,
 		CreatedAt:          rec.CreatedAt,
 		UpdatedAt:          rec.UpdatedAt,
 	}

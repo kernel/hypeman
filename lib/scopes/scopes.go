@@ -276,8 +276,8 @@ var RouteScopes = map[string]Scope{
 	"DELETE /snapshots/{snapshotId}":                                SnapshotDelete,
 	"GET /snapshots/{snapshotId}":                                   SnapshotRead,
 	"POST /snapshots/{snapshotId}/fork":                             SnapshotWrite,
-	"POST /instances/{id}/standby-moves":                            InstanceDelete,
-	"GET /instances/{id}/standby-moves/{moveId}":                    InstanceRead,
+	"POST /instances/{id}/standby-copy":                             SnapshotWrite,
+	"DELETE /instances/{id}/standby-copy":                           InstanceDelete,
 	"POST /snapshots/{snapshotId}/transfers":                        SnapshotWrite,
 	"GET /snapshot-transfers":                                       SnapshotRead,
 	"GET /snapshot-transfers/{transferId}":                          SnapshotRead,
@@ -287,7 +287,7 @@ var RouteScopes = map[string]Scope{
 	"GET /snapshot-import-sessions/{sessionId}":                     SnapshotRead,
 	"PUT /snapshot-import-sessions/{sessionId}/chunks/{chunkIndex}": SnapshotWrite,
 	"POST /snapshot-import-sessions/{sessionId}/complete":           SnapshotWrite,
-	"POST /snapshot-import-sessions/{sessionId}/restore-standby":    InstanceWrite,
+	"POST /snapshot-import-sessions/{sessionId}/prepare-paused":     InstanceWrite,
 	"POST /snapshot-import-sessions/{sessionId}/cancel":             SnapshotWrite,
 
 	// Volumes

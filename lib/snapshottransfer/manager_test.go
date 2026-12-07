@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/kernel/hypeman/lib/paths"
 	snapshotstore "github.com/kernel/hypeman/lib/snapshot"
 	"github.com/nrednav/cuid2"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUploadImportChunkOrderAndIdempotency(t *testing.T) {
@@ -297,9 +299,9 @@ func TestCreateImportSessionRejectsUnsafeManifestPaths(t *testing.T) {
 	}
 }
 
-func TestCompleteImportSessionRejectsSymlinkTraversal(t *testing.T) {
+func TestMaterializeSnapshotRejectsSymlinkTraversal(t *testing.T) {
 	p := paths.New(t.TempDir())
-	mgr := NewManager(p, 1, nil)
+	mgr := NewManager(p, 1, nil).(*manager)
 
 	session, err := mgr.CreateImportSession(context.Background(), CreateSessionRequest{
 		Snapshot: SnapshotDescriptor{
@@ -327,7 +329,11 @@ func TestCompleteImportSessionRejectsSymlinkTraversal(t *testing.T) {
 		t.Fatalf("CreateImportSession: %v", err)
 	}
 
-	_, err = mgr.CompleteImportSession(context.Background(), session.ID)
+	rec, err := mgr.store.LoadSession(session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.materializeSnapshot(context.Background(), rec)
 	if !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("expected invalid request for symlink parent traversal, got %v", err)
 	}
@@ -341,9 +347,9 @@ func TestCompleteImportSessionRejectsSymlinkTraversal(t *testing.T) {
 	}
 }
 
-func TestCompleteImportSessionRejectsFileTargetSymlink(t *testing.T) {
+func TestMaterializeSnapshotRejectsFileTargetSymlink(t *testing.T) {
 	p := paths.New(t.TempDir())
-	mgr := NewManager(p, 1, nil)
+	mgr := NewManager(p, 1, nil).(*manager)
 
 	session, err := mgr.CreateImportSession(context.Background(), CreateSessionRequest{
 		Snapshot: SnapshotDescriptor{
@@ -370,7 +376,11 @@ func TestCompleteImportSessionRejectsFileTargetSymlink(t *testing.T) {
 		t.Fatalf("CreateImportSession: %v", err)
 	}
 
-	_, err = mgr.CompleteImportSession(context.Background(), session.ID)
+	rec, err := mgr.store.LoadSession(session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.materializeSnapshot(context.Background(), rec)
 	if !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("expected invalid request for symlink target write, got %v", err)
 	}
@@ -391,10 +401,18 @@ func TestTransferEndToEndStoppedSnapshot(t *testing.T) {
 	}
 
 	dstMgr := NewManager(dstPaths, 1, nil)
-	dstServer := newDestinationServer(t, dstMgr, "dst-token")
+	var firstChunkUploads atomic.Int32
+	var interrupted atomic.Bool
+	dstServer := newDestinationServer(t, dstMgr, "dst-token", func(index int) bool {
+		if index == 0 {
+			firstChunkUploads.Add(1)
+		}
+		return index == 1 && !interrupted.Swap(true)
+	})
 	defer dstServer.Close()
 
 	srcMgr := NewManager(srcPaths, 1, nil).(*manager)
+	srcMgr.chunkSize = 4
 	srcMgr.httpClient = dstServer.Client()
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	defer workerCancel()
@@ -402,17 +420,34 @@ func TestTransferEndToEndStoppedSnapshot(t *testing.T) {
 		t.Fatalf("start source manager: %v", err)
 	}
 
-	job, err := srcMgr.StartTransfer(context.Background(), sourceSnapshotID, StartTransferRequest{
-		DestinationURL: dstServer.URL,
-	}, "dst-token")
-	if err != nil {
-		t.Fatalf("StartTransfer: %v", err)
-	}
+	request := StartTransferRequest{DestinationURL: dstServer.URL}
+	job, err := srcMgr.StartTransfer(workerCtx, sourceSnapshotID, request, "dst-token")
+	require.NoError(t, err)
+	failed := waitForTransferTerminal(t, srcMgr, job.ID, 10*time.Second)
+	require.Equal(t, StatusFailed, failed.Status)
+	require.Equal(t, 1, failed.ChunksTransferred)
+	require.NotNil(t, failed.DestinationSessionID)
 
+	job, err = srcMgr.StartTransfer(workerCtx, sourceSnapshotID, request, "dst-token")
+	require.NoError(t, err)
 	final := waitForTransferTerminal(t, srcMgr, job.ID, 10*time.Second)
-	if final.Status != StatusCompleted {
-		t.Fatalf("expected completed transfer, got status=%s err=%v", final.Status, final.Error)
-	}
+	require.Equal(t, StatusCompleted, final.Status)
+	require.NotNil(t, final.DestinationSessionID)
+	require.Equal(t, *failed.DestinationSessionID, *final.DestinationSessionID)
+	require.EqualValues(t, 1, firstChunkUploads.Load(), "resume must skip committed chunks")
+	sessionID := *final.DestinationSessionID
+	session, err := dstMgr.GetImportSession(workerCtx, sessionID)
+	require.NoError(t, err)
+	require.Equal(t, SessionStatusReceiving, session.Status)
+
+	require.NoError(t, dstMgr.Start(workerCtx))
+	session, err = dstMgr.CompleteImportSession(workerCtx, sessionID)
+	require.NoError(t, err)
+	require.Equal(t, SessionStatusFinalizing, session.Status)
+	require.Eventually(t, func() bool {
+		session, err = dstMgr.GetImportSession(workerCtx, sessionID)
+		return err == nil && session.Status == SessionStatusCompleted
+	}, 5*time.Second, 20*time.Millisecond)
 
 	dstStore := snapshotstore.NewStore(dstPaths)
 	records, err := dstStore.ListRecords()
@@ -619,7 +654,7 @@ func seedSourceSnapshot(p *paths.Paths, snapshotID string, files map[string][]by
 	})
 }
 
-func newDestinationServer(t *testing.T, mgr Manager, expectedToken string) *httptest.Server {
+func newDestinationServer(t *testing.T, mgr Manager, expectedToken string, failUpload func(int) bool) *httptest.Server {
 	t.Helper()
 
 	writeErr := func(w http.ResponseWriter, err error) {
@@ -689,18 +724,6 @@ func newDestinationServer(t *testing.T, mgr Manager, expectedToken string) *http
 			return
 		}
 
-		if len(parts) == 3 && parts[2] == "complete" && r.Method == http.MethodPost {
-			snap, err := mgr.CompleteImportSession(r.Context(), sessionID)
-			if err != nil {
-				writeErr(w, err)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(snap)
-			return
-		}
-
 		if len(parts) == 3 && parts[2] == "cancel" && r.Method == http.MethodPost {
 			if err := mgr.CancelImportSession(r.Context(), sessionID); err != nil {
 				writeErr(w, err)
@@ -714,6 +737,10 @@ func newDestinationServer(t *testing.T, mgr Manager, expectedToken string) *http
 			idx, err := strconv.Atoi(parts[3])
 			if err != nil {
 				http.Error(w, fmt.Sprintf("invalid chunk index: %s", parts[3]), http.StatusBadRequest)
+				return
+			}
+			if failUpload(idx) {
+				http.Error(w, "interrupted transfer", http.StatusServiceUnavailable)
 				return
 			}
 			if err := mgr.UploadImportChunk(r.Context(), sessionID, idx, r.Body); err != nil {

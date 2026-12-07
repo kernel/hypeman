@@ -83,34 +83,66 @@ func TestCrossHostStandbyMove(t *testing.T) {
 			require.Equal(t, oapi.InstanceStateStandby, guest.State)
 			require.NotNil(t, guest.ExpiresAt, "source TTL should be set")
 
-			var move oapi.SnapshotTransfer
-			code, body := src.request(t, "POST", instance+"/standby-moves",
+			var sourceCopy oapi.StandbyCopy
+			src.call(t, "POST", instance+"/standby-copy", nil, &sourceCopy, http.StatusCreated)
+			require.NotEmpty(t, sourceCopy.Ip)
+			var transfer oapi.SnapshotTransfer
+			code, body := src.request(t, "POST", "/snapshots/"+sourceCopy.Generation+"/transfers",
 				map[string]any{"destination_url": proxy.URL}, http.Header{"X-Hypeman-Destination-Token": {dst.token}})
 			require.Equal(t, http.StatusAccepted, code, "%s", body)
-			require.NoError(t, json.Unmarshal(body, &move))
-			statusPath := instance + "/standby-moves/" + move.Id
+			require.NoError(t, json.Unmarshal(body, &transfer))
+			statusPath := "/snapshot-transfers/" + transfer.Id
 			require.Eventually(t, func() bool {
-				status, data := src.request(t, "GET", statusPath, nil, nil)
-				return status == http.StatusOK && json.Unmarshal(data, &move) == nil && (move.Status == "completed" || move.Status == "failed")
+				src.call(t, "GET", statusPath, nil, &transfer, http.StatusOK)
+				return transfer.Status == "completed" || transfer.Status == "failed"
 			}, 90*time.Second, 250*time.Millisecond)
-			if move.Status == "failed" && move.Error != nil {
-				t.Fatalf("move failed: %s", *move.Error)
+			require.EqualValues(t, "completed", transfer.Status, "%+v", transfer)
+			require.NotNil(t, transfer.DestinationSessionId)
+			dst.call(t, "GET", instance, nil, nil, http.StatusNotFound)
+
+			sessionPath := "/snapshot-import-sessions/" + *transfer.DestinationSessionId
+			var session oapi.SnapshotImportSession
+			dst.call(t, "POST", sessionPath+"/prepare-paused", nil, &session, http.StatusAccepted)
+			require.Eventually(t, func() bool {
+				dst.call(t, "GET", sessionPath, nil, &session, http.StatusOK)
+				return session.Status == "prepared" || session.Status == "failed"
+			}, 90*time.Second, 250*time.Millisecond)
+			if session.Error != nil {
+				t.Fatalf("paused import failed: %s", *session.Error)
 			}
-			require.EqualValues(t, "completed", move.Status)
+			require.EqualValues(t, "prepared", session.Status)
+			require.NotNil(t, session.PreparedCopy)
+			require.Equal(t, id, session.PreparedCopy.InstanceId)
+			require.NotEmpty(t, session.PreparedCopy.Ip)
+			require.NotEqual(t, sourceCopy.Ip, session.PreparedCopy.Ip)
 			dst.call(t, "GET", instance, nil, &guest, http.StatusOK)
 			require.Equal(t, id, guest.Id)
-			require.Equal(t, oapi.InstanceStateStandby, guest.State)
+			require.Equal(t, oapi.InstanceStatePaused, guest.State)
 			require.Nil(t, guest.ExpiresAt)
-			src.call(t, "GET", instance, nil, nil, http.StatusNotFound)
-			require.NoDirExists(t, paths.New(src.root).InstanceDir(id))
-			require.NoDirExists(t, paths.New(src.root).SnapshotDir(move.SnapshotId))
-			t.Logf("%s: %s is in standby on destination; source instance and move snapshot removed", hv, id)
+			dst.call(t, "GET", instance+"/exec", nil, nil, http.StatusConflict)
+			src.call(t, "GET", instance, nil, &guest, http.StatusOK)
+			require.Equal(t, oapi.InstanceStateStandby, guest.State)
+
+			guard := url.Values{"generation": {sourceCopy.Generation}, "host": {sourceCopy.Host}, "ip": {sourceCopy.Ip}}
+			for _, field := range []string{"generation", "host", "ip"} {
+				valid := guard.Get(field)
+				guard.Set(field, "stale")
+				src.call(t, "DELETE", instance+"/standby-copy?"+guard.Encode(), nil, nil, http.StatusConflict)
+				guard.Set(field, valid)
+			}
+			src.call(t, "GET", instance, nil, nil, http.StatusOK)
+			t.Logf("%s: validated paused VMM with reserved IP; source retained after stale deletes", hv)
 
 			dst.call(t, "POST", instance+"/restore", nil, &guest, http.StatusOK)
 			dst.waitRunning(t, instance)
 			require.Equal(t, marker, dst.exec(t, instance, "cat", "/move-proof/marker"))
 			require.Equal(t, marker, dst.exec(t, instance, "cat", "/proc/sys/kernel/random/boot_id"))
-			t.Logf("%s: tmpfs marker and boot ID survived the first destination wake", hv)
+			src.call(t, "DELETE", instance+"/standby-copy?"+guard.Encode(), nil, nil, http.StatusNoContent)
+			src.call(t, "DELETE", instance+"/standby-copy?"+guard.Encode(), nil, nil, http.StatusNoContent)
+			src.call(t, "GET", instance, nil, nil, http.StatusNotFound)
+			require.NoDirExists(t, paths.New(src.root).InstanceDir(id))
+			require.DirExists(t, paths.New(src.root).SnapshotDir(sourceCopy.Generation))
+			t.Logf("%s: tmpfs marker and boot ID survived resume; guarded source deletion succeeded", hv)
 		})
 	}
 }

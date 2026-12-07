@@ -71,8 +71,8 @@ func ResolveResource(resolvers Resolvers, errResponder ErrorResponder) func(http
 
 			switch {
 			case strings.HasPrefix(path, "/instances/"):
-				// The source instance is deleted when the move completes.
-				if rctx := chi.RouteContext(ctx); r.Method == http.MethodGet && rctx != nil && rctx.RoutePattern() == "/instances/{id}/standby-moves/{moveId}" {
+				// Guarded copy operations use exact IDs and allow delete retries after removal.
+				if rctx := chi.RouteContext(ctx); rctx != nil && rctx.RoutePattern() == "/instances/{id}/standby-copy" {
 					next.ServeHTTP(w, r)
 					return
 				}

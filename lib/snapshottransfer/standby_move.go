@@ -2,121 +2,112 @@ package snapshottransfer
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"net/http"
-	"strings"
+	"os"
 	"time"
 
-	"github.com/kernel/hypeman/lib/instances"
-	"github.com/kernel/hypeman/lib/paths"
+	"github.com/kernel/hypeman/lib/logger"
 	snapshotstore "github.com/kernel/hypeman/lib/snapshot"
 )
 
-func (m *manager) StartStandbyMove(ctx context.Context, id string, req StartTransferRequest, token string) (*TransferJob, error) {
-	if err := ValidateDestination(req.DestinationURL, token); err != nil {
-		return nil, err
-	}
-	if err := paths.ValidatePathComponent(id); err != nil {
-		return nil, fmt.Errorf("%w: invalid instance id", ErrInvalidRequest)
-	}
-	m.moveMu.Lock()
-	defer m.moveMu.Unlock()
-
-	records, err := m.store.ListTransfers()
-	if err != nil {
-		return nil, err
-	}
-	for _, rec := range records {
-		if rec.MoveInstanceID == id && !isTransferTerminal(rec.Status) {
-			return nil, fmt.Errorf("%w: a standby move is already in progress", ErrConflict)
-		}
-	}
-
-	snap, err := m.instances.CaptureStandbyMove(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	job, err := m.startTransfer(ctx, snap.Id, req, token, id)
-	if err != nil {
-		return nil, errors.Join(err, m.instances.DeleteSnapshot(context.WithoutCancel(ctx), snap.Id))
-	}
-	return job, nil
+func importReceivesChunks(status string) bool {
+	return status == SessionStatusCreated || status == SessionStatusReceiving
 }
 
-func (m *manager) GetStandbyMove(ctx context.Context, instanceID, moveID string) (*TransferJob, error) {
-	rec, err := m.store.LoadTransfer(moveID)
+func importInProgress(status string) bool {
+	return status == SessionStatusFinalizing || status == SessionStatusPreparing
+}
+
+func (m *manager) CompleteImportSession(_ context.Context, sessionID string) (*ImportSession, error) {
+	return m.queueImport(sessionID, SessionStatusFinalizing)
+}
+
+func (m *manager) PrepareImportedStandby(_ context.Context, sessionID string) (*ImportSession, error) {
+	return m.queueImport(sessionID, SessionStatusPreparing)
+}
+
+func (m *manager) queueImport(sessionID, status string) (*ImportSession, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	rec, err := m.store.LoadSession(sessionID)
 	if err != nil {
 		return nil, err
 	}
-	if rec.MoveInstanceID == "" || rec.MoveInstanceID != instanceID {
-		return nil, ErrTransferNotFound
+	if status == SessionStatusPreparing && rec.Snapshot.Kind != snapshotstore.SnapshotKindStandby {
+		return nil, fmt.Errorf("%w: paused preparation requires a standby snapshot", ErrConflict)
 	}
-	job := toTransferJob(rec)
-	return &job, nil
-}
-
-func (m *manager) RestoreImportedStandby(ctx context.Context, sessionID string) (*instances.Instance, error) {
-	session, err := m.store.LoadSession(sessionID)
-	if err != nil {
+	if rec.Status == SessionStatusPrepared || rec.Status == status ||
+		(status == SessionStatusFinalizing && rec.Status == SessionStatusCompleted) {
+		session := toImportSession(rec)
+		return &session, nil
+	}
+	if importInProgress(rec.Status) || rec.Status == SessionStatusCancelled {
+		return nil, fmt.Errorf("%w: session is %s", ErrConflict, rec.Status)
+	}
+	if len(rec.CommittedChunks) != len(rec.Manifest.Chunks) {
+		return nil, fmt.Errorf("%w: session has missing chunks", ErrConflict)
+	}
+	if !m.started {
+		return nil, fmt.Errorf("import workers are not running")
+	}
+	rec.Status = status
+	rec.Error = ""
+	rec.UpdatedAt = time.Now()
+	if err := m.store.SaveSession(rec); err != nil {
 		return nil, err
 	}
-	if session.Status != SessionStatusCompleted || session.Snapshot.Kind != snapshotstore.SnapshotKindStandby {
-		return nil, fmt.Errorf("%w: session must contain a completed standby import", ErrConflict)
-	}
-	return m.instances.ImportStandbyMove(ctx, session.ImportedSnapshotID)
+	enqueueJob(m.workerCtx, m.importQueue, rec.ID)
+	session := toImportSession(rec)
+	return &session, nil
 }
 
-func (m *manager) confirmDestinationStandby(ctx context.Context, rec *TransferRecord) error {
-	endpoint := strings.TrimRight(rec.DestinationURL, "/") + "/snapshot-import-sessions/" + rec.DestinationSessionID + "/restore-standby"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+rec.DestinationToken)
-	client := *m.httpClient
-	client.Timeout = 5 * time.Minute
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("destination standby restore returned HTTP %d", resp.StatusCode)
-	}
-	var instance struct {
-		ID    string          `json:"id"`
-		State instances.State `json:"state"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&instance); err != nil {
-		return err
-	}
-	if instance.ID != rec.MoveInstanceID || instance.State != instances.StateStandby {
-		return fmt.Errorf("destination did not confirm standby for instance %s", rec.MoveInstanceID)
-	}
-	rec.DestinationStandby = true
-	return m.store.SaveTransfer(rec)
-}
-
-func (m *manager) finishTransfer(ctx context.Context, rec *TransferRecord) error {
-	if rec.MoveInstanceID != "" {
-		if !rec.DestinationStandby {
-			if err := m.confirmDestinationStandby(ctx, rec); err != nil {
-				return err
+func (m *manager) importWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case id := <-m.importQueue:
+			if err := m.processImport(ctx, id); err != nil {
+				logger.FromContext(ctx).ErrorContext(ctx, "snapshot import failed", "session_id", id, "error", err)
 			}
 		}
-		if err := m.instances.CommitStandbyMove(ctx, rec.MoveInstanceID, rec.Snapshot.SourceSnapshotID); err != nil {
-			return err
-		}
-		if err := m.instances.DeleteSnapshot(ctx, rec.Snapshot.SourceSnapshotID); err != nil && !errors.Is(err, instances.ErrSnapshotNotFound) {
-			return fmt.Errorf("delete source move snapshot: %w", err)
+	}
+}
+
+func (m *manager) processImport(ctx context.Context, id string) error {
+	rec, err := m.store.LoadSession(id)
+	if err != nil || !importInProgress(rec.Status) {
+		return err
+	}
+
+	snap, err := m.materializeSnapshot(ctx, rec)
+	if err == nil {
+		rec.ImportedSnapshotID = snap.Id
+		if rec.Status == SessionStatusPreparing {
+			rec.PreparedCopy, err = m.instances.ImportStandbyCopy(ctx, snap.Id)
 		}
 	}
-	now := time.Now()
-	rec.Status = StatusCompleted
-	rec.CompletedAt = &now
-	rec.Error = ""
-	rec.DestinationToken = ""
-	return m.store.SaveTransfer(rec)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	switch {
+	case err != nil:
+		rec.Status = SessionStatusFailed
+		rec.Error = err.Error()
+	case rec.PreparedCopy != nil:
+		rec.Status = SessionStatusPrepared
+	default:
+		rec.Status = SessionStatusCompleted
+	}
+	rec.UpdatedAt = time.Now()
+	if saveErr := m.store.SaveSession(rec); saveErr != nil {
+		return saveErr
+	}
+	if snap != nil {
+		if cleanupErr := os.RemoveAll(m.paths.SnapshotImportSessionChunksDir(id)); cleanupErr != nil {
+			logger.FromContext(ctx).WarnContext(ctx, "failed to remove imported chunks", "session_id", id, "error", cleanupErr)
+		}
+	}
+	return err
 }

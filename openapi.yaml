@@ -1124,9 +1124,25 @@ components:
           items:
             $ref: "#/components/schemas/SnapshotChunkDescriptor"
 
+    StandbyCopy:
+      type: object
+      required: [instance_id, generation, host, ip]
+      properties:
+        instance_id:
+          type: string
+        generation:
+          type: string
+          description: Opaque local copy generation. For an export, also the source snapshot ID.
+        host:
+          type: string
+          description: Hypeman host's local hostname.
+        ip:
+          type: string
+          description: Local IP, or an empty string for a guest without networking.
+
     SnapshotImportSessionStatus:
       type: string
-      enum: [created, receiving, completed, cancelled]
+      enum: [created, receiving, finalizing, completed, preparing, prepared, failed, cancelled]
 
     SnapshotImportSession:
       type: object
@@ -1150,6 +1166,10 @@ components:
         imported_snapshot_id:
           type: string
           nullable: true
+        prepared_copy:
+          $ref: "#/components/schemas/StandbyCopy"
+        error:
+          type: string
         created_at:
           type: string
           format: date-time
@@ -3829,49 +3849,26 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
-  /instances/{id}/standby-moves:
+  /instances/{id}/standby-copy:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Full instance ID.
+        schema:
+          type: string
     post:
-      summary: Move a standby instance to another Hypeman server
-      description: >-
-        Pushes the standby snapshot to a trusted HTTPS destination and recreates the instance
-        in standby with the same ID without running it. Deletes the source only after the
-        destination confirms standby and the source is still at the captured standby generation.
-        Supports Linux CPU guests on Firecracker and Cloud Hypervisor. The destination must
-        already have the source image and a compatible kernel and hypervisor.
-      operationId: startStandbyMove
+      summary: Export a local standby snapshot without changing the instance
+      operationId: exportStandbyCopy
       security:
         - bearerAuth: []
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-        - name: X-Hypeman-Destination-Token
-          in: header
-          required: true
-          schema:
-            type: string
-          description: Destination bearer token with snapshot read/write and instance write permissions.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/StartSnapshotTransferRequest"
       responses:
-        202:
-          description: Standby move accepted
+        201:
+          description: Local copy guard and source snapshot ID
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SnapshotTransfer"
-        400:
-          description: Invalid destination or instance ID
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
+                $ref: "#/components/schemas/StandbyCopy"
         404:
           description: Instance not found
           content:
@@ -3879,51 +3876,59 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         409:
-          description: Instance is not movable or the destination rejected the transfer
+          description: Instance is not in an exportable standby state
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
         500:
-          description: Failed to start standby move
+          description: Failed to export standby copy
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-
-  /instances/{id}/standby-moves/{moveId}:
-    get:
-      summary: Get standby move status
-      description: Completed means the destination confirmed standby and the source copy was removed.
-      operationId: getStandbyMove
+    delete:
+      summary: Delete a local standby or prepared copy only if its guard matches
+      description: >-
+        This operation does not consult another host. The caller must commit placement before
+        deleting the source copy. Deleting a missing copy on the expected host is idempotent.
+      operationId: deleteStandbyCopy
       security:
         - bearerAuth: []
       parameters:
-        - name: id
-          in: path
+        - name: generation
+          in: query
           required: true
           schema:
             type: string
-        - name: moveId
-          in: path
+        - name: host
+          in: query
           required: true
+          schema:
+            type: string
+        - name: ip
+          in: query
+          required: true
+          allowEmptyValue: true
           schema:
             type: string
       responses:
-        200:
-          description: Current standby move status
+        204:
+          description: Local instance copy removed or already absent
+        400:
+          description: Missing copy guard
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SnapshotTransfer"
-        404:
-          description: Standby move not found
+                $ref: "#/components/schemas/Error"
+        409:
+          description: Local copy guard or state does not match
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
         500:
-          description: Failed to get standby move
+          description: Failed to delete standby copy
           content:
             application/json:
               schema:
@@ -3932,6 +3937,7 @@ paths:
   /snapshots/{snapshotId}/transfers:
     post:
       summary: Start async push transfer of a snapshot to a remote Hypeman server
+      description: Completion means all chunks reached the destination import session, not that the snapshot was imported.
       operationId: startSnapshotTransfer
       security:
         - bearerAuth: []
@@ -4238,7 +4244,7 @@ paths:
 
   /snapshot-import-sessions/{sessionId}/complete:
     post:
-      summary: Finalize snapshot import into destination snapshot store
+      summary: Queue snapshot materialization into the local snapshot store
       operationId: completeSnapshotImportSession
       security:
         - bearerAuth: []
@@ -4250,12 +4256,12 @@ paths:
             type: string
           description: Import session ID
       responses:
-        201:
-          description: Imported snapshot metadata
+        202:
+          description: Accepted; poll the import session for completion or failure
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Snapshot"
+                $ref: "#/components/schemas/SnapshotImportSession"
         404:
           description: Session not found
           content:
@@ -4275,11 +4281,14 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
-  /snapshot-import-sessions/{sessionId}/restore-standby:
+  /snapshot-import-sessions/{sessionId}/prepare-paused:
     post:
-      summary: Materialize a completed standby import under its original instance ID
-      description: Internal server-to-server step. Does not start or wake the instance.
-      operationId: restoreImportedStandby
+      summary: Queue local import and paused load validation for a standby snapshot
+      description: >-
+        Materializes the snapshot, reserves destination networking, and loads the VM under
+        its original instance ID without resuming guest execution or setting an expiry.
+        Poll the import session for the prepared state and local copy guard.
+      operationId: prepareImportedStandby
       security:
         - bearerAuth: []
       parameters:
@@ -4289,12 +4298,12 @@ paths:
           schema:
             type: string
       responses:
-        200:
-          description: Destination instance in standby
+        202:
+          description: Accepted; poll the import session for paused preparation or failure
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Instance"
+                $ref: "#/components/schemas/SnapshotImportSession"
         404:
           description: Import session or snapshot not found
           content:
@@ -4308,7 +4317,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         500:
-          description: Failed to restore imported standby instance
+          description: Failed to queue paused import
           content:
             application/json:
               schema:

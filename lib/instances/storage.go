@@ -42,7 +42,8 @@ const (
 // metadata wraps StoredMetadata for JSON serialization
 type metadata struct {
 	StoredMetadata
-	StandbyMoveSnapshotID string               `json:"standby_move_snapshot_id,omitempty"`
+	StandbyCopyGeneration string               `json:"standby_copy_generation,omitempty"`
+	PreparedStandbyCopy   bool                 `json:"prepared_standby_copy,omitempty"`
 	AutoStandbyRuntime    *autostandby.Runtime `json:"auto_standby_runtime,omitempty"`
 	HealthCheckRuntime    *healthcheck.Runtime `json:"health_check_runtime,omitempty"`
 }

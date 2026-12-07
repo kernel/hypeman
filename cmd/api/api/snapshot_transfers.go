@@ -6,7 +6,6 @@ import (
 	"errors"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
-	"github.com/kernel/hypeman/lib/instances"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/oapi"
 	snapshotstore "github.com/kernel/hypeman/lib/snapshot"
@@ -175,7 +174,7 @@ func (s *ApiService) UploadSnapshotImportChunk(ctx context.Context, request oapi
 }
 
 func (s *ApiService) CompleteSnapshotImportSession(ctx context.Context, request oapi.CompleteSnapshotImportSessionRequestObject) (oapi.CompleteSnapshotImportSessionResponseObject, error) {
-	snap, err := s.SnapshotTransfer.CompleteImportSession(ctx, request.SessionId)
+	session, err := s.SnapshotTransfer.CompleteImportSession(ctx, request.SessionId)
 	if err != nil {
 		log := logger.FromContext(ctx)
 		switch {
@@ -188,7 +187,7 @@ func (s *ApiService) CompleteSnapshotImportSession(ctx context.Context, request 
 			return oapi.CompleteSnapshotImportSession500JSONResponse{Code: "internal_error", Message: "failed to complete snapshot import session"}, nil
 		}
 	}
-	return oapi.CompleteSnapshotImportSession201JSONResponse(snapshotToOAPI(instances.Snapshot(*snap))), nil
+	return oapi.CompleteSnapshotImportSession202JSONResponse(toOAPISnapshotImportSession(*session)), nil
 }
 
 func (s *ApiService) CancelSnapshotImportSession(ctx context.Context, request oapi.CancelSnapshotImportSessionRequestObject) (oapi.CancelSnapshotImportSessionResponseObject, error) {
@@ -229,6 +228,11 @@ func toOAPISnapshotTransfer(job snapshottransfer.TransferJob) oapi.SnapshotTrans
 
 func toOAPISnapshotImportSession(session snapshottransfer.ImportSession) oapi.SnapshotImportSession {
 	status := oapi.SnapshotImportSessionStatus(session.Status)
+	var copy *oapi.StandbyCopy
+	if session.PreparedCopy != nil {
+		result := toOAPIStandbyCopy(*session.PreparedCopy)
+		copy = &result
+	}
 	return oapi.SnapshotImportSession{
 		Id:                 session.ID,
 		SourceSnapshotId:   session.SourceSnapshotID,
@@ -237,6 +241,8 @@ func toOAPISnapshotImportSession(session snapshottransfer.ImportSession) oapi.Sn
 		ChunksTotal:        session.ChunksTotal,
 		DataSize:           session.DataSize,
 		ImportedSnapshotId: session.ImportedSnapshotID,
+		PreparedCopy:       copy,
+		Error:              session.Error,
 		CreatedAt:          session.CreatedAt,
 		UpdatedAt:          session.UpdatedAt,
 	}
