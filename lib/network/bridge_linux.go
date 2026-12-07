@@ -5,6 +5,7 @@ package network
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -191,10 +192,16 @@ func (m *manager) createBridge(ctx context.Context, name, gateway, subnet string
 		return nil
 	}
 
-	// 3. Create bridge
+	// 3. Create bridge with a deterministic locally-administered MAC so the
+	// kernel marks it NET_ADDR_SET instead of random; otherwise Linux recalculates
+	// the bridge MAC as TAPs churn and flushes permanent neighbor entries.
+	// Existing bridges are left untouched above so restarts do not flush live
+	// neighbor entries or invalidate guests' cached gateway ARP entries.
+	bridgeMAC := deriveBridgeMAC(name, subnet)
 	bridge := &netlink.Bridge{
 		LinkAttrs: netlink.LinkAttrs{
-			Name: name,
+			Name:         name,
+			HardwareAddr: bridgeMAC,
 		},
 	}
 
@@ -224,7 +231,7 @@ func (m *manager) createBridge(ctx context.Context, name, gateway, subnet string
 		return fmt.Errorf("add gateway IP to bridge: %w", err)
 	}
 
-	log.InfoContext(ctx, "bridge ready", "bridge", name, "gateway", gateway, "status", "created")
+	log.InfoContext(ctx, "bridge ready", "bridge", name, "gateway", gateway, "mac", bridgeMAC.String(), "status", "created")
 
 	// 6. Setup iptables rules
 	if err := m.setupIPTablesRules(ctx, subnet, name); err != nil {
@@ -234,11 +241,24 @@ func (m *manager) createBridge(ctx context.Context, name, gateway, subnet string
 	return nil
 }
 
+// deriveBridgeMAC derives a deterministic locally-administered unicast MAC
+// address from the bridge name and subnet. It avoids the 02:00:00:xx:xx:xx
+// prefix used for guest MAC allocations.
+func deriveBridgeMAC(name, subnet string) net.HardwareAddr {
+	sum := sha256.Sum256([]byte(name + "\x00" + subnet))
+	mac := net.HardwareAddr{0x02, sum[0], sum[1], sum[2], sum[3], sum[4]}
+	if mac[1] == 0x00 && mac[2] == 0x00 {
+		mac[1] = 0x01
+	}
+	return mac
+}
+
 // Rule comments for identifying hypeman iptables rules
 const (
-	commentNATBase    = "hypeman-nat"
-	commentFwdOutBase = "hypeman-fwd-out"
-	commentFwdInBase  = "hypeman-fwd-in"
+	commentNATBase        = "hypeman-nat"
+	commentFwdOutBase     = "hypeman-fwd-out"
+	commentFwdInBase      = "hypeman-fwd-in"
+	commentFwdIsolateBase = "hypeman-fwd-isolate"
 )
 
 // HTB handles for traffic control
@@ -299,6 +319,7 @@ func (m *manager) setupIPTablesRules(ctx context.Context, subnet, bridgeName str
 	natComment := m.ruleComment(commentNATBase)
 	fwdOutComment := m.ruleComment(commentFwdOutBase)
 	fwdInComment := m.ruleComment(commentFwdInBase)
+	fwdIsolateComment := m.ruleComment(commentFwdIsolateBase)
 
 	// Add MASQUERADE rule if not exists (position doesn't matter in POSTROUTING)
 	masqStatus, err := m.ensureNATRule(subnet, uplink, natComment)
@@ -307,19 +328,25 @@ func (m *manager) setupIPTablesRules(ctx context.Context, subnet, bridgeName str
 	}
 	log.InfoContext(ctx, "iptables NAT ready", "subnet", subnet, "uplink", uplink, "status", masqStatus)
 
-	// FORWARD rules must be at top of chain (before Docker's DOCKER-USER/DOCKER-FORWARD)
-	// We insert at position 1 and 2 to ensure they're evaluated first
-	fwdOutStatus, err := m.ensureForwardRule(bridgeName, uplink, "NEW,ESTABLISHED,RELATED", fwdOutComment, 1)
+	// FORWARD rules must be at top of chain (before Docker's DOCKER-USER/DOCKER-FORWARD).
+	// Insert at positions 1, 2, and 3 so outbound/inbound forwarding and intra-bridge
+	// isolation are evaluated first, even when FORWARD has policy ACCEPT.
+	fwdOutStatus, err := m.ensureForwardRule(bridgeName, uplink, "NEW,ESTABLISHED,RELATED", "ACCEPT", fwdOutComment, 1)
 	if err != nil {
 		return fmt.Errorf("setup forward outbound: %w", err)
 	}
 
-	fwdInStatus, err := m.ensureForwardRule(uplink, bridgeName, "ESTABLISHED,RELATED", fwdInComment, 2)
+	fwdInStatus, err := m.ensureForwardRule(uplink, bridgeName, "ESTABLISHED,RELATED", "ACCEPT", fwdInComment, 2)
 	if err != nil {
 		return fmt.Errorf("setup forward inbound: %w", err)
 	}
 
-	log.InfoContext(ctx, "iptables FORWARD ready", "outbound", fwdOutStatus, "inbound", fwdInStatus)
+	fwdIsolateStatus, err := m.ensureForwardRule(bridgeName, bridgeName, "", "DROP", fwdIsolateComment, 3)
+	if err != nil {
+		return fmt.Errorf("setup forward isolation: %w", err)
+	}
+
+	log.InfoContext(ctx, "iptables FORWARD ready", "outbound", fwdOutStatus, "inbound", fwdInStatus, "isolate", fwdIsolateStatus)
 
 	// Restore Docker's FORWARD chain jumps if they were lost.
 	// On systems where an external tool (e.g., hypervisor firewall management) periodically
@@ -373,11 +400,13 @@ func (m *manager) deleteNATRuleByComment(comment string) {
 		return
 	}
 
+	commentMarker := fmt.Sprintf("/* %s */", comment)
+
 	// Find rule numbers with our comment (process in reverse to avoid renumbering issues)
 	var ruleNums []string
 	lines := strings.Split(string(output), "\n")
 	for _, line := range lines {
-		if strings.Contains(line, comment) {
+		if strings.Contains(line, commentMarker) {
 			fields := strings.Fields(line)
 			if len(fields) > 0 {
 				ruleNums = append(ruleNums, fields[0])
@@ -392,30 +421,36 @@ func (m *manager) deleteNATRuleByComment(comment string) {
 	}
 }
 
-// ensureForwardRule ensures a FORWARD rule exists at the correct position with correct interfaces
-func (m *manager) ensureForwardRule(inIface, outIface, ctstate, comment string, position int) (string, error) {
-	// Check if rule exists at correct position with correct interfaces
-	if m.isForwardRuleCorrect(inIface, outIface, comment, position) {
+// ensureForwardRule ensures a FORWARD rule exists at the correct position with
+// the expected interfaces and target.
+func (m *manager) ensureForwardRule(inIface, outIface, ctstate, target, comment string, position int) (string, error) {
+	// Check if rule exists at correct position with correct interfaces and target
+	if m.isForwardRuleCorrect(inIface, outIface, target, comment, position) {
 		return "existing", nil
 	}
 
-	// Delete any existing rule with our comment (handles interface/position changes)
+	// Delete any existing rule with our comment (handles interface/target/position changes)
 	m.deleteForwardRuleByComment(comment)
 
 	// Insert at specified position with comment
-	addCmd := newIPTablesCommand("-I", "FORWARD", fmt.Sprintf("%d", position),
+	args := []string{
+		"-I", "FORWARD", strconv.Itoa(position),
 		"-i", inIface, "-o", outIface,
-		"-m", "conntrack", "--ctstate", ctstate,
-		"-m", "comment", "--comment", comment,
-		"-j", "ACCEPT")
+	}
+	if ctstate != "" {
+		args = append(args, "-m", "conntrack", "--ctstate", ctstate)
+	}
+	args = append(args, "-m", "comment", "--comment", comment, "-j", target)
+	addCmd := newIPTablesCommand(args...)
 	if err := addCmd.Run(); err != nil {
 		return "", fmt.Errorf("insert forward rule: %w", err)
 	}
 	return "added", nil
 }
 
-// isForwardRuleCorrect checks if our rule exists at the expected position with correct interfaces
-func (m *manager) isForwardRuleCorrect(inIface, outIface, comment string, position int) bool {
+// isForwardRuleCorrect checks if our rule exists once, at the expected position,
+// with the expected interfaces and target.
+func (m *manager) isForwardRuleCorrect(inIface, outIface, target, comment string, position int) bool {
 	// List FORWARD chain with line numbers
 	cmd := newIPTablesCommand("-L", "FORWARD", "--line-numbers", "-n", "-v")
 	output, err := cmd.Output()
@@ -423,23 +458,33 @@ func (m *manager) isForwardRuleCorrect(inIface, outIface, comment string, positi
 		return false
 	}
 
-	// Look for our comment at the expected position with correct interfaces
-	// Line format: "1    0     0 ACCEPT  0    --  vmbr0  eth0   0.0.0.0/0  0.0.0.0/0  ... /* hypeman-fwd-out */"
-	lines := strings.Split(string(output), "\n")
-	for _, line := range lines {
-		if !strings.Contains(line, comment) {
+	return forwardRuleMatchesOutput(string(output), inIface, outIface, target, comment, position)
+}
+
+func forwardRuleMatchesOutput(output, inIface, outIface, target, comment string, position int) bool {
+	commentMarker := fmt.Sprintf("/* %s */", comment)
+	posStr := strconv.Itoa(position)
+	matches := 0
+	matchedAtPosition := false
+
+	// Look for our comment at the expected position with correct target and interfaces.
+	// Line format: "1    0     0 ACCEPT  0    --  vmbr0  eth0   0.0.0.0/0  0.0.0.0/0  ... /* hypeman-fwd-out-vmbr0 */"
+	for _, line := range strings.Split(output, "\n") {
+		if !strings.Contains(line, commentMarker) {
 			continue
 		}
+		matches++
 		fields := strings.Fields(line)
-		// Check position (field 0), in interface (field 6), out interface (field 7)
+		// Check position (field 0), target (field 3), in interface (field 6), out interface (field 7)
 		if len(fields) >= 8 &&
-			fields[0] == fmt.Sprintf("%d", position) &&
+			fields[0] == posStr &&
+			fields[3] == target &&
 			fields[6] == inIface &&
 			fields[7] == outIface {
-			return true
+			matchedAtPosition = true
 		}
 	}
-	return false
+	return matches == 1 && matchedAtPosition
 }
 
 // deleteForwardRuleByComment deletes any FORWARD rule containing our comment
@@ -451,11 +496,13 @@ func (m *manager) deleteForwardRuleByComment(comment string) {
 		return
 	}
 
+	commentMarker := fmt.Sprintf("/* %s */", comment)
+
 	// Find rule numbers with our comment (process in reverse to avoid renumbering issues)
 	var ruleNums []string
 	lines := strings.Split(string(output), "\n")
 	for _, line := range lines {
-		if strings.Contains(line, comment) {
+		if strings.Contains(line, commentMarker) {
 			fields := strings.Fields(line)
 			if len(fields) > 0 {
 				ruleNums = append(ruleNums, fields[0])
