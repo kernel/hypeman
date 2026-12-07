@@ -65,6 +65,11 @@ type Manager interface {
 	GetVsockDialer(ctx context.Context, instanceID string) (hypervisor.VsockDialer, error)
 	// SubscribeLifecycleEvents returns the shared internal lifecycle event stream.
 	SubscribeLifecycleEvents(consumer LifecycleEventConsumer) (<-chan LifecycleEvent, func())
+	// SubscribeLifecycleEventStream subscribes an external event stream. The
+	// overflow channel closes if the subscriber falls behind and loses an event.
+	SubscribeLifecycleEventStream(bufferSize int) (<-chan LifecycleEvent, <-chan struct{}, uint64, func())
+	// LifecycleEventSeq returns the sequence number of the last published event.
+	LifecycleEventSeq() uint64
 }
 
 // ImageUsageRecorder records newly used images before instance metadata is persisted.
@@ -330,6 +335,14 @@ func (m *manager) SetImageUsageRecorder(recorder ImageUsageRecorder) {
 
 func (m *manager) SubscribeLifecycleEvents(consumer LifecycleEventConsumer) (<-chan LifecycleEvent, func()) {
 	return m.lifecycleEvents.Subscribe(consumer)
+}
+
+func (m *manager) SubscribeLifecycleEventStream(bufferSize int) (<-chan LifecycleEvent, <-chan struct{}, uint64, func()) {
+	return m.lifecycleEvents.SubscribeWithOverflow(LifecycleEventConsumerEventStream, bufferSize)
+}
+
+func (m *manager) LifecycleEventSeq() uint64 {
+	return m.lifecycleEvents.CurrentSeq()
 }
 
 func (m *manager) notifyLifecycleEvent(ctx context.Context, action LifecycleEventAction, inst *Instance) {

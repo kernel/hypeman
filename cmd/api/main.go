@@ -441,6 +441,16 @@ func run() error {
 		mw.ResolveResource(app.ApiService.NewResolvers(), api.ResolverErrorResponder),
 	).Get("/instances/{id}/exec", app.ApiService.ExecHandler)
 
+	// PROTOTYPE: host-wide instance lifecycle event stream (SSE, outside OpenAPI spec)
+	r.With(
+		middleware.RequestID,
+		middleware.RealIP,
+		middleware.Recoverer,
+		mw.InjectLogger(logger),
+		mw.JwtAuth(jwtVerifier, revokedTokens),
+		scopes.RequireScope(scopes.InstanceRead),
+	).Get("/instance-events", app.ApiService.InstanceEventsHandler)
+
 	// Custom cp endpoint (outside OpenAPI spec, uses WebSocket)
 	r.With(
 		middleware.RequestID,
