@@ -412,10 +412,77 @@ func arpFrame(dst, src net.HardwareAddr, op uint16, sha net.HardwareAddr, spa ne
 }
 
 func ipv4Frame(dst, src net.HardwareAddr, srcIP net.IP, marker []byte) []byte {
-	frame := append(append(append([]byte{}, dst...), src...), 0x08, 0x00)
+	return ipv4FrameTo(dst, src, srcIP, bridgeIP, marker)
+}
+
+func ipv4FrameTo(dst, src net.HardwareAddr, srcIP, dstIP net.IP, marker []byte) []byte {
 	length := 20 + len(marker)
-	frame = append(frame, 0x45, 0, byte(length>>8), byte(length), 0, 0, 0, 0, 64, unix.IPPROTO_UDP, 0, 0)
-	return append(append(append(frame, srcIP...), bridgeIP...), marker...)
+	hdr := []byte{
+		0x45, 0, byte(length >> 8), byte(length),
+		0, 0, 0, 0,
+		64, unix.IPPROTO_UDP, 0, 0,
+		srcIP[0], srcIP[1], srcIP[2], srcIP[3],
+		dstIP[0], dstIP[1], dstIP[2], dstIP[3],
+	}
+	var sum uint32
+	for i := 0; i < len(hdr); i += 2 {
+		sum += uint32(hdr[i])<<8 | uint32(hdr[i+1])
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	csum := ^uint16(sum)
+	hdr[10], hdr[11] = byte(csum>>8), byte(csum)
+
+	frame := append(append(append([]byte{}, dst...), src...), 0x08, 0x00)
+	return append(append(frame, hdr...), marker...)
+}
+
+// TestIntraBridgeForwardDropBlocksL3GuestToGuest reproduces the L3 forwarding
+// bypass where a guest routes traffic for a neighbor VM's IP to the bridge MAC,
+// and verifies setupIPTablesRules's intra-bridge FORWARD DROP rule blocks it.
+func TestIntraBridgeForwardDropBlocksL3GuestToGuest(t *testing.T) {
+	br := enterGuestNetns(t)
+	require.NoError(t, os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0o644))
+	require.NoError(t, newIPTablesCommand("-P", "FORWARD", "ACCEPT").Run())
+
+	uplink := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "eth0"}, PeerName: "eth0-peer"}
+	require.NoError(t, netlink.LinkAdd(uplink))
+	require.NoError(t, netlink.LinkSetUp(uplink))
+	uplinkPeer, err := netlink.LinkByName("eth0-peer")
+	require.NoError(t, err)
+	require.NoError(t, netlink.LinkSetUp(uplinkPeer))
+
+	guestA := addBridgePort(t, br, "a", false)
+	guestB := addBridgePort(t, br, "b", false)
+	macA := guestA.Attrs().HardwareAddr
+	macB := guestB.Attrs().HardwareAddr
+
+	m := &manager{
+		config: &config.Config{
+			Network: config.NetworkConfig{
+				BridgeName:      "br0",
+				SubnetCIDR:      "10.0.0.0/24",
+				UplinkInterface: "eth0",
+			},
+		},
+	}
+	require.NoError(t, m.pinNeighbor(br, guestAIP, macA))
+	require.NoError(t, m.pinNeighbor(br, guestBIP, macB))
+
+	waitUp(t, "br0", "port-a", "port-b", "guest-a", "guest-b")
+	sendA := openPacketSocketFor(t, guestA, unix.ETH_P_IP)
+	recvB := openPacketSocketFor(t, guestB, unix.ETH_P_IP)
+
+	// Without the intra-bridge FORWARD DROP rule, a packet sent to the bridge MAC
+	// with guest B's IP is L3-routed back out br0 to guest B despite port isolation.
+	sendRawFrame(t, sendA, guestA, ipv4FrameTo(bridgeMAC, macA, guestAIP, guestBIP, []byte("before-drop")))
+	require.True(t, receivedMarker(recvB, []byte("before-drop")), "expected baseline L3 forwarding bypass before iptables setup")
+
+	// Installing hypeman's FORWARD rules must block the intra-bridge forwarded packet.
+	require.NoError(t, m.setupIPTablesRules(context.Background(), "10.0.0.0/24", "br0"))
+	sendRawFrame(t, sendA, guestA, ipv4FrameTo(bridgeMAC, macA, guestAIP, guestBIP, []byte("after-drop")))
+	assert.False(t, receivedMarker(recvB, []byte("after-drop")), "intra-bridge FORWARD DROP must block guest-to-guest L3 forwarding")
 }
 
 func ipv6Frame(dst, src net.HardwareAddr, marker []byte) []byte {

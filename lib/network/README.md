@@ -121,7 +121,8 @@ Hypeman provides a single default network that all instances can optionally conn
   - unknown-unicast flooding and MAC learning are off on each TAP, so a guest never receives frames addressed to another guest's MAC
   - a guest that uses any MAC other than its allocated one receives no inbound unicast
   - each TAP has a `clsact` qdisc whose ingress filters pass ARP and IPv4 from the guest only when the Ethernet source, ARP sender and IPv4 source are the guest's allocated MAC and address, and drop every other frame, including IPv6
-  - the host's neighbor entry for each guest address is permanent on the bridge, pointing at the guest's MAC, so ARP from another guest cannot redirect the host's traffic for it. Deleting a TAP removes the permanent entries that still point at its guest's MAC; an address that has since been handed to another guest keeps that guest's entry. The kernel flushes a bridge's neighbor entries, permanent ones included, when the bridge MAC changes, so the bridge should have a fixed MAC (systemd's default `MACAddressPolicy=persistent` gives it one)
+  - the host's neighbor entry for each guest address is permanent on the bridge, pointing at the guest's MAC, so ARP from another guest cannot redirect the host's traffic for it. Deleting a TAP removes the permanent entries that still point at its guest's MAC; an address that has since been handed to another guest keeps that guest's entry. The kernel flushes a bridge's neighbor entries, permanent ones included, when the bridge MAC changes, so Hypeman assigns a deterministic locally-administered MAC when creating the bridge (marking it `NET_ADDR_SET` instead of random) and leaves existing bridges' MACs unchanged across restarts
+  - an explicit iptables `FORWARD` `DROP` rule for intra-bridge traffic (`-i <bridge> -o <bridge> -j DROP`) blocks guest-to-guest L3 forwarding through the gateway even when `ip_forward=1` and the `FORWARD` chain policy is `ACCEPT`
 
 ### Name Uniqueness
 
@@ -331,8 +332,8 @@ identity reservation.
 **iptables rules:**
 - NAT for outbound connections
 - Stateful firewall (only allow ESTABLISHED,RELATED inbound)
-- Default DENY for forwarding
-- Rules added on Initialize, per-subnet basis
+- Explicit intra-bridge `FORWARD` `DROP` (`-i <bridge> -o <bridge> -j DROP`) to prevent guest-to-guest L3 routing through the gateway
+- Rules added on Initialize, per-bridge basis
 
 ## Testing
 
