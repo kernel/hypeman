@@ -53,6 +53,10 @@ oidc:
 | `otel_endpoint` | `OTEL_ENDPOINT` | An OTLP gRPC collector to push metrics to, as scheme, host and optional port, such as `http://collector:4317`; `http` means without TLS. Off by default. |
 | `env` | `ENV` | The deployment's name in the server's metrics, such as `production`, as the `deployment.environment.name` attribute. Empty by default. |
 
+Each instance starts with a random ID, written to its start log line as `instance_id`. Its metrics
+carry it as `service.instance.id` and as `hypeman_auth_instance`, which stays when a collector
+deletes `service.instance.id`.
+
 Create a signing key with `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256`.
 
 ### Issuers and rules

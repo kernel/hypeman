@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	otelruntime "go.opentelemetry.io/contrib/instrumentation/runtime"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
@@ -40,6 +41,8 @@ type Config struct {
 	SuccessfulGetSampleRatio float64
 	Version                  string
 	Env                      string
+	// ResourceAttributes are added to the resource every signal carries.
+	ResourceAttributes []attribute.KeyValue
 }
 
 // Provider holds initialized OTel providers.
@@ -81,10 +84,12 @@ func Init(ctx context.Context, cfg Config) (*Provider, func(context.Context) err
 		resource.Default(),
 		resource.NewWithAttributes(
 			semconv.SchemaURL,
-			semconv.ServiceName(cfg.ServiceName),
-			semconv.ServiceVersion(cfg.Version),
-			semconv.ServiceInstanceID(cfg.ServiceInstanceID),
-			semconv.DeploymentEnvironmentName(cfg.Env),
+			append([]attribute.KeyValue{
+				semconv.ServiceName(cfg.ServiceName),
+				semconv.ServiceVersion(cfg.Version),
+				semconv.ServiceInstanceID(cfg.ServiceInstanceID),
+				semconv.DeploymentEnvironmentName(cfg.Env),
+			}, cfg.ResourceAttributes...)...,
 		),
 	)
 	if err != nil {
