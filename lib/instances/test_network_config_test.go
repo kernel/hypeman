@@ -543,6 +543,7 @@ func cleanupTestNetworkArtifacts(bridgeName, subnetCIDR string) {
 	deleteIPTablesRulesByComment("nat", "POSTROUTING", "hypeman-nat-"+bridgeSuffix)
 	deleteIPTablesRulesByComment("", "FORWARD", "hypeman-fwd-out-"+bridgeSuffix)
 	deleteIPTablesRulesByComment("", "FORWARD", "hypeman-fwd-in-"+bridgeSuffix)
+	deleteIPTablesRulesByComment("", "FORWARD", "hypeman-fwd-isolate-"+bridgeSuffix)
 }
 
 // isNoSuchObjectErr reports whether an `ip` command output indicates the object

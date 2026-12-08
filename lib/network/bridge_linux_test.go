@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/kernel/hypeman/cmd/api/config"
@@ -15,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 )
 
 func TestParseBridgeFilters(t *testing.T) {
@@ -231,4 +234,236 @@ func hasUsableNeighbor(t *testing.T, bridge *netlink.Bridge, ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+func TestDeriveBridgeMAC(t *testing.T) {
+	mac1 := deriveBridgeMAC("vmbr0", "172.30.0.0/16")
+	mac2 := deriveBridgeMAC("vmbr0", "172.30.0.0/16")
+	assert.Equal(t, mac1, mac2, "bridge MAC should be deterministic")
+	require.Len(t, mac1, 6)
+	assert.Equal(t, byte(0x02), mac1[0]&0x03, "bridge MAC should be locally administered and unicast")
+	assert.False(t, mac1[0] == 0x02 && mac1[1] == 0x00 && mac1[2] == 0x00, "bridge MAC must not collide with guest MAC prefix")
+
+	diffName := deriveBridgeMAC("vmbr1", "172.30.0.0/16")
+	diffSubnet := deriveBridgeMAC("vmbr0", "10.102.0.0/16")
+	assert.NotEqual(t, mac1, diffName)
+	assert.NotEqual(t, mac1, diffSubnet)
+}
+
+func TestForwardRuleMatchesOutput(t *testing.T) {
+	output := `Chain FORWARD (policy ACCEPT 0 packets, 0 bytes)
+num   pkts bytes target     prot opt in     out     source               destination
+1        0     0 ACCEPT     all  --  br1    eth0    0.0.0.0/0            0.0.0.0/0            ctstate NEW,RELATED,ESTABLISHED /* hypeman-fwd-out-br1 */
+2        0     0 ACCEPT     all  --  eth0   br1     0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED /* hypeman-fwd-in-br1 */
+3        0     0 DROP       all  --  br1    br1     0.0.0.0/0            0.0.0.0/0            /* hypeman-fwd-isolate-br1 */
+4        0     0 DROP       all  --  br10   br10    0.0.0.0/0            0.0.0.0/0            /* hypeman-fwd-isolate-br10 */
+`
+
+	assert.True(t, forwardRuleMatchesOutput(output, "br1", "eth0", "ACCEPT", "hypeman-fwd-out-br1", 1))
+	assert.True(t, forwardRuleMatchesOutput(output, "eth0", "br1", "ACCEPT", "hypeman-fwd-in-br1", 2))
+	assert.True(t, forwardRuleMatchesOutput(output, "br1", "br1", "DROP", "hypeman-fwd-isolate-br1", 3))
+	assert.True(t, forwardRuleMatchesOutput(output, "br10", "br10", "DROP", "hypeman-fwd-isolate-br10", 4))
+
+	// Wrong position, target, or interfaces must not match.
+	assert.False(t, forwardRuleMatchesOutput(output, "br1", "br1", "DROP", "hypeman-fwd-isolate-br1", 2))
+	assert.False(t, forwardRuleMatchesOutput(output, "br1", "br1", "ACCEPT", "hypeman-fwd-isolate-br1", 3))
+	assert.False(t, forwardRuleMatchesOutput(output, "br1", "eth0", "DROP", "hypeman-fwd-isolate-br1", 3))
+
+	// Exact comment matching: br1 must not match br10's rule even if br1's own rule is absent.
+	onlyBr10 := `Chain FORWARD (policy ACCEPT 0 packets, 0 bytes)
+num   pkts bytes target     prot opt in     out     source               destination
+3        0     0 DROP       all  --  br1    br1     0.0.0.0/0            0.0.0.0/0            /* hypeman-fwd-isolate-br10 */
+`
+	assert.False(t, forwardRuleMatchesOutput(onlyBr10, "br1", "br1", "DROP", "hypeman-fwd-isolate-br1", 3))
+
+	// Duplicate comment entries must trigger cleanup/reinsertion.
+	duplicated := output + "5        0     0 DROP       all  --  br1    br1     0.0.0.0/0            0.0.0.0/0            /* hypeman-fwd-isolate-br1 */\n"
+	assert.False(t, forwardRuleMatchesOutput(duplicated, "br1", "br1", "DROP", "hypeman-fwd-isolate-br1", 3))
+}
+
+// enterIsolatedNetns creates a throwaway network namespace with ip_forward=1
+// and a veth uplink interface so bridge and iptables tests cannot affect host state.
+func enterIsolatedNetns(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("Skipping test that requires root")
+	}
+
+	runtime.LockOSThread()
+	orig, err := netns.Get()
+	require.NoError(t, err)
+	ns, err := netns.New()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, netns.Set(orig))
+		ns.Close()
+		orig.Close()
+		runtime.UnlockOSThread()
+	})
+
+	require.NoError(t, os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0o644))
+	uplink := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "eth0"}, PeerName: "eth0-peer"}
+	require.NoError(t, netlink.LinkAdd(uplink))
+	require.NoError(t, netlink.LinkSetUp(uplink))
+	peer, err := netlink.LinkByName("eth0-peer")
+	require.NoError(t, err)
+	require.NoError(t, netlink.LinkSetUp(peer))
+	require.NoError(t, netlink.AddrAdd(uplink, &netlink.Addr{
+		IPNet: &net.IPNet{IP: net.IPv4(192, 0, 2, 2), Mask: net.CIDRMask(24, 32)},
+	}))
+}
+
+func TestCreateBridgeSetsFixedMACAndPreservesExisting(t *testing.T) {
+	enterIsolatedNetns(t)
+	ctx := context.Background()
+
+	const bridgeName = "vmbr0"
+	const subnet = "172.30.0.0/16"
+	const gateway = "172.30.0.1"
+
+	m := &manager{
+		config: &config.Config{
+			Network: config.NetworkConfig{
+				BridgeName:      bridgeName,
+				SubnetCIDR:      subnet,
+				UplinkInterface: "eth0",
+			},
+		},
+	}
+
+	require.NoError(t, m.createBridge(ctx, bridgeName, gateway, subnet))
+
+	br, err := netlink.LinkByName(bridgeName)
+	require.NoError(t, err)
+	wantMAC := deriveBridgeMAC(bridgeName, subnet)
+	assert.Equal(t, wantMAC, br.Attrs().HardwareAddr)
+
+	// Pin a permanent neighbor entry, then churn a port with a strictly lower
+	// MAC. If the bridge had a random MAC (NET_ADDR_RANDOM), Linux would adopt
+	// the port's lower MAC and flush the permanent neighbor entry.
+	guestIP := net.IPv4(172, 30, 0, 2).To4()
+	guestMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}
+	require.NoError(t, m.pinNeighbor(br, guestIP, guestMAC))
+
+	port := &netlink.Veth{
+		LinkAttrs: netlink.LinkAttrs{Name: "p-low", HardwareAddr: net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}},
+		PeerName:  "g-low",
+	}
+	require.NoError(t, netlink.LinkAdd(port))
+	require.NoError(t, netlink.LinkSetMaster(port, br))
+	require.NoError(t, netlink.LinkSetUp(port))
+	peer, err := netlink.LinkByName("g-low")
+	require.NoError(t, err)
+	require.NoError(t, netlink.LinkSetUp(peer))
+
+	brAfterAdd, err := netlink.LinkByName(bridgeName)
+	require.NoError(t, err)
+	assert.Equal(t, wantMAC, brAfterAdd.Attrs().HardwareAddr, "bridge MAC must not drift when port with lower MAC is attached")
+	assertPinned(t, brAfterAdd, guestIP, guestMAC)
+
+	require.NoError(t, netlink.LinkDel(port))
+	brAfterDel, err := netlink.LinkByName(bridgeName)
+	require.NoError(t, err)
+	assert.Equal(t, wantMAC, brAfterDel.Attrs().HardwareAddr, "bridge MAC must not drift when port is removed")
+	assertPinned(t, brAfterDel, guestIP, guestMAC)
+
+	// Existing bridges must keep their MAC on restart so live neighbor entries
+	// and guests' cached gateway MACs are not invalidated.
+	existingMAC := net.HardwareAddr{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}
+	existingBr := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "vmbr1", HardwareAddr: existingMAC}}
+	require.NoError(t, netlink.LinkAdd(existingBr))
+	require.NoError(t, netlink.LinkSetUp(existingBr))
+	require.NoError(t, netlink.AddrAdd(existingBr, &netlink.Addr{
+		IPNet: &net.IPNet{IP: net.IPv4(172, 31, 0, 1), Mask: net.CIDRMask(16, 32)},
+	}))
+
+	mExisting := &manager{
+		config: &config.Config{
+			Network: config.NetworkConfig{
+				BridgeName:      "vmbr1",
+				SubnetCIDR:      "172.31.0.0/16",
+				UplinkInterface: "eth0",
+			},
+		},
+	}
+	require.NoError(t, mExisting.createBridge(ctx, "vmbr1", "172.31.0.1", "172.31.0.0/16"))
+
+	gotExisting, err := netlink.LinkByName("vmbr1")
+	require.NoError(t, err)
+	assert.Equal(t, existingMAC, gotExisting.Attrs().HardwareAddr, "existing bridge MAC must not be overwritten")
+}
+
+func TestSetupIPTablesRulesForwardIsolation(t *testing.T) {
+	enterIsolatedNetns(t)
+	ctx := context.Background()
+
+	m1 := &manager{
+		config: &config.Config{
+			Network: config.NetworkConfig{
+				BridgeName:      "br1",
+				SubnetCIDR:      "172.30.0.0/16",
+				UplinkInterface: "eth0",
+			},
+		},
+	}
+
+	require.NoError(t, m1.setupIPTablesRules(ctx, "172.30.0.0/16", "br1"))
+
+	assert.True(t, m1.isForwardRuleCorrect("br1", "eth0", "ACCEPT", "hypeman-fwd-out-br1", 1))
+	assert.True(t, m1.isForwardRuleCorrect("eth0", "br1", "ACCEPT", "hypeman-fwd-in-br1", 2))
+	assert.True(t, m1.isForwardRuleCorrect("br1", "br1", "DROP", "hypeman-fwd-isolate-br1", 3))
+	assert.Equal(t, 3, m1.lastHypemanForwardRulePosition())
+
+	// Idempotent re-run keeps the exact rules in place.
+	require.NoError(t, m1.setupIPTablesRules(ctx, "172.30.0.0/16", "br1"))
+	assert.True(t, m1.isForwardRuleCorrect("br1", "eth0", "ACCEPT", "hypeman-fwd-out-br1", 1))
+	assert.True(t, m1.isForwardRuleCorrect("eth0", "br1", "ACCEPT", "hypeman-fwd-in-br1", 2))
+	assert.True(t, m1.isForwardRuleCorrect("br1", "br1", "DROP", "hypeman-fwd-isolate-br1", 3))
+
+	// Corrupt ordering, target, and add a duplicate: setupIPTablesRules must recover.
+	require.NoError(t, newIPTablesCommand("-I", "FORWARD", "1", "-j", "RETURN").Run())
+	require.NoError(t, newIPTablesCommand("-A", "FORWARD", "-i", "br1", "-o", "br1",
+		"-m", "comment", "--comment", "hypeman-fwd-isolate-br1", "-j", "ACCEPT").Run())
+
+	require.NoError(t, m1.setupIPTablesRules(ctx, "172.30.0.0/16", "br1"))
+	assert.True(t, m1.isForwardRuleCorrect("br1", "eth0", "ACCEPT", "hypeman-fwd-out-br1", 1))
+	assert.True(t, m1.isForwardRuleCorrect("eth0", "br1", "ACCEPT", "hypeman-fwd-in-br1", 2))
+	assert.True(t, m1.isForwardRuleCorrect("br1", "br1", "DROP", "hypeman-fwd-isolate-br1", 3))
+
+	// ensureDockerForwardJump inserts after all three hypeman rules (position 4).
+	require.NoError(t, newIPTablesCommand("-N", "DOCKER-FORWARD").Run())
+	require.NoError(t, m1.setupIPTablesRules(ctx, "172.30.0.0/16", "br1"))
+	out, err := newIPTablesCommand("-L", "FORWARD", "--line-numbers", "-n", "-v").Output()
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "\n4 ")
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "4 ") {
+			assert.Contains(t, line, "DOCKER-FORWARD")
+		}
+	}
+
+	// A second manager whose bridge name shares a prefix ("br10" vs "br1") must not
+	// clobber br1's rules, and deleting br1's rule must leave br10's intact.
+	m10 := &manager{
+		config: &config.Config{
+			Network: config.NetworkConfig{
+				BridgeName:      "br10",
+				SubnetCIDR:      "172.31.0.0/16",
+				UplinkInterface: "eth0",
+			},
+		},
+	}
+	require.NoError(t, m10.setupIPTablesRules(ctx, "172.31.0.0/16", "br10"))
+	assert.True(t, m10.isForwardRuleCorrect("br10", "br10", "DROP", "hypeman-fwd-isolate-br10", 3))
+
+	outAfterSecond, err := newIPTablesCommand("-S", "FORWARD").Output()
+	require.NoError(t, err)
+	assert.Contains(t, string(outAfterSecond), "--comment hypeman-fwd-isolate-br1 -j DROP", "br1 isolation rule should still be present")
+	assert.Contains(t, string(outAfterSecond), "--comment hypeman-fwd-isolate-br10 -j DROP", "br10 isolation rule should be present")
+
+	m1.deleteForwardRuleByComment("hypeman-fwd-isolate-br1")
+	outAfterDelete, err := newIPTablesCommand("-S", "FORWARD").Output()
+	require.NoError(t, err)
+	assert.NotContains(t, string(outAfterDelete), "--comment hypeman-fwd-isolate-br1 -j DROP")
+	assert.Contains(t, string(outAfterDelete), "--comment hypeman-fwd-isolate-br10 -j DROP")
 }

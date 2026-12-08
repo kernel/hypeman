@@ -14,6 +14,7 @@ func TestRuleCommentPattern(t *testing.T) {
 	}{
 		{"hypeman-fwd-in-hm00c0a001", "hm00c0a001"},
 		{"hypeman-fwd-out-ha00c0a001", "ha00c0a001"},
+		{"hypeman-fwd-isolate-hm00c0a001", "hm00c0a001"},
 		{"hypeman-nat-hi00c0a001", "hi00c0a001"},
 		{"hypeman-fwd-in-hm1", "hm1"},
 	}
@@ -26,6 +27,7 @@ func TestRuleCommentPattern(t *testing.T) {
 	rejected := []string{
 		"hypeman-fwd-in-vmbr0",
 		"hypeman-fwd-out-vmbr0",
+		"hypeman-fwd-isolate-vmbr0",
 		"hypeman-nat-vmbr0",
 		"hypeman-fwd-in-hm",
 		"hypeman-fwd-in-hmxyz",
