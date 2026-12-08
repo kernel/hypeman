@@ -22,6 +22,7 @@ import (
 	"github.com/kernel/hypeman/lib/authserver"
 	"github.com/kernel/hypeman/lib/oidcfederation"
 	"github.com/kernel/hypeman/lib/otel"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func main() {
@@ -41,9 +42,16 @@ func run(log *slog.Logger) error {
 	defer stop()
 
 	// Instances behind one address push the same metrics. Without an ID of
-	// its own each one overwrites the others' series at the collector.
+	// its own each one overwrites the others' series at the collector. A
+	// collector may delete service.instance.id to keep the number of series
+	// down, so the ID is also sent under a name of the server's own.
 	instanceID := uuid.NewString()
-	telemetryConfig := otel.Config{ServiceName: "hypeman-auth", ServiceInstanceID: instanceID, Env: cfg.Env}
+	telemetryConfig := otel.Config{
+		ServiceName:        "hypeman-auth",
+		ServiceInstanceID:  instanceID,
+		Env:                cfg.Env,
+		ResourceAttributes: []attribute.KeyValue{attribute.String("hypeman_auth_instance", instanceID)},
+	}
 	if cfg.OtelEndpoint != "" {
 		// Only the scheme, host and port reach the gRPC client, so anything
 		// else in the URL would be dropped without a word.
