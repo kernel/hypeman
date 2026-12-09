@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 )
@@ -246,4 +248,25 @@ func TestNoGuestHoldCheckerStandsByAsBefore(t *testing.T) {
 	h := newGuestHoldHarness(t, "inst-no-checker", nil)
 	h.fire()
 	assert.Equal(t, []string{h.inst.ID}, h.store.standbyCalls())
+}
+
+func TestGuestHoldCheckCancelledByShutdownIsNotAnError(t *testing.T) {
+	t.Parallel()
+
+	checker := &fakeGuestHold{answers: []guestHoldAnswer{{err: context.Canceled}}}
+	h := newGuestHoldHarness(t, "inst-shutdown", checker)
+	reader := sdkmetric.NewManualReader()
+	h.controller.metrics = newMetrics(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test"), nil, h.controller)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.Equal(t, guestHoldMiss, h.controller.checkGuestHold(ctx, h.inst.ID))
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			assert.NotEqual(t, "hypeman_auto_standby_guest_hold_check_errors_total", m.Name, "a shutdown is not a check error")
+		}
+	}
 }
