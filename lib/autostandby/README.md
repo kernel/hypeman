@@ -53,9 +53,10 @@ does not show up as inbound traffic (a long build, a scheduled job, a download).
 
 At boot, init mounts a small tmpfs at `/opt/hypeman/stz` and creates
 `/opt/hypeman/stz/hold`, an append-only file any user can append to. Appending
-`+` takes a hold and appending `-` releases it; every other byte is ignored. The
-VM is held while the count of `+` minus `-` is above zero. The file cannot be
-overwritten, truncated, or deleted, so one program cannot drop another's hold.
+`+` takes a hold and appending `-` releases one; every other byte is ignored, and
+so is a `-` with no hold outstanding. The VM is held while any hold is
+outstanding. The file cannot be overwritten, truncated, or deleted, so one
+program cannot drop another's hold.
 
 ```sh
 printf + >> /opt/hypeman/stz/hold   # hold
@@ -67,7 +68,8 @@ asks the guest agent whether it is holding, with a 2 second timeout:
 
 - holding: standby waits one more idle window, then Hypeman asks again. The status
   endpoint reports reason `held_by_guest` meanwhile
-- not holding, or an agent too old to know about holds: standby proceeds
+- not holding, an agent too old to know about holds, or an instance created
+  without the guest agent: standby proceeds
 - no answer: standby waits one more idle window. After 3 failed checks in a row
   the guest is treated as not holding, so a broken agent cannot keep a VM awake
 
