@@ -101,6 +101,10 @@ func main() {
 		dropToShell()
 	}
 
+	// Phase 6.25: Give guest programs a way to hold the VM out of auto-standby.
+	// Non-fatal: without it the VM is simply never held.
+	setupStandbyHold(log, "/overlay/newroot")
+
 	// Phase 6.5: Register Rosetta x86-64 emulation if enabled. Non-fatal:
 	// arm64 workloads still run; only amd64 execution is affected.
 	if cfg.EnableRosetta {

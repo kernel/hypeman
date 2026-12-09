@@ -1,0 +1,52 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
+)
+
+// standbyHoldDir is where guest programs find the standby hold file. The guest
+// agent reads it when the host asks whether the VM may auto-standby.
+const standbyHoldDir = "/opt/hypeman/stz"
+
+// fsAppendFL is FS_APPEND_FL from linux/fs.h, which x/sys/unix does not export.
+const fsAppendFL = 0x00000020
+
+// setupStandbyHold mounts a small tmpfs at standbyHoldDir under newroot and
+// creates an append-only hold file any user can append to. Append-only keeps
+// one program from erasing another's "+" by truncating, rewriting, or deleting
+// the file.
+func setupStandbyHold(log *Logger, newroot string) {
+	if err := createStandbyHold(filepath.Join(newroot, standbyHoldDir)); err != nil {
+		log.Error("hypeman-init:standby-hold", "failed to set up standby hold file", err)
+		return
+	}
+	log.Info("hypeman-init:standby-hold", "standby hold file ready")
+}
+
+func createStandbyHold(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", dir, err)
+	}
+	if err := unix.Mount("tmpfs", dir, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=64m,mode=0755"); err != nil {
+		return fmt.Errorf("mount tmpfs at %s: %w", dir, err)
+	}
+
+	path := filepath.Join(dir, "hold")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	defer f.Close()
+	// OpenFile's mode is filtered by the umask.
+	if err := f.Chmod(0o666); err != nil {
+		return fmt.Errorf("chmod %s: %w", path, err)
+	}
+	if err := unix.IoctlSetPointerInt(int(f.Fd()), unix.FS_IOC_SETFLAGS, fsAppendFL); err != nil {
+		return fmt.Errorf("set append-only on %s: %w", path, err)
+	}
+	return nil
+}
