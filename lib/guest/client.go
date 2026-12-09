@@ -1022,6 +1022,28 @@ func GetAgentInfo(ctx context.Context, dialer hypervisor.VsockDialer) (*GetAgent
 	return info, nil
 }
 
+// GetStandbyHold reports whether a program in the guest is holding the VM out
+// of auto-standby. An agent that predates the hold answers Unimplemented, which
+// is returned unchanged in the error chain for the caller to treat as no hold.
+func GetStandbyHold(ctx context.Context, dialer hypervisor.VsockDialer) (bool, error) {
+	grpcConn, err := GetOrCreateConn(ctx, dialer)
+	if err != nil {
+		if isRetryableConnectionError(err) {
+			CloseConn(dialer.Key())
+		}
+		return false, fmt.Errorf("get grpc connection: %w", err)
+	}
+
+	resp, err := NewGuestServiceClient(grpcConn).GetStandbyHold(ctx, &GetStandbyHoldRequest{})
+	if err != nil {
+		if isRetryableConnectionError(err) {
+			CloseConn(dialer.Key())
+		}
+		return false, fmt.Errorf("standby hold RPC: %w", err)
+	}
+	return resp.Holding, nil
+}
+
 // ShutdownInstance sends a shutdown signal to the guest VM's init process (PID 1).
 // The guest-agent forwards the signal to init, which forwards it to the entrypoint.
 // sig is the signal number to send (0 = SIGTERM default).
