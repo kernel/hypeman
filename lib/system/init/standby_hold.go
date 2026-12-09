@@ -34,8 +34,16 @@ func createStandbyHold(dir string) error {
 	if err := unix.Mount("tmpfs", dir, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=64m,mode=0755"); err != nil {
 		return fmt.Errorf("mount tmpfs at %s: %w", dir, err)
 	}
+	// A hold file that is not append-only would let one program erase
+	// another's hold, so a failure past this point leaves no file at all.
+	if err := createAppendOnlyHold(filepath.Join(dir, "hold")); err != nil {
+		_ = unix.Unmount(dir, unix.MNT_DETACH)
+		return err
+	}
+	return nil
+}
 
-	path := filepath.Join(dir, "hold")
+func createAppendOnlyHold(path string) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", path, err)
