@@ -15,7 +15,7 @@ const standbyHoldDir = "/opt/hypeman/stz"
 // fsAppendFL is FS_APPEND_FL from linux/fs.h, which x/sys/unix does not export.
 const fsAppendFL = 0x00000020
 
-// setupStandbyHold mounts a small tmpfs at standbyHoldDir under newroot and
+// setupStandbyHold mounts a tmpfs at standbyHoldDir under newroot and
 // creates an append-only hold file any user can append to. Append-only keeps
 // one program from erasing another's "+" by truncating, rewriting, or deleting
 // the file.
@@ -31,7 +31,11 @@ func createStandbyHold(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
 	}
-	if err := unix.Mount("tmpfs", dir, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=64m,mode=0755"); err != nil {
+	// The hold file grows a byte per hold and release and is never compacted.
+	// tmpfs only uses memory for bytes written, so the cap costs nothing until
+	// it is reached; a quarter of guest memory makes that take months even for
+	// a busy guest, and keeps the file from running the guest out of memory.
+	if err := unix.Mount("tmpfs", dir, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=25%,mode=0755"); err != nil {
 		return fmt.Errorf("mount tmpfs at %s: %w", dir, err)
 	}
 	// A hold file that is not append-only would let one program erase

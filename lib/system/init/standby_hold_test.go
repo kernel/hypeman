@@ -22,7 +22,10 @@ func TestCreateStandbyHoldIsAppendOnly(t *testing.T) {
 	var fs unix.Statfs_t
 	require.NoError(t, unix.Statfs(dir, &fs))
 	assert.EqualValues(t, unix.TMPFS_MAGIC, fs.Type)
-	assert.EqualValues(t, 64<<20, fs.Blocks*uint64(fs.Bsize))
+	var sys unix.Sysinfo_t
+	require.NoError(t, unix.Sysinfo(&sys))
+	quarter := uint64(sys.Totalram) * uint64(sys.Unit) / 4
+	assert.InDelta(t, quarter, fs.Blocks*uint64(fs.Bsize), float64(os.Getpagesize()), "capped at a quarter of memory")
 
 	path := filepath.Join(dir, "hold")
 	info, err := os.Stat(path)
