@@ -57,7 +57,7 @@ func (m *manager) ObservePeakMemoryRSS(ctx context.Context, id string, rssBytes 
 		return
 	}
 
-	lock, created := m.loadOrStoreInstanceLock(id)
+	lock := m.getInstanceLock(id)
 	if !lock.TryLock() {
 		return
 	}
@@ -65,7 +65,7 @@ func (m *manager) ObservePeakMemoryRSS(ctx context.Context, id string, rssBytes 
 
 	meta, err := m.loadMetadata(id)
 	if err != nil {
-		if created || errors.Is(err, ErrNotFound) {
+		if errors.Is(err, ErrNotFound) {
 			m.instanceLocks.CompareAndDelete(id, lock)
 		}
 		return

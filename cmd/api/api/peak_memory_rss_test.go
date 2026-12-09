@@ -15,7 +15,7 @@ func TestPeakMemoryRSSOAPIMapping(t *testing.T) {
 	require.NotNil(t, inst.PeakMemoryRssBytes)
 	require.Equal(t, peak, *inst.PeakMemoryRssBytes)
 
-	stats := vmStatsToOAPI(&vm_metrics.VMStats{PeakMemoryRSSBytes: peak})
+	stats := vmStatsToOAPI(&vm_metrics.VMStats{PeakMemoryRSSBytes: uint64(peak)})
 	require.NotNil(t, stats.PeakMemoryRssBytes)
 	require.Equal(t, peak, *stats.PeakMemoryRssBytes)
 

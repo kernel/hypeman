@@ -321,7 +321,6 @@ func (m *manager) stopInstance(
 		log.ErrorContext(ctx, "failed to save metadata", "instance_id", id, "error", err)
 		return nil, fmt.Errorf("save metadata: %w", err)
 	}
-	m.rememberPeakMemoryRSS(id, stored.PeakMemoryRSSBytes)
 
 	// 11. Persist exit info from serial console (under lock, safe from races)
 	m.persistExitInfo(ctx, id)

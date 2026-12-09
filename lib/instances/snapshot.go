@@ -398,7 +398,6 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 			return nil, fmt.Errorf("save restored metadata: %w", err)
 		}
 	}
-	m.rememberPeakMemoryRSS(id, restored.PeakMemoryRSSBytes)
 
 	switch rec.Snapshot.Kind {
 	case SnapshotKindStandby:

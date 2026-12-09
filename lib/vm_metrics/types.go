@@ -14,7 +14,7 @@ type VMStats struct {
 
 	// Memory stats (from /proc/<pid>/statm)
 	MemoryRSSBytes     uint64 // Resident Set Size - actual physical memory used
-	PeakMemoryRSSBytes int64  // Lifetime high-water RSS in bytes
+	PeakMemoryRSSBytes uint64 // Lifetime high-water RSS in bytes
 	MemoryVMSBytes     uint64 // Virtual Memory Size - total allocated virtual memory
 
 	// Network stats (from TAP interface)

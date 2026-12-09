@@ -450,12 +450,6 @@ func (s *ApiService) GetInstance(ctx context.Context, request oapi.GetInstanceRe
 			Message: "resource not resolved",
 		}, nil
 	}
-	if inst.State == instances.StateRunning || inst.State == instances.StateInitializing {
-		if rssBytes, err := vm_metrics.ReadInstanceMemoryRSSBytes(inst.HypervisorPID, inst.VMStoragePath()); err == nil && rssBytes > inst.PeakMemoryRSSBytes {
-			inst.PeakMemoryRSSBytes = rssBytes
-			s.InstanceManager.ObservePeakMemoryRSS(ctx, inst.Id, rssBytes)
-		}
-	}
 	return oapi.GetInstance200JSONResponse(instanceToOAPI(*inst)), nil
 }
 
@@ -484,7 +478,7 @@ func (s *ApiService) GetInstanceStats(ctx context.Context, request oapi.GetInsta
 
 	// Collect stats using vm_metrics manager
 	vmStats := s.VMMetricsManager.GetInstanceStats(ctx, info)
-	vmStats.PeakMemoryRSSBytes = max(inst.PeakMemoryRSSBytes, int64(vmStats.MemoryRSSBytes))
+	vmStats.PeakMemoryRSSBytes = max(uint64(max(inst.PeakMemoryRSSBytes, 0)), vmStats.MemoryRSSBytes)
 
 	// Map domain type to API type
 	return oapi.GetInstanceStats200JSONResponse(vmStatsToOAPI(vmStats)), nil
@@ -505,7 +499,7 @@ func vmStatsToOAPI(s *vm_metrics.VMStats) oapi.InstanceStats {
 		MemoryUtilizationRatio: s.MemoryUtilizationRatio(),
 	}
 	if s.PeakMemoryRSSBytes > 0 {
-		stats.PeakMemoryRssBytes = lo.ToPtr(s.PeakMemoryRSSBytes)
+		stats.PeakMemoryRssBytes = lo.ToPtr(int64(s.PeakMemoryRSSBytes))
 	}
 	return stats
 }

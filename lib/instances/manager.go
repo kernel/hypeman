@@ -421,7 +421,6 @@ func (m *manager) maybePersistBootMarkers(ctx context.Context, id string) {
 }
 
 func (m *manager) finalizeResolvedInstance(ctx context.Context, inst *Instance) {
-	m.rememberPeakMemoryRSS(inst.Id, inst.PeakMemoryRSSBytes)
 	if inst.State == StateStopped && inst.ExitCode != nil {
 		m.maybePersistExitInfo(ctx, inst.Id)
 	}

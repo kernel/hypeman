@@ -273,7 +273,6 @@ func (m *manager) standbyInstance(
 		// Return the record standby reached so the caller can persist it before restoring.
 		return &Instance{StoredMetadata: meta.StoredMetadata}, fmt.Errorf("save metadata: %w", err)
 	}
-	m.rememberPeakMemoryRSS(id, stored.PeakMemoryRSSBytes)
 
 	// Record metrics
 	if m.metrics != nil {
