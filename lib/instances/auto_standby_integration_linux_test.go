@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kernel/hypeman/lib/autostandby"
+	"github.com/kernel/hypeman/lib/guest"
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -90,6 +91,18 @@ func (s integrationAutoStandbyStore) SubscribeInstanceEvents() (<-chan autostand
 	return dst, unsub, nil
 }
 
+type integrationGuestHold struct {
+	manager *manager
+}
+
+func (g integrationGuestHold) GuestHoldsStandby(ctx context.Context, id string) (bool, error) {
+	dialer, err := g.manager.GetVsockDialer(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return guest.GetStandbyHold(ctx, dialer)
+}
+
 func setupAutoStandbyE2EInstanceFor(t *testing.T, ctx context.Context, name string, hvType hypervisor.Type) (*manager, *autostandby.ConntrackSource, *Instance) {
 	t.Helper()
 
@@ -155,6 +168,7 @@ func startAutoStandbyE2EController(t *testing.T, ctx context.Context, mgr *manag
 		autostandby.ControllerOptions{
 			Log:            slog.Default(),
 			ReconnectDelay: 250 * time.Millisecond,
+			GuestHold:      integrationGuestHold{manager: mgr},
 		},
 	)
 	go func() {
@@ -424,6 +438,71 @@ func autoStandbyHoldStandbyScenario(t *testing.T, hvType hypervisor.Type) {
 	require.Equal(t, StateStandby, inst.State)
 }
 
+func TestAutoStandbyCloudHypervisorGuestHold(t *testing.T) {
+	autoStandbyGuestHoldScenario(t, hypervisor.TypeCloudHypervisor)
+}
+
+// A program in the guest appends "+" to the hold file to keep an idle VM out
+// of standby and "-" to let it go. The file is append-only, so even root in
+// the guest cannot overwrite or delete it.
+func autoStandbyGuestHoldScenario(t *testing.T, hvType hypervisor.Type) {
+	requireAutoStandbyE2EManualRun(t)
+	requireKVMAccess(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	mgr, connSource, inst := setupAutoStandbyE2EInstanceFor(t, ctx, "auto-standby-e2e-guest-hold", hvType)
+	instanceID := inst.Id
+	const holdPath = "/opt/hypeman/stz/hold"
+	idleTimeout := 3 * time.Second
+
+	guestSh := func(script string) (string, int) {
+		t.Helper()
+		output, exitCode, err := execCommandWithRetry(ctx, inst, 10*time.Second, "/bin/sh", "-c", script)
+		require.NoError(t, err)
+		return output, exitCode
+	}
+
+	output, exitCode := guestSh("su -s /bin/sh nobody -c 'printf + >> " + holdPath + "'")
+	require.Equal(t, 0, exitCode, "a non-root process must be able to append: %s", output)
+
+	output, exitCode = guestSh("printf x > " + holdPath)
+	require.NotEqual(t, 0, exitCode, "overwriting the hold file must fail: %s", output)
+	output, exitCode = guestSh("rm -f " + holdPath)
+	require.NotEqual(t, 0, exitCode, "deleting the hold file must fail: %s", output)
+	output, exitCode = guestSh("cat " + holdPath)
+	require.Equal(t, 0, exitCode, output)
+	require.Equal(t, "+", output)
+
+	controller := startAutoStandbyE2EController(t, ctx, mgr, connSource)
+
+	// Several idle windows pass with the hold in place.
+	time.Sleep(4 * idleTimeout)
+	current, err := mgr.GetInstance(ctx, instanceID)
+	require.NoError(t, err)
+	require.Equal(t, StateRunning, current.State, "instance must stay running while the guest holds")
+	snapshot := controller.Describe(autostandby.Instance{
+		ID:             current.Id,
+		Name:           current.Name,
+		State:          string(current.State),
+		NetworkEnabled: current.NetworkEnabled,
+		IP:             current.IP,
+		AutoStandby:    current.AutoStandby,
+	})
+	require.Equal(t, autostandby.ReasonHeldByGuest, snapshot.Reason)
+
+	output, exitCode = guestSh("printf - >> " + holdPath)
+	require.Equal(t, 0, exitCode, output)
+	released := time.Now()
+
+	inst, err = waitForInstanceState(ctx, mgr, instanceID, StateStandby, 30*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, StateStandby, inst.State)
+	// One idle window, plus the time standby itself takes to snapshot.
+	require.Less(t, time.Since(released), idleTimeout+15*time.Second)
+}
+
 // Firecracker variants of the auto-standby scenarios. They run jailed when the
 // test binary is started with the jailer enabled.
 func TestAutoStandbyFirecrackerActiveInboundTCP(t *testing.T) {
@@ -436,6 +515,10 @@ func TestAutoStandbyFirecrackerHalfOpenInboundTCP(t *testing.T) {
 
 func TestAutoStandbyFirecrackerHoldStandby(t *testing.T) {
 	autoStandbyHoldStandbyScenario(t, hypervisor.TypeFirecracker)
+}
+
+func TestAutoStandbyFirecrackerGuestHold(t *testing.T) {
+	autoStandbyGuestHoldScenario(t, hypervisor.TypeFirecracker)
 }
 
 // An idle instance whose auto-standby policy is disabled must not go to standby,
