@@ -51,8 +51,9 @@ This keeps the restart behavior conservative about current traffic while still a
 A program inside the guest can keep an idle VM out of auto-standby, for work that
 does not show up as inbound traffic (a long build, a scheduled job, a download).
 
-At boot, init mounts a small tmpfs at `/opt/hypeman/stz` and creates
-`/opt/hypeman/stz/hold`, an append-only file any user can append to. Appending
+At boot, init mounts a tmpfs capped at a quarter of guest memory at
+`/opt/hypeman/stz` and creates `/opt/hypeman/stz/hold`, an append-only file any
+user can append to. Appending
 `+` takes a hold and appending `-` releases one; every other byte is ignored, and
 so is a `-` with no hold outstanding. The VM is held while any hold is
 outstanding. The file cannot be overwritten, truncated, or deleted, so one
