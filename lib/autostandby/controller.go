@@ -104,6 +104,9 @@ type ControllerOptions struct {
 	// MaxHold caps how long a hold lasts. Zero or negative holds for the full
 	// idle timeout.
 	MaxHold time.Duration
+	// GuestHold, when set, is asked before each auto-standby whether the guest
+	// is holding the VM awake.
+	GuestHold GuestHoldChecker
 }
 
 type controllerState struct {
@@ -123,6 +126,14 @@ type controllerState struct {
 	timer            *time.Timer
 	standbyRequested bool
 	standbyExecuting bool
+
+	// guestDeferUntil is the deadline a guest hold, or a failed hold check,
+	// pushed standby out to. guestHolding records that the guest's last
+	// answer was a hold, and guestHoldMisses counts failed checks in a row.
+	guestDeferUntil   time.Time
+	guestHolding      bool
+	guestHoldMisses   int
+	guestCheckRunning bool
 }
 
 type runtimePersistence struct {
@@ -147,6 +158,7 @@ type Controller struct {
 	reconcileDelay       time.Duration
 	snapshotSyncInterval time.Duration
 	maxHold              time.Duration
+	guestHold            GuestHoldChecker
 	timerFired           chan string
 	streamReady          chan ConnectionStream
 	standbySlots         chan struct{}
@@ -198,6 +210,7 @@ func NewController(store InstanceStore, source ConnectionSource, opts Controller
 		reconcileDelay:       reconcileDelay,
 		snapshotSyncInterval: snapshotSyncInterval,
 		maxHold:              opts.MaxHold,
+		guestHold:            opts.GuestHold,
 		timerFired:           make(chan string, 128),
 		streamReady:          make(chan ConnectionStream, 4),
 		standbySlots:         make(chan struct{}, maxConcurrentStandbys),
@@ -379,6 +392,7 @@ func (c *Controller) Describe(inst Instance) StatusSnapshot {
 		lastInboundAt      *time.Time
 		nextStandbyAt      *time.Time
 		holdUntil          time.Time
+		heldByGuest        bool
 		standbyRequested   bool
 		hasState           bool
 	)
@@ -394,6 +408,7 @@ func (c *Controller) Describe(inst Instance) StatusSnapshot {
 		lastInboundAt = cloneTimePtr(state.lastInboundAt)
 		nextStandbyAt = cloneTimePtr(state.nextStandbyAt)
 		holdUntil = state.holdUntil
+		heldByGuest = state.guestHolding && state.nextStandbyAt != nil && state.nextStandbyAt.Equal(state.guestDeferUntil)
 		standbyRequested = state.standbyRequested
 	}
 	c.mu.RUnlock()
@@ -434,6 +449,9 @@ func (c *Controller) Describe(inst Instance) StatusSnapshot {
 		if nextStandbyAt.After(c.now().UTC()) {
 			snapshot.Status = StatusIdleCountdown
 			snapshot.Reason = ReasonIdleTimeoutNotElapsed
+			if heldByGuest {
+				snapshot.Reason = ReasonHeldByGuest
+			}
 			return snapshot
 		}
 		snapshot.Status = StatusReadyForStandby
@@ -853,9 +871,57 @@ func (c *Controller) handleStandbyTimer(ctx context.Context, id string) {
 	if !c.confirmIdleBeforeStandby(ctx, id) {
 		return
 	}
+	if c.guestHold == nil {
+		c.requestStandby(ctx, id)
+		return
+	}
 
+	// The guest is asked off the event loop so a slow agent cannot stall it.
 	c.mu.Lock()
 	state = c.states[id]
+	if state == nil || state.guestCheckRunning {
+		c.mu.Unlock()
+		return
+	}
+	state.guestCheckRunning = true
+	c.mu.Unlock()
+
+	c.standbyWG.Add(1)
+	go func() {
+		defer c.standbyWG.Done()
+		result := c.checkGuestHold(ctx, id)
+
+		c.mu.Lock()
+		state := c.states[id]
+		if state == nil {
+			c.mu.Unlock()
+			return
+		}
+		state.guestCheckRunning = false
+		if state.compiledPolicy == nil || len(state.activeInbound) > 0 || state.standbyRequested || state.standbyExecuting {
+			c.mu.Unlock()
+			return
+		}
+		deferred := c.applyGuestHoldLocked(id, state, result)
+		instanceName := state.instance.Name
+		c.mu.Unlock()
+
+		if deferred {
+			if result == guestHolding {
+				c.recordGuestHoldDeferral()
+				c.log.Info("auto-standby deferred, guest is holding", "instance_id", id, "instance_name", instanceName)
+			}
+			return
+		}
+		c.requestStandby(ctx, id)
+	}()
+}
+
+// requestStandby marks the instance standby-requested and dispatches the
+// standby worker, unless something changed since the timer fired.
+func (c *Controller) requestStandby(ctx context.Context, id string) {
+	c.mu.Lock()
+	state := c.states[id]
 	if state == nil || state.compiledPolicy == nil || len(state.activeInbound) > 0 || state.standbyRequested || state.standbyExecuting {
 		c.mu.Unlock()
 		return
@@ -1143,6 +1209,9 @@ func (c *Controller) clearStateLocked(state *controllerState) {
 	state.lastInboundAt = nil
 	state.nextStandbyAt = nil
 	state.holdUntil = time.Time{}
+	state.guestDeferUntil = time.Time{}
+	state.guestHolding = false
+	state.guestHoldMisses = 0
 	state.standbyRequested = false
 	c.cancelTimerLocked(state)
 }
@@ -1156,6 +1225,9 @@ func (c *Controller) armTimerLocked(id string, state *controllerState, now time.
 	when := state.idleSince.Add(state.idleTimeout)
 	if state.holdUntil.After(when) {
 		when = state.holdUntil
+	}
+	if state.guestDeferUntil.After(when) {
+		when = state.guestDeferUntil
 	}
 	delay := when.Sub(now)
 	if delay < 0 {

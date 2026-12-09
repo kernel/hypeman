@@ -27,6 +27,7 @@ const (
 	ReasonHasVGPU               Reason = "has_vgpu"
 	ReasonActiveInbound         Reason = "active_inbound_connections"
 	ReasonIdleTimeoutNotElapsed Reason = "idle_timeout_not_elapsed"
+	ReasonHeldByGuest           Reason = "held_by_guest"
 	ReasonObserverError         Reason = "observer_error"
 	ReasonReadyForStandby       Reason = "ready_for_standby"
 )

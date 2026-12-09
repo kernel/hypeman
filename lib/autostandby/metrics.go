@@ -17,6 +17,8 @@ type Metrics struct {
 	standbyAttemptsTotal   metric.Int64Counter
 	holdDuration           metric.Float64Histogram
 	controllerErrorsTotal  metric.Int64Counter
+	guestHoldDeferrals     metric.Int64Counter
+	guestHoldCheckErrors   metric.Int64Counter
 	trackedInstancesGauge  metric.Int64ObservableGauge
 	activeConnectionsGauge metric.Int64ObservableGauge
 	standbyInFlightGauge   metric.Int64ObservableGauge
@@ -77,6 +79,20 @@ func newMetrics(meter metric.Meter, tracer trace.Tracer, controller *Controller)
 	if err != nil {
 		return &Metrics{tracer: tracer}
 	}
+	guestHoldDeferrals, err := meter.Int64Counter(
+		"hypeman_auto_standby_guest_hold_deferrals_total",
+		metric.WithDescription("Total auto-standby attempts deferred because the guest was holding the VM"),
+	)
+	if err != nil {
+		return &Metrics{tracer: tracer}
+	}
+	guestHoldCheckErrors, err := meter.Int64Counter(
+		"hypeman_auto_standby_guest_hold_check_errors_total",
+		metric.WithDescription("Total failed checks of the guest standby hold, by reason"),
+	)
+	if err != nil {
+		return &Metrics{tracer: tracer}
+	}
 	trackedInstancesGauge, err := meter.Int64ObservableGauge(
 		"hypeman_auto_standby_tracked_instances_total",
 		metric.WithDescription("Tracked instances by auto-standby controller phase"),
@@ -113,6 +129,8 @@ func newMetrics(meter metric.Meter, tracer trace.Tracer, controller *Controller)
 		standbyAttemptsTotal:   standbyAttemptsTotal,
 		holdDuration:           holdDuration,
 		controllerErrorsTotal:  controllerErrorsTotal,
+		guestHoldDeferrals:     guestHoldDeferrals,
+		guestHoldCheckErrors:   guestHoldCheckErrors,
 		trackedInstancesGauge:  trackedInstancesGauge,
 		activeConnectionsGauge: activeConnectionsGauge,
 		standbyInFlightGauge:   standbyInFlightGauge,
@@ -188,6 +206,22 @@ func (c *Controller) recordControllerError(operation string) {
 	}
 	c.metrics.controllerErrorsTotal.Add(context.Background(), 1, metric.WithAttributes(
 		attribute.String("operation", operation),
+	))
+}
+
+func (c *Controller) recordGuestHoldDeferral() {
+	if c.metrics == nil || c.metrics.guestHoldDeferrals == nil {
+		return
+	}
+	c.metrics.guestHoldDeferrals.Add(context.Background(), 1)
+}
+
+func (c *Controller) recordGuestHoldCheckError(reason string) {
+	if c.metrics == nil || c.metrics.guestHoldCheckErrors == nil {
+		return
+	}
+	c.metrics.guestHoldCheckErrors.Add(context.Background(), 1, metric.WithAttributes(
+		attribute.String("reason", reason),
 	))
 }
 
