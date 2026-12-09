@@ -5,6 +5,7 @@ package providers
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -187,17 +188,13 @@ func TestAutoStandbyInstanceStoreSubscribeInstanceEventsIncludesRuntime(t *testi
 
 type guestHoldManagerStub struct {
 	instances.Manager
-	inst   instances.Instance
-	dialed bool
+	inst    instances.Instance
+	lookups int
 }
 
 func (s *guestHoldManagerStub) GetInstance(context.Context, string) (*instances.Instance, error) {
+	s.lookups++
 	return &s.inst, nil
-}
-
-func (s *guestHoldManagerStub) GetVsockDialer(context.Context, string) (hypervisor.VsockDialer, error) {
-	s.dialed = true
-	return nil, errors.New("no vsock in this test")
 }
 
 func TestAutoStandbyGuestHoldSkipsInstancesWithoutAgent(t *testing.T) {
@@ -209,10 +206,22 @@ func TestAutoStandbyGuestHoldSkipsInstancesWithoutAgent(t *testing.T) {
 	holding, err := autoStandbyGuestHold{manager: mgr}.GuestHoldsStandby(context.Background(), "no-agent")
 	require.NoError(t, err)
 	require.False(t, holding)
-	require.False(t, mgr.dialed, "an instance without the agent is not dialed")
+}
 
-	mgr.inst.SkipGuestAgent = false
-	_, err = autoStandbyGuestHold{manager: mgr}.GuestHoldsStandby(context.Background(), "with-agent")
-	require.Error(t, err)
-	require.True(t, mgr.dialed)
+func TestAutoStandbyGuestHoldLooksUpInstanceOnce(t *testing.T) {
+	t.Parallel()
+
+	mgr := &guestHoldManagerStub{inst: instances.Instance{
+		StoredMetadata: instances.StoredMetadata{
+			Id:             "with-agent",
+			HypervisorType: hypervisor.TypeCloudHypervisor,
+			VsockSocket:    filepath.Join(t.TempDir(), "missing.sock"),
+			VsockCID:       3,
+		},
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := autoStandbyGuestHold{manager: mgr}.GuestHoldsStandby(ctx, "with-agent")
+	require.Error(t, err, "nothing listens on the vsock socket")
+	require.Equal(t, 1, mgr.lookups, "each lookup also queries the hypervisor")
 }

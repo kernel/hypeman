@@ -11,6 +11,7 @@ import (
 	"github.com/kernel/hypeman/cmd/api/config"
 	"github.com/kernel/hypeman/lib/autostandby"
 	"github.com/kernel/hypeman/lib/guest"
+	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/instances"
 	"go.opentelemetry.io/otel"
 )
@@ -116,7 +117,9 @@ func (g autoStandbyGuestHold) GuestHoldsStandby(ctx context.Context, id string) 
 	if !inst.GuestAgentEnabled() {
 		return false, nil
 	}
-	dialer, err := g.manager.GetVsockDialer(ctx, id)
+	// Built from the instance already fetched: each lookup also queries the
+	// hypervisor, and the check has only a few seconds.
+	dialer, err := hypervisor.NewVsockDialer(inst.HypervisorType, inst.VsockSocket, inst.VsockCID)
 	if err != nil {
 		return false, err
 	}
