@@ -1707,9 +1707,10 @@ func (*GetStandbyHoldRequest) Descriptor() ([]byte, []int) {
 // GetStandbyHoldResponse reports the guest's standby hold
 type GetStandbyHoldResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// True while the running count of "+" minus "-" in the hold file is positive
+	// True while holds are outstanding: each "+" in the hold file adds one, and
+	// each "-" removes one if any remain
 	Holding bool `protobuf:"varint,1,opt,name=holding,proto3" json:"holding,omitempty"`
-	// The running count itself, for diagnostics
+	// The number of outstanding holds, for diagnostics
 	Count         int64 `protobuf:"varint,2,opt,name=count,proto3" json:"count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

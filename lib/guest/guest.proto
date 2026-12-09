@@ -222,8 +222,9 @@ message GetStandbyHoldRequest {}
 
 // GetStandbyHoldResponse reports the guest's standby hold
 message GetStandbyHoldResponse {
-  // True while the running count of "+" minus "-" in the hold file is positive
+  // True while holds are outstanding: each "+" in the hold file adds one, and
+  // each "-" removes one if any remain
   bool holding = 1;
-  // The running count itself, for diagnostics
+  // The number of outstanding holds, for diagnostics
   int64 count = 2;
 }

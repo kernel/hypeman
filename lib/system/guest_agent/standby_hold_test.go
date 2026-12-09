@@ -57,13 +57,58 @@ func TestStandbyHoldRunningSum(t *testing.T) {
 	assert.False(t, resp.Holding)
 	assert.EqualValues(t, 0, resp.Count)
 
-	appendHold(t, path, "-")
+	appendHold(t, path, "--")
 	resp = getHold(t, s)
-	assert.False(t, resp.Holding, "a negative count is not a hold")
-	assert.EqualValues(t, -1, resp.Count)
+	assert.False(t, resp.Holding)
+	assert.EqualValues(t, 0, resp.Count, "a release with no hold outstanding is ignored")
 
-	appendHold(t, path, "++")
+	appendHold(t, path, "+")
 	resp = getHold(t, s)
+	assert.True(t, resp.Holding, "a stray release does not cancel a later hold")
+	assert.EqualValues(t, 1, resp.Count)
+}
+
+func TestStandbyHoldStrayReleaseInOneRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hold")
+	appendHold(t, path, "--+")
+
+	resp := getHold(t, &guestServer{standbyHold: newStandbyHold(path)})
+	assert.True(t, resp.Holding)
+	assert.EqualValues(t, 1, resp.Count)
+}
+
+func TestStandbyHoldRecountsReplacedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hold")
+	s := &guestServer{standbyHold: newStandbyHold(path)}
+
+	appendHold(t, path, "+++")
+	require.EqualValues(t, 3, getHold(t, s).Count)
+
+	require.NoError(t, os.Remove(path))
+	resp := getHold(t, s)
+	assert.False(t, resp.Holding, "a missing file is not a hold")
+
+	appendHold(t, path, "+")
+	resp = getHold(t, s)
+	assert.True(t, resp.Holding)
+	assert.EqualValues(t, 1, resp.Count, "a recreated file is counted from its start")
+
+	replacement := path + ".new"
+	appendHold(t, replacement, "++")
+	require.NoError(t, os.Rename(replacement, path))
+	assert.EqualValues(t, 2, getHold(t, s).Count, "a replaced file is counted from its start")
+}
+
+func TestStandbyHoldRecountsTruncatedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hold")
+	s := &guestServer{standbyHold: newStandbyHold(path)}
+
+	appendHold(t, path, "+++")
+	require.EqualValues(t, 3, getHold(t, s).Count)
+
+	require.NoError(t, os.Truncate(path, 0))
+	appendHold(t, path, "+")
+	resp := getHold(t, s)
 	assert.True(t, resp.Holding)
 	assert.EqualValues(t, 1, resp.Count)
 }
