@@ -14,6 +14,7 @@ import (
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
 	snapshotstore "github.com/kernel/hypeman/lib/snapshot"
+	"github.com/kernel/hypeman/lib/vm_metrics"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -195,12 +196,8 @@ func (m *manager) standbyInstance(
 	}
 	snapshotSpanEnd(nil)
 
-	// Persist the final live RSS sample before the hypervisor exits.
-	if rssBytes, rssErr := liveHypervisorRSSBytes(inst.HypervisorPID); rssErr == nil && m.updatePeakMemoryRSSLocked(meta, rssBytes) {
-		if err := m.saveMetadata(meta); err != nil {
-			return nil, fmt.Errorf("save peak memory RSS before standby: %w", err)
-		}
-	}
+	// Sample the final live RSS before the hypervisor exits.
+	finalRSSBytes, _ := vm_metrics.ReadInstanceMemoryRSSBytes(inst.HypervisorPID, inst.VMStoragePath())
 
 	// 8. Stop VMM gracefully (snapshot is complete)
 	log.DebugContext(ctx, "shutting down hypervisor", "instance_id", id)
@@ -267,6 +264,9 @@ func (m *manager) standbyInstance(
 			NotBefore: m.nowUTC().Add(compressionDelay),
 		}
 	}
+	if finalRSSBytes > stored.PeakMemoryRSSBytes {
+		stored.PeakMemoryRSSBytes = finalRSSBytes
+	}
 	stored.Phases.Record(phasetracking.PhaseStandby, now)
 
 	meta = &metadata{StoredMetadata: *stored}
@@ -276,6 +276,7 @@ func (m *manager) standbyInstance(
 		// Return the record standby reached so the caller can persist it before restoring.
 		return &Instance{StoredMetadata: meta.StoredMetadata}, fmt.Errorf("save metadata: %w", err)
 	}
+	m.rememberPeakMemoryRSS(id, stored.PeakMemoryRSSBytes)
 
 	// Record metrics
 	if m.metrics != nil {

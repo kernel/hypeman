@@ -433,6 +433,9 @@ func resetForkPeakMemoryRSS(meta *StoredMetadata) {
 }
 
 func (m *manager) rememberPeakMemoryRSS(id string, rssBytes int64) {
+	if rssBytes <= 0 {
+		return
+	}
 	m.peakMemoryRSSMu.Lock()
 	if m.peakMemoryRSS == nil {
 		m.peakMemoryRSS = make(map[string]int64)
@@ -441,24 +444,6 @@ func (m *manager) rememberPeakMemoryRSS(id string, rssBytes int64) {
 		m.peakMemoryRSS[id] = rssBytes
 	}
 	m.peakMemoryRSSMu.Unlock()
-}
-
-// updatePeakMemoryRSSLocked updates metadata and the cache while the caller holds
-// the instance write lock. The caller persists metadata as part of its operation.
-func (m *manager) updatePeakMemoryRSSLocked(meta *metadata, rssBytes int64) bool {
-	m.peakMemoryRSSMu.Lock()
-	cached := m.peakMemoryRSS[meta.Id]
-	m.peakMemoryRSSMu.Unlock()
-	if cached > rssBytes {
-		rssBytes = cached
-	}
-	if rssBytes <= meta.PeakMemoryRSSBytes {
-		m.rememberPeakMemoryRSS(meta.Id, meta.PeakMemoryRSSBytes)
-		return false
-	}
-	meta.PeakMemoryRSSBytes = rssBytes
-	m.rememberPeakMemoryRSS(meta.Id, rssBytes)
-	return true
 }
 
 // ObservePeakMemoryRSS persists a newly observed RSS high-water mark. Equal or
@@ -481,17 +466,16 @@ func (m *manager) ObservePeakMemoryRSS(ctx context.Context, id string, rssBytes 
 	if err != nil {
 		return
 	}
-	if !m.updatePeakMemoryRSSLocked(meta, rssBytes) {
+	if rssBytes <= meta.PeakMemoryRSSBytes {
+		m.rememberPeakMemoryRSS(id, meta.PeakMemoryRSSBytes)
 		return
 	}
+	meta.PeakMemoryRSSBytes = rssBytes
 	if err := m.saveMetadata(meta); err != nil {
 		logger.FromContext(ctx).WarnContext(ctx, "failed to persist peak memory RSS", "instance_id", id, "error", err)
-		m.peakMemoryRSSMu.Lock()
-		if m.peakMemoryRSS[id] == rssBytes {
-			delete(m.peakMemoryRSS, id)
-		}
-		m.peakMemoryRSSMu.Unlock()
+		return
 	}
+	m.rememberPeakMemoryRSS(id, rssBytes)
 }
 
 func (m *manager) recordImageUsage(ctx context.Context, imageInfo *images.Image) {

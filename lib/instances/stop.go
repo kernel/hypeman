@@ -13,6 +13,7 @@ import (
 	"github.com/kernel/hypeman/lib/instances/phasetracking"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
+	"github.com/kernel/hypeman/lib/vm_metrics"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -170,6 +171,9 @@ func (m *manager) stopInstance(
 		}
 	}
 
+	// Sample the final live RSS before graceful guest shutdown or hypervisor exit.
+	finalRSSBytes, _ := vm_metrics.ReadInstanceMemoryRSSBytes(inst.HypervisorPID, inst.VMStoragePath())
+
 	// 4. Graceful shutdown: send signal to guest init via Shutdown RPC,
 	// then wait for VM to power off cleanly. Fall back to hypervisor shutdown on timeout.
 	gracefulShutdown := false
@@ -190,13 +194,6 @@ func (m *manager) stopInstance(
 			gracefulSpanEnd(nil)
 		} else {
 			gracefulSpanEnd(errGracefulShutdownFailed)
-		}
-	}
-
-	// Persist the final live RSS sample before the hypervisor exits.
-	if rssBytes, rssErr := liveHypervisorRSSBytes(inst.HypervisorPID); rssErr == nil && m.updatePeakMemoryRSSLocked(meta, rssBytes) {
-		if err := m.saveMetadata(meta); err != nil {
-			return nil, fmt.Errorf("save peak memory RSS before stop: %w", err)
 		}
 	}
 
@@ -317,6 +314,9 @@ func (m *manager) stopInstance(
 	stored.ProgramStartedAt = nil
 	stored.GuestAgentReadyAt = nil
 	stored.GuestAgent = nil
+	if finalRSSBytes > stored.PeakMemoryRSSBytes {
+		stored.PeakMemoryRSSBytes = finalRSSBytes
+	}
 	stored.Phases.Record(phasetracking.PhaseStopped, now)
 
 	meta = &metadata{StoredMetadata: *stored}
@@ -324,6 +324,7 @@ func (m *manager) stopInstance(
 		log.ErrorContext(ctx, "failed to save metadata", "instance_id", id, "error", err)
 		return nil, fmt.Errorf("save metadata: %w", err)
 	}
+	m.rememberPeakMemoryRSS(id, stored.PeakMemoryRSSBytes)
 
 	// 11. Persist exit info from serial console (under lock, safe from races)
 	m.persistExitInfo(ctx, id)

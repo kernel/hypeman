@@ -2,6 +2,7 @@ package vm_metrics
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 
@@ -182,6 +183,47 @@ func (m *Manager) GetInstanceStats(ctx context.Context, info InstanceInfo) *VMSt
 	}
 
 	return stats
+}
+
+// ReadInstanceMemoryRSSBytes returns the combined resident set size (in bytes)
+// for the hypervisor process and any related platform VM processes.
+func ReadInstanceMemoryRSSBytes(pid *int, storagePath string) (int64, error) {
+	var total uint64
+	var measured bool
+	var firstErr error
+
+	if pid != nil {
+		rssBytes, _, err := ReadProcStatm(*pid)
+		if err != nil {
+			firstErr = err
+		} else {
+			total += rssBytes
+			measured = true
+		}
+	}
+
+	for _, relatedPID := range relatedVMPIDs(storagePath) {
+		if pid != nil && relatedPID == *pid {
+			continue
+		}
+		rssBytes, _, err := ReadProcStatm(relatedPID)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		total += rssBytes
+		measured = true
+	}
+
+	if !measured {
+		if firstErr != nil {
+			return 0, firstErr
+		}
+		return 0, fmt.Errorf("hypervisor PID is unavailable")
+	}
+	return int64(total), nil
 }
 
 // CollectAll gathers metrics for all running VMs.
