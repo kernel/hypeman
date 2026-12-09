@@ -166,6 +166,8 @@ type manager struct {
 	limits                    ResourceLimits
 	resourceValidator         ResourceValidator // Optional validator for aggregate resource limits
 	instanceLocks             sync.Map          // map[string]*sync.RWMutex - per-instance locks
+	peakMemoryRSSMu           sync.Mutex
+	peakMemoryRSS             map[string]int64
 	forkMetadataMu            sync.Mutex
 	macOSBootMu               sync.Mutex // Serialize admission for preserved Mac identities.
 	macOSGuestSubnet          netip.Prefix
@@ -277,6 +279,7 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 		volumeManager:            volumeManager,
 		limits:                   limits,
 		instanceLocks:            sync.Map{},
+		peakMemoryRSS:            make(map[string]int64),
 		bootMarkerScans:          sync.Map{},
 		hostTopology:             detectHostTopology(), // Detect and cache host topology
 		vmStarters:               vmStarters,
@@ -416,11 +419,78 @@ func (m *manager) maybePersistBootMarkers(ctx context.Context, id string) {
 }
 
 func (m *manager) finalizeResolvedInstance(ctx context.Context, inst *Instance) {
+	m.rememberPeakMemoryRSS(inst.Id, inst.PeakMemoryRSSBytes)
 	if inst.State == StateStopped && inst.ExitCode != nil {
 		m.maybePersistExitInfo(ctx, inst.Id)
 	}
 	if (inst.State == StateRunning || inst.State == StateInitializing) && inst.BootMarkersHydrated {
 		m.maybePersistBootMarkers(ctx, inst.Id)
+	}
+}
+
+func resetForkPeakMemoryRSS(meta *StoredMetadata) {
+	meta.PeakMemoryRSSBytes = 0
+}
+
+func (m *manager) rememberPeakMemoryRSS(id string, rssBytes int64) {
+	m.peakMemoryRSSMu.Lock()
+	if m.peakMemoryRSS == nil {
+		m.peakMemoryRSS = make(map[string]int64)
+	}
+	if rssBytes > m.peakMemoryRSS[id] {
+		m.peakMemoryRSS[id] = rssBytes
+	}
+	m.peakMemoryRSSMu.Unlock()
+}
+
+// updatePeakMemoryRSSLocked updates metadata and the cache while the caller holds
+// the instance write lock. The caller persists metadata as part of its operation.
+func (m *manager) updatePeakMemoryRSSLocked(meta *metadata, rssBytes int64) bool {
+	m.peakMemoryRSSMu.Lock()
+	cached := m.peakMemoryRSS[meta.Id]
+	m.peakMemoryRSSMu.Unlock()
+	if cached > rssBytes {
+		rssBytes = cached
+	}
+	if rssBytes <= meta.PeakMemoryRSSBytes {
+		m.rememberPeakMemoryRSS(meta.Id, meta.PeakMemoryRSSBytes)
+		return false
+	}
+	meta.PeakMemoryRSSBytes = rssBytes
+	m.rememberPeakMemoryRSS(meta.Id, rssBytes)
+	return true
+}
+
+// ObservePeakMemoryRSS persists a newly observed RSS high-water mark. Equal or
+// lower readings return without taking the instance lock or writing metadata.
+func (m *manager) ObservePeakMemoryRSS(ctx context.Context, id string, rssBytes int64) {
+	if rssBytes <= 0 {
+		return
+	}
+	m.peakMemoryRSSMu.Lock()
+	cached := m.peakMemoryRSS[id]
+	m.peakMemoryRSSMu.Unlock()
+	if rssBytes <= cached {
+		return
+	}
+
+	lock := m.getInstanceLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	meta, err := m.loadMetadata(id)
+	if err != nil {
+		return
+	}
+	if !m.updatePeakMemoryRSSLocked(meta, rssBytes) {
+		return
+	}
+	if err := m.saveMetadata(meta); err != nil {
+		logger.FromContext(ctx).WarnContext(ctx, "failed to persist peak memory RSS", "instance_id", id, "error", err)
+		m.peakMemoryRSSMu.Lock()
+		if m.peakMemoryRSS[id] == rssBytes {
+			delete(m.peakMemoryRSS, id)
+		}
+		m.peakMemoryRSSMu.Unlock()
 	}
 }
 
@@ -477,6 +547,9 @@ func (m *manager) deleteInstanceLockedWithOptions(ctx context.Context, id string
 	if err == nil {
 		m.notifyLifecycleDelete(ctx, id)
 		m.instanceLocks.Delete(id)
+		m.peakMemoryRSSMu.Lock()
+		delete(m.peakMemoryRSS, id)
+		m.peakMemoryRSSMu.Unlock()
 	}
 	return err
 }

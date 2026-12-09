@@ -1,6 +1,7 @@
 package instances
 
 import (
+	"context"
 	"time"
 
 	"github.com/kernel/hypeman/lib/autostandby"
@@ -104,6 +105,7 @@ type StoredMetadata struct {
 	// Resources (matching Cloud Hypervisor terminology)
 	Size                     int64 // Base memory in bytes
 	HotplugSize              int64 // Hotplug memory in bytes
+	PeakMemoryRSSBytes       int64 `json:"peak_memory_rss_bytes,omitempty"`
 	OverlaySize              int64 // Overlay disk size in bytes
 	Vcpus                    int
 	NetworkBandwidthDownload int64 // Download rate limit in bytes/sec (external→VM), 0 = auto
@@ -214,7 +216,12 @@ type StoredMetadata struct {
 	Phases phasetracking.Tracker `json:"phases,omitempty"`
 }
 
-// Instance represents a virtual machine instance with derived runtime state
+// PeakMemoryRSSRecorder persists an observed instance RSS high-water mark.
+type PeakMemoryRSSRecorder interface {
+	ObservePeakMemoryRSS(ctx context.Context, id string, rssBytes int64)
+}
+
+// Instance represents a virtual machine instance with derived runtime state.
 type Instance struct {
 	StoredMetadata
 

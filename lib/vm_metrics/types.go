@@ -13,8 +13,9 @@ type VMStats struct {
 	CPUUsec uint64 // Total CPU time in microseconds (user + system)
 
 	// Memory stats (from /proc/<pid>/statm)
-	MemoryRSSBytes uint64 // Resident Set Size - actual physical memory used
-	MemoryVMSBytes uint64 // Virtual Memory Size - total allocated virtual memory
+	MemoryRSSBytes     uint64 // Resident Set Size - actual physical memory used
+	PeakMemoryRSSBytes int64  // Lifetime high-water RSS in bytes
+	MemoryVMSBytes     uint64 // Virtual Memory Size - total allocated virtual memory
 
 	// Network stats (from TAP interface)
 	NetRxBytes uint64 // Total network bytes received

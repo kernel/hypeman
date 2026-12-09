@@ -75,6 +75,24 @@ func TestManager_CollectAll_NilSource(t *testing.T) {
 	assert.Nil(t, stats)
 }
 
+func TestManager_CollectAll_ObservesPeakRSS(t *testing.T) {
+	mgr := NewManager()
+	pid := os.Getpid()
+	mgr.SetInstanceSource(&mockInstanceSource{instances: []InstanceInfo{{ID: "vm-001", HypervisorPID: &pid}}})
+	var observedID string
+	var observedRSS int64
+	mgr.SetPeakMemoryRSSObserver(func(_ context.Context, id string, rssBytes int64) {
+		observedID = id
+		observedRSS = rssBytes
+	})
+
+	stats, err := mgr.CollectAll(context.Background())
+	require.NoError(t, err)
+	require.Len(t, stats, 1)
+	assert.Equal(t, "vm-001", observedID)
+	assert.Greater(t, observedRSS, int64(0))
+}
+
 func TestManager_CollectAll_EmptySource(t *testing.T) {
 	mgr := NewManager()
 	mgr.SetInstanceSource(&mockInstanceSource{instances: []InstanceInfo{}})

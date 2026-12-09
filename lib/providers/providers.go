@@ -271,6 +271,9 @@ func ProvideVMMetricsManager(instanceManager instances.Manager, cfg *config.Conf
 	// Adapt instance manager to vm_metrics.InstanceSource interface
 	adapter := vm_metrics.NewInstanceManagerAdapter(instanceManager)
 	mgr.SetInstanceSource(adapter)
+	if recorder, ok := instanceManager.(instances.PeakMemoryRSSRecorder); ok {
+		mgr.SetPeakMemoryRSSObserver(recorder.ObservePeakMemoryRSS)
+	}
 
 	// Initialize OTel metrics
 	meter := otel.GetMeterProvider().Meter("hypeman")

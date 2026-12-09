@@ -1049,6 +1049,11 @@ components:
           readOnly: true
           description: Resolved image platform as os/arch[/variant] (e.g. "linux/amd64"). amd64 images on an arm64 host run under Rosetta emulation.
           example: linux/amd64
+        peak_memory_rss_bytes:
+          type: integer
+          format: int64
+          description: Lifetime high-water Resident Set Size in bytes; omitted when zero.
+          example: 536870912
         state:
           $ref: "#/components/schemas/InstanceState"
         state_error:
@@ -1276,6 +1281,11 @@ components:
           format: int64
           description: Resident Set Size - actual physical memory used by the VM in bytes
           example: 443338752
+        peak_memory_rss_bytes:
+          type: integer
+          format: int64
+          description: Lifetime high-water Resident Set Size in bytes
+          example: 536870912
         memory_vms_bytes:
           type: integer
           format: int64

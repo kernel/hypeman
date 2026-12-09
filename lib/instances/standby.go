@@ -195,6 +195,13 @@ func (m *manager) standbyInstance(
 	}
 	snapshotSpanEnd(nil)
 
+	// Persist the final live RSS sample before the hypervisor exits.
+	if rssBytes, rssErr := liveHypervisorRSSBytes(inst.HypervisorPID); rssErr == nil && m.updatePeakMemoryRSSLocked(meta, rssBytes) {
+		if err := m.saveMetadata(meta); err != nil {
+			return nil, fmt.Errorf("save peak memory RSS before standby: %w", err)
+		}
+	}
+
 	// 8. Stop VMM gracefully (snapshot is complete)
 	log.DebugContext(ctx, "shutting down hypervisor", "instance_id", id)
 	shutdownCtx, shutdownSpanEnd := m.startLifecycleStep(ctx, "shutdown_hypervisor",

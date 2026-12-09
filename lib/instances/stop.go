@@ -193,6 +193,13 @@ func (m *manager) stopInstance(
 		}
 	}
 
+	// Persist the final live RSS sample before the hypervisor exits.
+	if rssBytes, rssErr := liveHypervisorRSSBytes(inst.HypervisorPID); rssErr == nil && m.updatePeakMemoryRSSLocked(meta, rssBytes) {
+		if err := m.saveMetadata(meta); err != nil {
+			return nil, fmt.Errorf("save peak memory RSS before stop: %w", err)
+		}
+	}
+
 	// 5. Hypervisor shutdown when forced or when guest graceful shutdown didn't work
 	if !gracefulShutdown {
 		log.DebugContext(ctx, "shutting down hypervisor", "instance_id", id, "force", req.Force)

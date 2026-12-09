@@ -450,6 +450,18 @@ func (s *ApiService) GetInstance(ctx context.Context, request oapi.GetInstanceRe
 			Message: "resource not resolved",
 		}, nil
 	}
+	if inst.State == instances.StateRunning || inst.State == instances.StateInitializing {
+		info := vm_metrics.BuildInstanceInfo(inst.Id, inst.Name, inst.HypervisorPID, inst.NetworkEnabled, inst.Vcpus, inst.Size+inst.HotplugSize)
+		info.StoragePath = inst.VMStoragePath()
+		if live := s.VMMetricsManager.GetInstanceStats(ctx, info); live != nil {
+			if int64(live.MemoryRSSBytes) > inst.PeakMemoryRSSBytes {
+				inst.PeakMemoryRSSBytes = int64(live.MemoryRSSBytes)
+			}
+			if recorder, ok := s.InstanceManager.(instances.PeakMemoryRSSRecorder); ok {
+				recorder.ObservePeakMemoryRSS(ctx, inst.Id, int64(live.MemoryRSSBytes))
+			}
+		}
+	}
 	return oapi.GetInstance200JSONResponse(instanceToOAPI(*inst)), nil
 }
 
@@ -478,6 +490,10 @@ func (s *ApiService) GetInstanceStats(ctx context.Context, request oapi.GetInsta
 
 	// Collect stats using vm_metrics manager
 	vmStats := s.VMMetricsManager.GetInstanceStats(ctx, info)
+	vmStats.PeakMemoryRSSBytes = max(inst.PeakMemoryRSSBytes, int64(vmStats.MemoryRSSBytes))
+	if recorder, ok := s.InstanceManager.(instances.PeakMemoryRSSRecorder); ok {
+		recorder.ObservePeakMemoryRSS(ctx, inst.Id, int64(vmStats.MemoryRSSBytes))
+	}
 
 	// Map domain type to API type
 	return oapi.GetInstanceStats200JSONResponse(vmStatsToOAPI(vmStats)), nil
@@ -496,6 +512,9 @@ func vmStatsToOAPI(s *vm_metrics.VMStats) oapi.InstanceStats {
 		AllocatedVcpus:         s.AllocatedVcpus,
 		AllocatedMemoryBytes:   s.AllocatedMemoryBytes,
 		MemoryUtilizationRatio: s.MemoryUtilizationRatio(),
+	}
+	if s.PeakMemoryRSSBytes > 0 {
+		stats.PeakMemoryRssBytes = lo.ToPtr(s.PeakMemoryRSSBytes)
 	}
 	return stats
 }
@@ -1273,6 +1292,9 @@ func instanceToOAPI(inst instances.Instance) oapi.Instance {
 		ExitCode:    inst.ExitCode,
 		HasSnapshot: lo.ToPtr(inst.HasSnapshot),
 		Hypervisor:  &hvType,
+	}
+	if inst.PeakMemoryRSSBytes > 0 {
+		oapiInst.PeakMemoryRssBytes = lo.ToPtr(inst.PeakMemoryRSSBytes)
 	}
 	if b, err := json.Marshal(networkPayload); err == nil {
 		_ = json.Unmarshal(b, &oapiInst.Network)

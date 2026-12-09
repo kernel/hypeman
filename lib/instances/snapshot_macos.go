@@ -254,6 +254,7 @@ func (m *manager) saveMacOSSnapshotFork(ctx context.Context, meta *metadata) err
 	meta.GuestAgentReadyAt = nil
 	meta.GuestAgent = nil
 	meta.Phases.Reset()
+	resetForkPeakMemoryRSS(&meta.StoredMetadata)
 	meta.Phases.Record(phasetracking.PhaseStopped, meta.CreatedAt)
 	return m.saveForkMetadata(ctx, meta)
 }

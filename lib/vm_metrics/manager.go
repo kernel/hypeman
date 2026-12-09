@@ -20,6 +20,7 @@ type Manager struct {
 	vmLabelBudget         int
 	vmLabelBudgetExceeded bool
 	vmLabelBudgetEvents   int64
+	peakMemoryRSSObserver func(context.Context, string, int64)
 }
 
 // NewManager creates a new VM metrics manager.
@@ -28,6 +29,13 @@ func NewManager() *Manager {
 		log:           slog.Default(),
 		vmLabelBudget: 200,
 	}
+}
+
+// SetPeakMemoryRSSObserver registers a callback for each collected instance RSS.
+func (m *Manager) SetPeakMemoryRSSObserver(observer func(context.Context, string, int64)) {
+	m.mu.Lock()
+	m.peakMemoryRSSObserver = observer
+	m.mu.Unlock()
 }
 
 // SetInstanceSource sets the source for instance information.
@@ -181,6 +189,7 @@ func (m *Manager) GetInstanceStats(ctx context.Context, info InstanceInfo) *VMSt
 func (m *Manager) CollectAll(ctx context.Context) ([]VMStats, error) {
 	m.mu.RLock()
 	source := m.source
+	peakObserver := m.peakMemoryRSSObserver
 	m.mu.RUnlock()
 
 	if source == nil {
@@ -196,6 +205,9 @@ func (m *Manager) CollectAll(ctx context.Context) ([]VMStats, error) {
 	for _, info := range instances {
 		s := m.GetInstanceStats(ctx, info)
 		if s != nil {
+			if peakObserver != nil {
+				peakObserver(ctx, s.InstanceID, int64(s.MemoryRSSBytes))
+			}
 			stats = append(stats, *s)
 		}
 	}
