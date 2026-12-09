@@ -902,6 +902,7 @@ func (c *Controller) handleStandbyTimer(ctx context.Context, id string) {
 			c.mu.Unlock()
 			return
 		}
+		wasHolding := state.guestHolding
 		deferred := c.applyGuestHoldLocked(id, state, result)
 		instanceName := state.instance.Name
 		c.mu.Unlock()
@@ -909,7 +910,12 @@ func (c *Controller) handleStandbyTimer(ctx context.Context, id string) {
 		if deferred {
 			if result == guestHolding {
 				c.recordGuestHoldDeferral()
-				c.log.Info("auto-standby deferred, guest is holding", "instance_id", id, "instance_name", instanceName)
+				// A hold can last days; log when it starts, not every window.
+				log := c.log.Debug
+				if !wasHolding {
+					log = c.log.Info
+				}
+				log("auto-standby deferred, guest is holding", "instance_id", id, "instance_name", instanceName)
 			}
 			return
 		}

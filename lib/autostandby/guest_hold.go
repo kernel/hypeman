@@ -40,15 +40,18 @@ const (
 // checkGuestHold asks the guest whether it holds the VM. An agent that predates
 // the hold answers Unimplemented and never holds.
 func (c *Controller) checkGuestHold(ctx context.Context, id string) guestHoldResult {
-	ctx, cancel := context.WithTimeout(ctx, guestHoldCheckTimeout)
+	checkCtx, cancel := context.WithTimeout(ctx, guestHoldCheckTimeout)
 	defer cancel()
 
-	holding, err := c.guestHold.GuestHoldsStandby(ctx, id)
+	holding, err := c.guestHold.GuestHoldsStandby(checkCtx, id)
 	switch {
 	case err == nil && holding:
 		return guestHolding
 	case err == nil, grpcstatus.Code(err) == grpccodes.Unimplemented:
 		return guestNotHolding
+	case ctx.Err() != nil:
+		// The controller is shutting down; the guest did nothing wrong.
+		return guestHoldMiss
 	}
 	reason := guestHoldCheckErrorReason(err)
 	c.recordGuestHoldCheckError(reason)
