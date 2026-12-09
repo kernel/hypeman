@@ -53,11 +53,11 @@ does not show up as inbound traffic (a long build, a scheduled job, a download).
 
 At boot, init mounts a tmpfs capped at a quarter of guest memory at
 `/opt/hypeman/stz` and creates `/opt/hypeman/stz/hold`, an append-only file any
-user can append to. Appending
-`+` takes a hold and appending `-` releases one; every other byte is ignored, and
-so is a `-` with no hold outstanding. The VM is held while any hold is
-outstanding. The file cannot be overwritten, truncated, or deleted, so one
-program cannot drop another's hold.
+user can append to. Appending `+` takes a hold and appending `-` releases one;
+every other byte is ignored, and so is a `-` with no hold outstanding. The VM is
+held while any hold is outstanding. The file cannot be overwritten, truncated,
+or deleted, except by guest root deliberately clearing the append-only flag, so
+one program cannot accidentally drop another's hold.
 
 ```sh
 printf + >> /opt/hypeman/stz/hold   # hold
