@@ -65,6 +65,8 @@ type Manager interface {
 	GetVsockDialer(ctx context.Context, instanceID string) (hypervisor.VsockDialer, error)
 	// SubscribeLifecycleEvents returns the shared internal lifecycle event stream.
 	SubscribeLifecycleEvents(consumer LifecycleEventConsumer) (<-chan LifecycleEvent, func())
+	// ObservePeakMemoryRSS persists an observed instance RSS high-water mark.
+	ObservePeakMemoryRSS(ctx context.Context, id string, rssBytes int64)
 }
 
 // ImageUsageRecorder records newly used images before instance metadata is persisted.
@@ -428,56 +430,6 @@ func (m *manager) finalizeResolvedInstance(ctx context.Context, inst *Instance) 
 	}
 }
 
-func resetForkPeakMemoryRSS(meta *StoredMetadata) {
-	meta.PeakMemoryRSSBytes = 0
-}
-
-func (m *manager) rememberPeakMemoryRSS(id string, rssBytes int64) {
-	if rssBytes <= 0 {
-		return
-	}
-	m.peakMemoryRSSMu.Lock()
-	if m.peakMemoryRSS == nil {
-		m.peakMemoryRSS = make(map[string]int64)
-	}
-	if rssBytes > m.peakMemoryRSS[id] {
-		m.peakMemoryRSS[id] = rssBytes
-	}
-	m.peakMemoryRSSMu.Unlock()
-}
-
-// ObservePeakMemoryRSS persists a newly observed RSS high-water mark. Equal or
-// lower readings return without taking the instance lock or writing metadata.
-func (m *manager) ObservePeakMemoryRSS(ctx context.Context, id string, rssBytes int64) {
-	if rssBytes <= 0 {
-		return
-	}
-	m.peakMemoryRSSMu.Lock()
-	cached := m.peakMemoryRSS[id]
-	m.peakMemoryRSSMu.Unlock()
-	if rssBytes <= cached {
-		return
-	}
-
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
-	meta, err := m.loadMetadata(id)
-	if err != nil {
-		return
-	}
-	if rssBytes <= meta.PeakMemoryRSSBytes {
-		m.rememberPeakMemoryRSS(id, meta.PeakMemoryRSSBytes)
-		return
-	}
-	meta.PeakMemoryRSSBytes = rssBytes
-	if err := m.saveMetadata(meta); err != nil {
-		logger.FromContext(ctx).WarnContext(ctx, "failed to persist peak memory RSS", "instance_id", id, "error", err)
-		return
-	}
-	m.rememberPeakMemoryRSS(id, rssBytes)
-}
-
 func (m *manager) recordImageUsage(ctx context.Context, imageInfo *images.Image) {
 	if m.imageUsageRecorder == nil || imageInfo == nil {
 		return
@@ -531,9 +483,7 @@ func (m *manager) deleteInstanceLockedWithOptions(ctx context.Context, id string
 	if err == nil {
 		m.notifyLifecycleDelete(ctx, id)
 		m.instanceLocks.Delete(id)
-		m.peakMemoryRSSMu.Lock()
-		delete(m.peakMemoryRSS, id)
-		m.peakMemoryRSSMu.Unlock()
+		m.forgetPeakMemoryRSS(id)
 	}
 	return err
 }

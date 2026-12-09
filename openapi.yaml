@@ -1052,6 +1052,7 @@ components:
         peak_memory_rss_bytes:
           type: integer
           format: int64
+          readOnly: true
           description: Lifetime high-water Resident Set Size in bytes; omitted when zero.
           example: 536870912
         state:
@@ -1284,7 +1285,8 @@ components:
         peak_memory_rss_bytes:
           type: integer
           format: int64
-          description: Lifetime high-water Resident Set Size in bytes
+          readOnly: true
+          description: Lifetime high-water Resident Set Size in bytes; omitted when zero.
           example: 536870912
         memory_vms_bytes:
           type: integer

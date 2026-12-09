@@ -1,7 +1,6 @@
 package instances
 
 import (
-	"context"
 	"time"
 
 	"github.com/kernel/hypeman/lib/autostandby"
@@ -216,12 +215,7 @@ type StoredMetadata struct {
 	Phases phasetracking.Tracker `json:"phases,omitempty"`
 }
 
-// PeakMemoryRSSRecorder persists an observed instance RSS high-water mark.
-type PeakMemoryRSSRecorder interface {
-	ObservePeakMemoryRSS(ctx context.Context, id string, rssBytes int64)
-}
-
-// Instance represents a virtual machine instance with derived runtime state.
+// Instance represents a virtual machine instance with derived runtime state
 type Instance struct {
 	StoredMetadata
 

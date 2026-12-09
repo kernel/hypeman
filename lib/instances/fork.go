@@ -299,7 +299,7 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 	// phase (Standby for snapshot forks, Stopped for stopped forks) will be
 	// recorded by the appropriate operation when the fork is acted on.
 	forkMeta.Phases.Reset()
-	resetForkPeakMemoryRSS(&forkMeta)
+	forkMeta.PeakMemoryRSSBytes = 0
 	// A vGPU assignment is never shared with a fork: normally stop already
 	// released it, and an assignment retained by a failed release must stay
 	// with the source so only one instance retries it. The fork acquires its
@@ -667,5 +667,6 @@ func cloneStoredMetadataWithoutPendingStandbyCompression(src StoredMetadata) Sto
 func cloneStoredMetadataForSnapshot(src StoredMetadata) StoredMetadata {
 	dst := cloneStoredMetadataWithoutPendingStandbyCompression(src)
 	dst.ExpiresAt = nil
+	dst.PeakMemoryRSSBytes = 0
 	return dst
 }

@@ -53,6 +53,7 @@ func (s *stubManager) ForkInstance(context.Context, string, ForkInstanceRequest)
 func (s *stubManager) ForkSnapshot(context.Context, string, ForkSnapshotRequest) (*Instance, error) {
 	return nil, nil
 }
+func (s *stubManager) ObservePeakMemoryRSS(context.Context, string, int64) {}
 func (s *stubManager) StandbyInstance(context.Context, string, StandbyInstanceRequest) (*Instance, error) {
 	return nil, nil
 }

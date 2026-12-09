@@ -451,15 +451,9 @@ func (s *ApiService) GetInstance(ctx context.Context, request oapi.GetInstanceRe
 		}, nil
 	}
 	if inst.State == instances.StateRunning || inst.State == instances.StateInitializing {
-		info := vm_metrics.BuildInstanceInfo(inst.Id, inst.Name, inst.HypervisorPID, inst.NetworkEnabled, inst.Vcpus, inst.Size+inst.HotplugSize)
-		info.StoragePath = inst.VMStoragePath()
-		if live := s.VMMetricsManager.GetInstanceStats(ctx, info); live != nil {
-			if int64(live.MemoryRSSBytes) > inst.PeakMemoryRSSBytes {
-				inst.PeakMemoryRSSBytes = int64(live.MemoryRSSBytes)
-			}
-			if recorder, ok := s.InstanceManager.(instances.PeakMemoryRSSRecorder); ok {
-				recorder.ObservePeakMemoryRSS(ctx, inst.Id, int64(live.MemoryRSSBytes))
-			}
+		if rssBytes, err := vm_metrics.ReadInstanceMemoryRSSBytes(inst.HypervisorPID, inst.VMStoragePath()); err == nil && rssBytes > inst.PeakMemoryRSSBytes {
+			inst.PeakMemoryRSSBytes = rssBytes
+			s.InstanceManager.ObservePeakMemoryRSS(ctx, inst.Id, rssBytes)
 		}
 	}
 	return oapi.GetInstance200JSONResponse(instanceToOAPI(*inst)), nil
@@ -491,9 +485,6 @@ func (s *ApiService) GetInstanceStats(ctx context.Context, request oapi.GetInsta
 	// Collect stats using vm_metrics manager
 	vmStats := s.VMMetricsManager.GetInstanceStats(ctx, info)
 	vmStats.PeakMemoryRSSBytes = max(inst.PeakMemoryRSSBytes, int64(vmStats.MemoryRSSBytes))
-	if recorder, ok := s.InstanceManager.(instances.PeakMemoryRSSRecorder); ok {
-		recorder.ObservePeakMemoryRSS(ctx, inst.Id, int64(vmStats.MemoryRSSBytes))
-	}
 
 	// Map domain type to API type
 	return oapi.GetInstanceStats200JSONResponse(vmStatsToOAPI(vmStats)), nil

@@ -134,35 +134,20 @@ func (m *Manager) GetInstanceStats(ctx context.Context, info InstanceInfo) *VMSt
 		AllocatedMemoryBytes: info.AllocatedMemoryBytes,
 	}
 
-	// Read /proc stats if we have a hypervisor PID
-	if info.HypervisorPID != nil {
-		pid := *info.HypervisorPID
-
-		// Read CPU from /proc/<pid>/stat
+	// Read process stats for the hypervisor and any related platform VM processes
+	// (e.g. Virtualization.framework XPC helpers on macOS).
+	for _, pid := range instanceProcessPIDs(info.HypervisorPID, info.StoragePath) {
 		cpuUsec, err := ReadProcStat(pid)
 		if err != nil {
 			log.DebugContext(ctx, "failed to read proc stat", "instance_id", info.ID, "pid", pid, "error", err)
 		} else {
-			stats.CPUUsec = cpuUsec
+			stats.CPUUsec += cpuUsec
 		}
 
-		// Read memory from /proc/<pid>/statm
 		rssBytes, vmsBytes, err := ReadProcStatm(pid)
 		if err != nil {
 			log.DebugContext(ctx, "failed to read proc statm", "instance_id", info.ID, "pid", pid, "error", err)
 		} else {
-			stats.MemoryRSSBytes = rssBytes
-			stats.MemoryVMSBytes = vmsBytes
-		}
-	}
-
-	// Virtualization.framework runs guest CPU and memory in a separate XPC process,
-	// not the shim. Add those processes so the totals describe the whole guest.
-	for _, pid := range relatedVMPIDs(info.StoragePath) {
-		if cpuUsec, err := ReadProcStat(pid); err == nil {
-			stats.CPUUsec += cpuUsec
-		}
-		if rssBytes, vmsBytes, err := ReadProcStatm(pid); err == nil {
 			stats.MemoryRSSBytes += rssBytes
 			stats.MemoryVMSBytes += vmsBytes
 		}
@@ -182,31 +167,45 @@ func (m *Manager) GetInstanceStats(ctx context.Context, info InstanceInfo) *VMSt
 		}
 	}
 
+	if m != nil && stats.MemoryRSSBytes > 0 {
+		m.mu.RLock()
+		peakObserver := m.peakMemoryRSSObserver
+		m.mu.RUnlock()
+		if peakObserver != nil {
+			peakObserver(ctx, stats.InstanceID, int64(stats.MemoryRSSBytes))
+		}
+	}
+
 	return stats
+}
+
+func instanceProcessPIDs(pid *int, storagePath string) []int {
+	related := relatedVMPIDs(storagePath)
+	pids := make([]int, 0, 1+len(related))
+	if pid != nil {
+		pids = append(pids, *pid)
+	}
+	for _, relatedPID := range related {
+		if pid != nil && relatedPID == *pid {
+			continue
+		}
+		pids = append(pids, relatedPID)
+	}
+	return pids
 }
 
 // ReadInstanceMemoryRSSBytes returns the combined resident set size (in bytes)
 // for the hypervisor process and any related platform VM processes.
 func ReadInstanceMemoryRSSBytes(pid *int, storagePath string) (int64, error) {
+	pids := instanceProcessPIDs(pid, storagePath)
+	if len(pids) == 0 {
+		return 0, fmt.Errorf("hypervisor PID is unavailable")
+	}
 	var total uint64
 	var measured bool
 	var firstErr error
-
-	if pid != nil {
-		rssBytes, _, err := ReadProcStatm(*pid)
-		if err != nil {
-			firstErr = err
-		} else {
-			total += rssBytes
-			measured = true
-		}
-	}
-
-	for _, relatedPID := range relatedVMPIDs(storagePath) {
-		if pid != nil && relatedPID == *pid {
-			continue
-		}
-		rssBytes, _, err := ReadProcStatm(relatedPID)
+	for _, p := range pids {
+		rssBytes, _, err := ReadProcStatm(p)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -216,12 +215,8 @@ func ReadInstanceMemoryRSSBytes(pid *int, storagePath string) (int64, error) {
 		total += rssBytes
 		measured = true
 	}
-
 	if !measured {
-		if firstErr != nil {
-			return 0, firstErr
-		}
-		return 0, fmt.Errorf("hypervisor PID is unavailable")
+		return 0, firstErr
 	}
 	return int64(total), nil
 }
@@ -231,7 +226,6 @@ func ReadInstanceMemoryRSSBytes(pid *int, storagePath string) (int64, error) {
 func (m *Manager) CollectAll(ctx context.Context) ([]VMStats, error) {
 	m.mu.RLock()
 	source := m.source
-	peakObserver := m.peakMemoryRSSObserver
 	m.mu.RUnlock()
 
 	if source == nil {
@@ -247,9 +241,6 @@ func (m *Manager) CollectAll(ctx context.Context) ([]VMStats, error) {
 	for _, info := range instances {
 		s := m.GetInstanceStats(ctx, info)
 		if s != nil {
-			if peakObserver != nil {
-				peakObserver(ctx, s.InstanceID, int64(s.MemoryRSSBytes))
-			}
 			stats = append(stats, *s)
 		}
 	}

@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPeakMemoryRSSHighWaterPersistsAndResetsForFork(t *testing.T) {
+func TestPeakMemoryRSSHighWaterPersistsAndResetsForSnapshot(t *testing.T) {
 	p := paths.New(t.TempDir())
 	mgr := &manager{paths: p, instanceLocks: sync.Map{}, peakMemoryRSS: make(map[string]int64)}
 	meta := &metadata{StoredMetadata: StoredMetadata{Id: "peak-test"}}
@@ -33,9 +33,37 @@ func TestPeakMemoryRSSHighWaterPersistsAndResetsForFork(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 200, stored.PeakMemoryRSSBytes)
 
-	fork := stored.StoredMetadata
-	resetForkPeakMemoryRSS(&fork)
-	require.Zero(t, fork.PeakMemoryRSSBytes)
+	snap := cloneStoredMetadataForSnapshot(stored.StoredMetadata)
+	require.Zero(t, snap.PeakMemoryRSSBytes)
+}
+
+func TestObservePeakMemoryRSSNonBlockingAndNoDeletedLockLeak(t *testing.T) {
+	p := paths.New(t.TempDir())
+	mgr := &manager{paths: p, instanceLocks: sync.Map{}, peakMemoryRSS: make(map[string]int64)}
+
+	// Missing/deleted instance must not retain an entry in instanceLocks.
+	mgr.ObservePeakMemoryRSS(context.Background(), "deleted-inst", 1024)
+	_, loaded := mgr.instanceLocks.Load("deleted-inst")
+	require.False(t, loaded)
+
+	// Contended instance lock must return without blocking and without poisoning the cache.
+	meta := &metadata{StoredMetadata: StoredMetadata{Id: "busy-inst"}}
+	require.NoError(t, mgr.ensureDirectories(meta.Id))
+	require.NoError(t, mgr.saveMetadata(meta))
+	lock := mgr.getInstanceLock(meta.Id)
+	lock.Lock()
+	mgr.ObservePeakMemoryRSS(context.Background(), meta.Id, 512)
+	lock.Unlock()
+
+	stored, err := mgr.loadMetadata(meta.Id)
+	require.NoError(t, err)
+	require.Zero(t, stored.PeakMemoryRSSBytes)
+
+	// Subsequent uncontended observation succeeds because the cache wasn't updated while contended.
+	mgr.ObservePeakMemoryRSS(context.Background(), meta.Id, 512)
+	stored, err = mgr.loadMetadata(meta.Id)
+	require.NoError(t, err)
+	require.EqualValues(t, 512, stored.PeakMemoryRSSBytes)
 }
 
 func TestPeakMemoryRSSMetadataOmitsZero(t *testing.T) {

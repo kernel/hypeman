@@ -332,6 +332,7 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 	restored.Id = sourceMeta.Id
 	restored.Name = sourceMeta.Name
 	restored.ExpiresAt = sourceMeta.ExpiresAt
+	restored.PeakMemoryRSSBytes = max(sourceMeta.PeakMemoryRSSBytes, restored.PeakMemoryRSSBytes)
 	restored.DataDir = m.paths.InstanceDir(id)
 	restored.HypervisorProcessIdentity.Clear()
 	if restored.MacOS == nil || rec.Snapshot.Kind == SnapshotKindStopped {
@@ -397,6 +398,7 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 			return nil, fmt.Errorf("save restored metadata: %w", err)
 		}
 	}
+	m.rememberPeakMemoryRSS(id, restored.PeakMemoryRSSBytes)
 
 	switch rec.Snapshot.Kind {
 	case SnapshotKindStandby:
@@ -517,6 +519,7 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 	forkMeta.ExitCode = nil
 	forkMeta.ExitMessage = ""
 	forkMeta.RestartStatus = restartpolicy.Status{}
+	forkMeta.PeakMemoryRSSBytes = 0
 	clearStoredVGPUDevice(&forkMeta)
 	if rec.Snapshot.Kind == SnapshotKindStandby {
 		forkMeta.VsockCID = rec.StoredMetadata.VsockCID

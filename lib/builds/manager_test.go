@@ -185,6 +185,8 @@ func (m *mockInstanceManager) SubscribeLifecycleEvents(consumer instances.Lifecy
 	return ch, func() { close(ch) }
 }
 
+func (m *mockInstanceManager) ObservePeakMemoryRSS(context.Context, string, int64) {}
+
 // mockVolumeManager implements volumes.Manager for testing
 type mockVolumeManager struct {
 	volumes               map[string]*volumes.Volume
