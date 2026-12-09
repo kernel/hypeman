@@ -14,6 +14,7 @@ import (
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
 	snapshotstore "github.com/kernel/hypeman/lib/snapshot"
+	"github.com/kernel/hypeman/lib/vm_metrics"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -196,7 +197,7 @@ func (m *manager) standbyInstance(
 	snapshotSpanEnd(nil)
 
 	// Sample the final live RSS before the hypervisor exits.
-	finalRSSBytes := sampleLivePeakMemoryRSS(&inst)
+	finalRSSBytes := vm_metrics.ReadInstanceMemoryRSSBytes(inst.HypervisorPID, inst.VMStoragePath())
 
 	// 8. Stop VMM gracefully (snapshot is complete)
 	log.DebugContext(ctx, "shutting down hypervisor", "instance_id", id)
@@ -263,7 +264,7 @@ func (m *manager) standbyInstance(
 			NotBefore: m.nowUTC().Add(compressionDelay),
 		}
 	}
-	applyPeakMemoryRSS(stored, finalRSSBytes)
+	stored.PeakMemoryRSSBytes = max(stored.PeakMemoryRSSBytes, finalRSSBytes)
 	stored.Phases.Record(phasetracking.PhaseStandby, now)
 
 	meta = &metadata{StoredMetadata: *stored}

@@ -168,8 +168,7 @@ type manager struct {
 	limits                    ResourceLimits
 	resourceValidator         ResourceValidator // Optional validator for aggregate resource limits
 	instanceLocks             sync.Map          // map[string]*sync.RWMutex - per-instance locks
-	peakMemoryRSSMu           sync.Mutex
-	peakMemoryRSS             map[string]int64
+	peakMemoryRSS             sync.Map          // map[string]int64 - cached persisted peak RSS
 	forkMetadataMu            sync.Mutex
 	macOSBootMu               sync.Mutex // Serialize admission for preserved Mac identities.
 	macOSGuestSubnet          netip.Prefix
@@ -281,7 +280,6 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 		volumeManager:            volumeManager,
 		limits:                   limits,
 		instanceLocks:            sync.Map{},
-		peakMemoryRSS:            make(map[string]int64),
 		bootMarkerScans:          sync.Map{},
 		hostTopology:             detectHostTopology(), // Detect and cache host topology
 		vmStarters:               vmStarters,
@@ -482,7 +480,7 @@ func (m *manager) deleteInstanceLockedWithOptions(ctx context.Context, id string
 	if err == nil {
 		m.notifyLifecycleDelete(ctx, id)
 		m.instanceLocks.Delete(id)
-		m.forgetPeakMemoryRSS(id)
+		m.peakMemoryRSS.Delete(id)
 	}
 	return err
 }

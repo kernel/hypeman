@@ -13,6 +13,7 @@ import (
 	"github.com/kernel/hypeman/lib/instances/phasetracking"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
+	"github.com/kernel/hypeman/lib/vm_metrics"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -171,7 +172,7 @@ func (m *manager) stopInstance(
 	}
 
 	// Sample the final live RSS before graceful guest shutdown or hypervisor exit.
-	finalRSSBytes := sampleLivePeakMemoryRSS(&inst)
+	finalRSSBytes := vm_metrics.ReadInstanceMemoryRSSBytes(inst.HypervisorPID, inst.VMStoragePath())
 
 	// 4. Graceful shutdown: send signal to guest init via Shutdown RPC,
 	// then wait for VM to power off cleanly. Fall back to hypervisor shutdown on timeout.
@@ -313,7 +314,7 @@ func (m *manager) stopInstance(
 	stored.ProgramStartedAt = nil
 	stored.GuestAgentReadyAt = nil
 	stored.GuestAgent = nil
-	applyPeakMemoryRSS(stored, finalRSSBytes)
+	stored.PeakMemoryRSSBytes = max(stored.PeakMemoryRSSBytes, finalRSSBytes)
 	stored.Phases.Record(phasetracking.PhaseStopped, now)
 
 	meta = &metadata{StoredMetadata: *stored}

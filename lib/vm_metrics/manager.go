@@ -2,7 +2,6 @@ package vm_metrics
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"sync"
 
@@ -195,30 +194,16 @@ func instanceProcessPIDs(pid *int, storagePath string) []int {
 }
 
 // ReadInstanceMemoryRSSBytes returns the combined resident set size (in bytes)
-// for the hypervisor process and any related platform VM processes.
-func ReadInstanceMemoryRSSBytes(pid *int, storagePath string) (int64, error) {
-	pids := instanceProcessPIDs(pid, storagePath)
-	if len(pids) == 0 {
-		return 0, fmt.Errorf("hypervisor PID is unavailable")
-	}
+// for the hypervisor process and any related platform VM processes, or 0 if
+// no process can be sampled.
+func ReadInstanceMemoryRSSBytes(pid *int, storagePath string) int64 {
 	var total uint64
-	var measured bool
-	var firstErr error
-	for _, p := range pids {
-		rssBytes, _, err := ReadProcStatm(p)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
+	for _, p := range instanceProcessPIDs(pid, storagePath) {
+		if rssBytes, _, err := ReadProcStatm(p); err == nil {
+			total += rssBytes
 		}
-		total += rssBytes
-		measured = true
 	}
-	if !measured {
-		return 0, firstErr
-	}
-	return int64(total), nil
+	return int64(total)
 }
 
 // CollectAll gathers metrics for all running VMs.
