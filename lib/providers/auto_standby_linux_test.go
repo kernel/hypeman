@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kernel/hypeman/lib/autostandby"
+	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/instances"
 	"github.com/stretchr/testify/require"
 )
@@ -182,4 +183,36 @@ func TestAutoStandbyInstanceStoreSubscribeInstanceEventsIncludesRuntime(t *testi
 	require.Equal(t, idleSince, *event.Instance.Runtime.IdleSince)
 	require.NotNil(t, event.Instance.Runtime.LastInboundActivityAt)
 	require.Equal(t, lastInbound, *event.Instance.Runtime.LastInboundActivityAt)
+}
+
+type guestHoldManagerStub struct {
+	instances.Manager
+	inst   instances.Instance
+	dialed bool
+}
+
+func (s *guestHoldManagerStub) GetInstance(context.Context, string) (*instances.Instance, error) {
+	return &s.inst, nil
+}
+
+func (s *guestHoldManagerStub) GetVsockDialer(context.Context, string) (hypervisor.VsockDialer, error) {
+	s.dialed = true
+	return nil, errors.New("no vsock in this test")
+}
+
+func TestAutoStandbyGuestHoldSkipsInstancesWithoutAgent(t *testing.T) {
+	t.Parallel()
+
+	mgr := &guestHoldManagerStub{inst: instances.Instance{
+		StoredMetadata: instances.StoredMetadata{Id: "no-agent", SkipGuestAgent: true},
+	}}
+	holding, err := autoStandbyGuestHold{manager: mgr}.GuestHoldsStandby(context.Background(), "no-agent")
+	require.NoError(t, err)
+	require.False(t, holding)
+	require.False(t, mgr.dialed, "an instance without the agent is not dialed")
+
+	mgr.inst.SkipGuestAgent = false
+	_, err = autoStandbyGuestHold{manager: mgr}.GuestHoldsStandby(context.Background(), "with-agent")
+	require.Error(t, err)
+	require.True(t, mgr.dialed)
 }

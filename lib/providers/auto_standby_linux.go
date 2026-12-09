@@ -107,6 +107,15 @@ type autoStandbyGuestHold struct {
 }
 
 func (g autoStandbyGuestHold) GuestHoldsStandby(ctx context.Context, id string) (bool, error) {
+	inst, err := g.manager.GetInstance(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	// An instance without the guest agent can never hold; asking would only
+	// count misses and delay its standby.
+	if !inst.GuestAgentEnabled() {
+		return false, nil
+	}
 	dialer, err := g.manager.GetVsockDialer(ctx, id)
 	if err != nil {
 		return false, err
