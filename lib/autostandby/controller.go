@@ -884,6 +884,7 @@ func (c *Controller) handleStandbyTimer(ctx context.Context, id string) {
 		return
 	}
 	state.guestCheckRunning = true
+	checkedIdleSince := cloneTimePtr(state.idleSince)
 	c.mu.Unlock()
 
 	c.standbyWG.Add(1)
@@ -898,6 +899,12 @@ func (c *Controller) handleStandbyTimer(ctx context.Context, id string) {
 			return
 		}
 		state.guestCheckRunning = false
+		// An answer about an idle period that has since ended says nothing
+		// about the current one; its own timer will ask again.
+		if !sameTimePtr(state.idleSince, checkedIdleSince) {
+			c.mu.Unlock()
+			return
+		}
 		if state.compiledPolicy == nil || len(state.activeInbound) > 0 || state.standbyRequested || state.standbyExecuting {
 			c.mu.Unlock()
 			return
@@ -1413,6 +1420,13 @@ func cloneTimePtr(t *time.Time) *time.Time {
 	}
 	copied := t.UTC()
 	return &copied
+}
+
+func sameTimePtr(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
 }
 
 func eligible(inst Instance) bool {
