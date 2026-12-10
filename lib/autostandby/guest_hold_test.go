@@ -270,3 +270,26 @@ func TestGuestHoldCheckCancelledByShutdownIsNotAnError(t *testing.T) {
 		}
 	}
 }
+
+func TestGuestHoldAnswerDroppedWhenIdlePeriodChanged(t *testing.T) {
+	t.Parallel()
+
+	checker := &fakeGuestHold{answers: []guestHoldAnswer{{holding: true}}}
+	h := newGuestHoldHarness(t, "inst-new-idle-period", checker)
+	checker.hook = func(context.Context) {
+		// Traffic came and went while the guest was being asked.
+		h.controller.mu.Lock()
+		restarted := h.now
+		h.controller.states[h.inst.ID].idleSince = &restarted
+		h.controller.mu.Unlock()
+	}
+
+	h.fire()
+	assert.Empty(t, h.store.standbyCalls())
+	h.controller.mu.Lock()
+	state := h.controller.states[h.inst.ID]
+	assert.False(t, state.guestHolding, "the answer was about the earlier idle period")
+	assert.True(t, state.guestDeferUntil.IsZero())
+	assert.False(t, state.guestCheckRunning)
+	h.controller.mu.Unlock()
+}
