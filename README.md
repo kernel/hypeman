@@ -29,20 +29,6 @@
 - **OCI image support** — pull and run standard container images, or [push them to a registry](docs/registry-push.md)
 - **Remote API** — JWT-authenticated server with a separate CLI client
 
-## Requirements
-
-### Linux
-- **KVM** virtualization support. Supported hypervisors: Cloud Hypervisor, Firecracker, and QEMU.
-- **erofs-utils** provides `mkfs.erofs` for converting OCI images into VM disks.
-
-### macOS
-**macOS 11.0+** on Apple Silicon. Uses Apple's Virtualization.framework via the `vz` hypervisor.
-Install Rosetta to run `linux/amd64` images on Apple Silicon:
-
-```bash
-softwareupdate --install-rosetta --agree-to-license
-```
-
 ## Quick Start
 
 Install Hypeman (Linux and macOS supported):
@@ -57,54 +43,6 @@ This installs the Hypeman server, CLI, and token tool. The installer:
 - Creates a CLI config file (`~/.config/hypeman/cli.yaml`) with a pre-authenticated token
 
 No environment variables needed -- just run `hypeman` commands immediately after install.
-
-## Remote CLI Access
-
-To use the Hypeman CLI from a **different machine** than the server:
-
-**Homebrew (macOS):**
-```bash
-brew install kernel/tap/hypeman
-```
-
-**Install script (Linux & macOS):**
-```bash
-curl -fsSL https://get.hypeman.sh/cli | bash
-```
-
-**Go:**
-```bash
-go install 'github.com/kernel/hypeman-cli/cmd/hypeman@latest'
-```
-
-Then create a CLI config file at `~/.config/hypeman/cli.yaml`:
-
-```yaml
-base_url: http://<server-host>:4973
-api_key: "<token>"
-```
-
-To generate a token, run `hypeman-token` on the server:
-
-```bash
-hypeman-token -user-id "my-user" -duration 8760h
-```
-
-Environment variables (`HYPEMAN_BASE_URL`, `HYPEMAN_API_KEY`) and CLI flags (`--base-url`) also work and take precedence over the config file.
-
-## Configuration
-
-Hypeman is configured via YAML config files.
-
-| Component | Config File |
-|-----------|-------------|
-| Server | `/etc/hypeman/config.yaml` (Linux) or `~/.config/hypeman/config.yaml`, then `/etc/hypeman/config.yaml` (macOS) |
-| CLI | `~/.config/hypeman/cli.yaml` |
-
-
-See [`config.example.yaml`](config.example.yaml) (Linux) and [`config.example.darwin.yaml`](config.example.darwin.yaml) (macOS) for all available server options.
-
-For staged signing-key rotation, see [JWT secret rotation](docs/jwt-rotation.md).
 
 ## Usage
 
@@ -198,6 +136,68 @@ hypeman logs --source hypeman my-app
 ```
 
 For all available commands, run `hypeman --help`.
+
+## Requirements
+
+### Linux
+- **KVM** virtualization support. Supported hypervisors: Cloud Hypervisor, Firecracker, and QEMU.
+- **erofs-utils** provides `mkfs.erofs` for converting OCI images into VM disks.
+
+### macOS
+**macOS 11.0+** on Apple Silicon. Uses Apple's Virtualization.framework via the `vz` hypervisor.
+Install Rosetta to run `linux/amd64` images on Apple Silicon:
+
+```bash
+softwareupdate --install-rosetta --agree-to-license
+```
+
+## Remote CLI Access
+
+To use the Hypeman CLI from a **different machine** than the server:
+
+**Homebrew (macOS):**
+```bash
+brew install kernel/tap/hypeman
+```
+
+**Install script (Linux & macOS):**
+```bash
+curl -fsSL https://get.hypeman.sh/cli | bash
+```
+
+**Go:**
+```bash
+go install 'github.com/kernel/hypeman-cli/cmd/hypeman@latest'
+```
+
+Then create a CLI config file at `~/.config/hypeman/cli.yaml`:
+
+```yaml
+base_url: http://<server-host>:4973
+api_key: "<token>"
+```
+
+To generate a token, run `hypeman-token` on the server:
+
+```bash
+hypeman-token -user-id "my-user" -duration 8760h
+```
+
+Environment variables (`HYPEMAN_BASE_URL`, `HYPEMAN_API_KEY`) and CLI flags (`--base-url`) also work and take precedence over the config file.
+
+## Configuration
+
+Hypeman is configured via YAML config files.
+
+| Component | Config File |
+|-----------|-------------|
+| Server | `/etc/hypeman/config.yaml` (Linux) or `~/.config/hypeman/config.yaml`, then `/etc/hypeman/config.yaml` (macOS) |
+| CLI | `~/.config/hypeman/cli.yaml` |
+
+
+See [`config.example.yaml`](config.example.yaml) (Linux) and [`config.example.darwin.yaml`](config.example.darwin.yaml) (macOS) for all available server options.
+
+For staged signing-key rotation, see [JWT secret rotation](docs/jwt-rotation.md).
 
 ## Development
 
