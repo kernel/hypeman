@@ -46,6 +46,37 @@ The idle timestamps are also persisted in instance metadata.
 
 This keeps the restart behavior conservative about current traffic while still allowing long idle windows to carry across control-plane restarts.
 
+## Guest hold
+
+A program inside the guest can keep an idle VM out of auto-standby, for work that
+does not show up as inbound traffic (a long build, a scheduled job, a download).
+
+At boot, init mounts a tmpfs capped at a quarter of guest memory at
+`/opt/hypeman/stz` and creates `/opt/hypeman/stz/hold`, an append-only file any
+user can append to. Appending `+` takes a hold and appending `-` releases one;
+every other byte is ignored, and so is a `-` with no hold outstanding. The VM is
+held while any hold is outstanding. The file cannot be overwritten, truncated,
+or deleted, except by guest root deliberately clearing the append-only flag, so
+one program cannot accidentally drop another's hold.
+
+```sh
+printf + >> /opt/hypeman/stz/hold   # hold
+printf - >> /opt/hypeman/stz/hold   # release
+```
+
+When the idle countdown ends and conntrack confirms the VM is still idle, Hypeman
+asks the guest agent whether it is holding, with a 2 second timeout:
+
+- holding: standby waits one more idle window, then Hypeman asks again. The status
+  endpoint reports reason `held_by_guest` meanwhile
+- not holding, an agent too old to know about holds, or an instance created
+  without the guest agent: standby proceeds
+- no answer: standby waits one more idle window. After 3 failed checks in a row
+  the guest is treated as not holding, so a broken agent cannot keep a VM awake
+
+Only auto-standby asks. Explicit standby, fork, and snapshot requests ignore the
+hold. If init cannot create the file, nothing can hold and the VM behaves as before.
+
 ## Exclusions
 
 Instances can ignore some traffic when deciding whether they are active:
@@ -62,6 +93,13 @@ This is intended for probes, internal callers, or ports that should not keep a V
 - IPv4 conntrack only
 - Wake-on-traffic is not part of this feature
 
+## Metrics
+
+Besides the controller's general metrics, two counters cover guest holds:
+
+- `hypeman_auto_standby_guest_hold_deferrals_total`: standby attempts deferred because the guest was holding
+- `hypeman_auto_standby_guest_hold_check_errors_total{reason}`: failed hold checks, by `timeout`, `unavailable`, or `error`
+
 ## Status endpoint
 
 Hypeman exposes a diagnostic status endpoint for each instance that reports:
@@ -69,6 +107,6 @@ Hypeman exposes a diagnostic status endpoint for each instance that reports:
 - whether auto-standby is supported, configured, enabled, and currently eligible
 - how many qualifying inbound TCP connections are currently keeping the VM awake
 - the current idle timer timestamps and next planned standby time
-- the current controller reason, such as active inbound traffic, countdown still running, or observer failure
+- the current controller reason, such as active inbound traffic, countdown still running, a guest hold, or observer failure
 
 Wake-on-traffic would require a separate host-owned listener or forwarding layer that can accept a connection while the VM is asleep, trigger restore, and then hand traffic through once the VM is running.

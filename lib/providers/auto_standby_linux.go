@@ -10,6 +10,8 @@ import (
 
 	"github.com/kernel/hypeman/cmd/api/config"
 	"github.com/kernel/hypeman/lib/autostandby"
+	"github.com/kernel/hypeman/lib/guest"
+	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/instances"
 	"go.opentelemetry.io/otel"
 )
@@ -99,6 +101,31 @@ func (s autoStandbyInstanceStore) SubscribeInstanceEvents() (<-chan autostandby.
 	return dst, unsub, nil
 }
 
+// autoStandbyGuestHold asks an instance's guest agent whether it holds the VM
+// out of auto-standby.
+type autoStandbyGuestHold struct {
+	manager instances.Manager
+}
+
+func (g autoStandbyGuestHold) GuestHoldsStandby(ctx context.Context, id string) (bool, error) {
+	inst, err := g.manager.GetInstance(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	// An instance without the guest agent can never hold; asking would only
+	// count misses and delay its standby.
+	if !inst.GuestAgentEnabled() {
+		return false, nil
+	}
+	// Built from the instance already fetched: each lookup also queries the
+	// hypervisor, and the check has only a few seconds.
+	dialer, err := hypervisor.NewVsockDialer(inst.HypervisorType, inst.VsockSocket, inst.VsockCID)
+	if err != nil {
+		return false, err
+	}
+	return guest.GetStandbyHold(ctx, dialer)
+}
+
 func toAutoStandbyInstance(inst *instances.Instance) *autostandby.Instance {
 	if inst == nil {
 		return nil
@@ -134,6 +161,7 @@ func ProvideAutoStandbyController(instanceManager instances.Manager, cfg *config
 			Tracer:                otel.GetTracerProvider().Tracer("hypeman/autostandby"),
 			MaxConcurrentStandbys: cfg.AutoStandby.MaxConcurrent,
 			MaxHold:               cfg.AutoStandby.MaxHoldDuration,
+			GuestHold:             autoStandbyGuestHold{manager: instanceManager},
 		},
 	)
 }

@@ -5,10 +5,12 @@ package providers
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/kernel/hypeman/lib/autostandby"
+	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/instances"
 	"github.com/stretchr/testify/require"
 )
@@ -182,4 +184,44 @@ func TestAutoStandbyInstanceStoreSubscribeInstanceEventsIncludesRuntime(t *testi
 	require.Equal(t, idleSince, *event.Instance.Runtime.IdleSince)
 	require.NotNil(t, event.Instance.Runtime.LastInboundActivityAt)
 	require.Equal(t, lastInbound, *event.Instance.Runtime.LastInboundActivityAt)
+}
+
+type guestHoldManagerStub struct {
+	instances.Manager
+	inst    instances.Instance
+	lookups int
+}
+
+func (s *guestHoldManagerStub) GetInstance(context.Context, string) (*instances.Instance, error) {
+	s.lookups++
+	return &s.inst, nil
+}
+
+func TestAutoStandbyGuestHoldSkipsInstancesWithoutAgent(t *testing.T) {
+	t.Parallel()
+
+	mgr := &guestHoldManagerStub{inst: instances.Instance{
+		StoredMetadata: instances.StoredMetadata{Id: "no-agent", SkipGuestAgent: true},
+	}}
+	holding, err := autoStandbyGuestHold{manager: mgr}.GuestHoldsStandby(context.Background(), "no-agent")
+	require.NoError(t, err)
+	require.False(t, holding)
+}
+
+func TestAutoStandbyGuestHoldLooksUpInstanceOnce(t *testing.T) {
+	t.Parallel()
+
+	mgr := &guestHoldManagerStub{inst: instances.Instance{
+		StoredMetadata: instances.StoredMetadata{
+			Id:             "with-agent",
+			HypervisorType: hypervisor.TypeCloudHypervisor,
+			VsockSocket:    filepath.Join(t.TempDir(), "missing.sock"),
+			VsockCID:       3,
+		},
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := autoStandbyGuestHold{manager: mgr}.GuestHoldsStandby(ctx, "with-agent")
+	require.Error(t, err, "nothing listens on the vsock socket")
+	require.Equal(t, 1, mgr.lookups, "each lookup also queries the hypervisor")
 }

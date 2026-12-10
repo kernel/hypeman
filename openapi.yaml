@@ -466,7 +466,7 @@ components:
           example: idle_countdown
         reason:
           type: string
-          enum: [unsupported_platform, policy_missing, policy_disabled, instance_not_running, network_disabled, missing_ip, has_vgpu, active_inbound_connections, idle_timeout_not_elapsed, observer_error, ready_for_standby]
+          enum: [unsupported_platform, policy_missing, policy_disabled, instance_not_running, network_disabled, missing_ip, has_vgpu, active_inbound_connections, idle_timeout_not_elapsed, held_by_guest, observer_error, ready_for_standby]
           example: idle_timeout_not_elapsed
         active_inbound_connections:
           type: integer
