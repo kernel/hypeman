@@ -335,6 +335,11 @@ func validateRegistryToken(ctx context.Context, tokenString string, verifier *jw
 	if revoked.IsRevoked(tokenString) {
 		return nil, errTokenRevoked
 	}
+	// An access token is never a registry token. The caller verifies it once,
+	// as a user token.
+	if verifier.IsAccessToken(tokenString) {
+		return nil, fmt.Errorf("not a registry token")
+	}
 	token, err := verifier.ParseWithClaims(ctx, tokenString, &RegistryTokenClaims{})
 
 	if err != nil {
@@ -568,33 +573,13 @@ func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(htt
 				return
 			}
 
-			// For non-registry paths, require Bearer token
-			if authHeader == "" {
-				log.DebugContext(r.Context(), "missing authorization header")
-				OapiErrorHandler(w, "authorization header required", http.StatusUnauthorized)
+			claims, err := authenticateRequest(r.Context(), r, verifier, revoked)
+			if errors.Is(err, context.Canceled) {
+				writeClientClosedRequest(w)
 				return
 			}
-
-			// Extract bearer token
-			token, err := extractBearerToken(authHeader)
 			if err != nil {
-				log.DebugContext(r.Context(), "invalid authorization header", "error", err)
-				OapiErrorHandler(w, "invalid authorization header format", http.StatusUnauthorized)
-				return
-			}
-
-			claims, err := validateUserToken(r.Context(), token, verifier, revoked)
-			if err != nil {
-				logTokenValidationFailure(r.Context(), log, err, r)
-				if errors.Is(err, errInvalidTokenType) {
-					OapiErrorHandler(w, errInvalidTokenType.Error(), http.StatusUnauthorized)
-					return
-				}
-				if errors.Is(err, context.Canceled) {
-					writeClientClosedRequest(w)
-					return
-				}
-				OapiErrorHandler(w, "invalid token", http.StatusUnauthorized)
+				OapiErrorHandler(w, err.Error(), http.StatusUnauthorized)
 				return
 			}
 

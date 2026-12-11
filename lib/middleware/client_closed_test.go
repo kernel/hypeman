@@ -16,6 +16,8 @@ import (
 	nethttpmiddleware "github.com/oapi-codegen/nethttp-middleware"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // validatedAPI is the API's authentication chain in front of a handler that
@@ -149,4 +151,32 @@ func TestClientLeavingMidBodyIsNotUnauthorized(t *testing.T) {
 	assert.Equal(t, statusClientClosedRequest, send(generateUserToken(t, "user-1")))
 	// A refused token's body is dropped unread, so it is still refused.
 	assert.Equal(t, http.StatusUnauthorized, send("not-a-jwt"))
+}
+
+// An access token on a registry path is verified as a user token only, not
+// first as a registry token and then again.
+func TestJwtAuthVerifiesARegistryAccessTokenOnce(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+	server := accesstokentest.NewServer(t)
+	verifier, err := jwtauth.NewVerifier(testJWTSecret, nil, provider.Meter("test"))
+	require.NoError(t, err)
+	verifier = verifier.WithAccessTokens(server.Verifier(t))
+	handler := JwtAuth(verifier, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+
+	req := httptest.NewRequest(http.MethodGet, "/v2/test-image/manifests/latest", nil)
+	req.Header.Set("Authorization", "Bearer "+server.Token(t, accesstokentest.Claims("federation:ci", "image:read"), nil))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var metrics metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &metrics))
+	require.Len(t, metrics.ScopeMetrics, 1)
+	require.Len(t, metrics.ScopeMetrics[0].Metrics, 1)
+	sum, ok := metrics.ScopeMetrics[0].Metrics[0].Data.(metricdata.Sum[int64])
+	require.True(t, ok)
+	require.Len(t, sum.DataPoints, 1)
+	assert.Equal(t, int64(1), sum.DataPoints[0].Value)
 }
