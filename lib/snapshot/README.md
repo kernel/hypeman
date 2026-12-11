@@ -125,6 +125,13 @@ If the native binary is missing or not executable, Hypeman falls back to the in-
 - Removes snapshot metadata and payload.
 - Does not modify source or forked instances.
 
+### Expiry
+- A create request can set `ttl` (from snapshot creation) or `expires_at`, not both. `ttl: "0s"` or omitting both keeps the snapshot until it is deleted.
+- The instance TTL reaper also deletes snapshots past `expires_at`, checking every minute. Deletion is the same as `Delete`.
+- Instances already forked or restored from the snapshot keep running: each has its own copy of the payload (a Firecracker memory file is hardlinked, so it outlives the snapshot).
+- A fork or restore that is reading the snapshot when it expires finishes first; the reaper skips the snapshot until then. A fork or restore that starts after deletion gets `404`.
+- Deletions are counted in `hypeman_snapshots_ttl_reaper_deletions_total` by `status` (`success`, `not_found`, `timeout`, `error`).
+
 ## Scheduled Snapshots
 
 Per-instance schedules can create snapshots automatically on an interval.

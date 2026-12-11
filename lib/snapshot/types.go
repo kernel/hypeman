@@ -33,6 +33,8 @@ type Snapshot struct {
 	Compression           *SnapshotCompressionConfig `json:"compression,omitempty"`
 	CompressedSizeBytes   *int64                     `json:"compressed_size_bytes,omitempty"`
 	UncompressedSizeBytes *int64                     `json:"uncompressed_size_bytes,omitempty"`
+	// ExpiresAt is when the TTL reaper deletes the snapshot; nil keeps it.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 
 // SnapshotCompressionAlgorithm defines supported compression algorithms.

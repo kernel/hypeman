@@ -348,6 +348,8 @@ type CreateSnapshotRequest struct {
 	Name        string                              // Optional: unique per source instance
 	Tags        tags.Tags                           // Optional user-defined key-value tags
 	Compression *snapshot.SnapshotCompressionConfig // Optional compression override
+	TTL         *time.Duration                      // Optional lifetime from snapshot creation; mutually exclusive with ExpiresAt
+	ExpiresAt   *time.Time                          // Optional absolute expiration time; mutually exclusive with TTL
 }
 
 // StopInstanceRequest is the domain request for stopping an instance.
