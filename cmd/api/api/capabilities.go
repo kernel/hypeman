@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
+	"github.com/kernel/hypeman/lib/instances"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/oapi"
@@ -116,6 +117,10 @@ func (s *ApiService) GetCapabilities(ctx context.Context, _ oapi.GetCapabilities
 		}, nil
 	}
 
+	var cpuModel *string
+	if _, model := instances.HostCPUIdentity(); model != "" {
+		cpuModel = &model
+	}
 	emulation := emulationAvailable(runtime.GOOS, runtime.GOARCH, rosettaInstalled())
 
 	resp := oapi.Capabilities{
@@ -124,8 +129,9 @@ func (s *ApiService) GetCapabilities(ctx context.Context, _ oapi.GetCapabilities
 			ApiVersion: apiVersion(),
 		},
 		Host: oapi.CapabilitiesHost{
-			Os:   runtime.GOOS,
-			Arch: runtime.GOARCH,
+			Os:       runtime.GOOS,
+			Arch:     runtime.GOARCH,
+			CpuModel: cpuModel,
 		},
 		DefaultRuntime: oapi.CapabilitiesDefaultRuntime{
 			Name:      string(defaultRuntime),

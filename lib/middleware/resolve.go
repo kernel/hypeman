@@ -38,11 +38,12 @@ type ResolvedResource struct {
 
 // Resolvers holds resolvers for different resource types.
 type Resolvers struct {
-	Instance ResourceResolver
-	Volume   ResourceResolver
-	Ingress  ResourceResolver
-	Image    ResourceResolver
-	Builder  ResourceResolver
+	Instance        ResourceResolver
+	StandbyTransfer ResourceResolver
+	Volume          ResourceResolver
+	Ingress         ResourceResolver
+	Image           ResourceResolver
+	Builder         ResourceResolver
 }
 
 // ErrorResponder handles resolver errors by writing HTTP responses.
@@ -72,6 +73,12 @@ func ResolveResource(resolvers Resolvers, errResponder ErrorResponder) func(http
 			switch {
 			case strings.HasPrefix(path, "/instances/"):
 				resolver = resolvers.Instance
+				if route := chi.RouteContext(ctx); resolvers.StandbyTransfer != nil && route != nil {
+					switch route.RoutePattern() {
+					case "/instances/{id}/restore", "/instances/{id}/export":
+						resolver = resolvers.StandbyTransfer
+					}
+				}
 				resourceType = "instance"
 				paramName = "id"
 			case strings.HasPrefix(path, "/volumes/"):

@@ -166,6 +166,9 @@ type manager struct {
 	limits                    ResourceLimits
 	resourceValidator         ResourceValidator // Optional validator for aggregate resource limits
 	instanceLocks             sync.Map          // map[string]*sync.RWMutex - per-instance locks
+	exportMu                  sync.Mutex
+	activeExports             map[string]context.CancelFunc
+	pendingWakes              map[string]int
 	forkMetadataMu            sync.Mutex
 	macOSBootMu               sync.Mutex // Serialize admission for preserved Mac identities.
 	macOSGuestSubnet          netip.Prefix
@@ -613,9 +616,8 @@ func (m *manager) StandbyInstance(ctx context.Context, id string, req StandbyIns
 
 // RestoreInstance restores an instance from standby
 func (m *manager) RestoreInstance(ctx context.Context, id string) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockForWake(id)
+	defer unlock()
 	current, err := m.currentInstanceWithoutHydration(ctx, id)
 	if err != nil {
 		return nil, err

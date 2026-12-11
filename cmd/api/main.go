@@ -53,7 +53,7 @@ func timeoutNonStreamingRequests(timeout time.Duration) func(http.Handler) http.
 	return func(next http.Handler) http.Handler {
 		timeoutHandler := middleware.Timeout(timeout)(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(r.URL.Path, "/logs") || strings.HasSuffix(r.URL.Path, "/events") {
+			if strings.HasSuffix(r.URL.Path, "/logs") || strings.HasSuffix(r.URL.Path, "/events") || strings.HasSuffix(r.URL.Path, "/export") {
 				next.ServeHTTP(w, r)
 				return
 			}

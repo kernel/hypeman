@@ -1558,6 +1558,10 @@ components:
           type: string
           description: Host CPU architecture
           example: arm64
+        cpu_model:
+          type: string
+          description: Whitespace-normalized CPU model when reported by the host
+          example: AMD EPYC 9334 32-Core Processor
 
     CapabilitiesDefaultRuntime:
       type: object
@@ -3025,6 +3029,47 @@ paths:
                 $ref: "#/components/schemas/Error"
         409:
           description: Invalid state, instance expiration deadline already passed, or insufficient network capacity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        500:
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /instances/{id}/export:
+    get:
+      summary: Export a Firecracker standby instance
+      description: Returns a zstd-compressed sparse tar with manifest.json first. Waking the source cancels the stream; a completed export has X-Hypeman-Export-Status complete as a response trailer.
+      tags: [instances]
+      operationId: exportInstance
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        200:
+          description: Firecracker standby archive
+          content:
+            application/zstd:
+              schema:
+                type: string
+                format: binary
+        404:
+          description: Instance not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        409:
+          description: Instance is not exportable or the export was canceled
           content:
             application/json:
               schema:
