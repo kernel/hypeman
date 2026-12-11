@@ -24,7 +24,8 @@ const (
 
 var (
 	ErrInvalidConfig = errors.New("invalid oauth configuration")
-	// ErrToken is returned for every token that is not accepted, whatever the reason.
+	// ErrToken is returned for every token that was checked and not accepted,
+	// whatever the reason.
 	ErrToken = errors.New("invalid access token")
 	// ErrUnavailable means no key of the token's authorization server could be obtained.
 	ErrUnavailable = errors.New("authorization server keys unavailable")
@@ -115,7 +116,8 @@ func (v *Verifier) Enabled() bool {
 }
 
 // Verify accepts a signed, unexpired access token that a configured
-// authorization server issued for one of this server's audiences.
+// authorization server issued for one of this server's audiences. When ctx
+// ends before the token is checked, it returns ctx's error and not ErrToken.
 func (v *Verifier) Verify(ctx context.Context, raw string) (Claims, error) {
 	if !v.Enabled() {
 		return Claims{}, ErrToken
@@ -128,6 +130,10 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Claims, error) {
 	verified, err := v.keys.VerifySignature(ctx, server, raw, tokenTypes)
 	if errors.Is(err, oidcfederation.ErrUnavailable) {
 		return Claims{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	// A check that ctx cut short says nothing about the token.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return Claims{}, err
 	}
 	if err != nil {
 		return Claims{}, ErrToken

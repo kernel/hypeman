@@ -57,6 +57,18 @@ func TestVerifyGivesATokenWithoutScopeNoPermissions(t *testing.T) {
 	}
 }
 
+// A caller must be able to tell a token it refused from one it never checked.
+func TestVerifyReturnsTheContextErrorWhenTheContextHasEnded(t *testing.T) {
+	server := accesstokentest.NewServer(t)
+	token := server.Token(t, accesstokentest.Claims("user", "*"), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := server.Verifier(t).Verify(ctx, token)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, accesstoken.ErrToken)
+}
+
 func TestVerifyRejectsOtherTokens(t *testing.T) {
 	server := accesstokentest.NewServer(t)
 	other := accesstokentest.NewServer(t)

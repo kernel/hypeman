@@ -71,7 +71,7 @@ func setupTestRouter(t *testing.T) http.Handler {
 		Options: openapi3filter.Options{
 			AuthenticationFunc: mw.OapiAuthenticationFunc(verifier, nil),
 		},
-		ErrorHandler: mw.OapiErrorHandler,
+		ErrorHandlerWithOpts: mw.OapiValidationErrorHandler,
 	}))
 
 	// Simple handler for testing

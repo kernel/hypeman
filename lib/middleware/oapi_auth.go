@@ -11,12 +11,14 @@ import (
 
 	v2 "github.com/docker/distribution/registry/api/v2"
 	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/mux"
 	"github.com/kernel/hypeman/lib/jwtauth"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/scopes"
 	"github.com/kernel/hypeman/lib/tokenrevocation"
+	nethttpmiddleware "github.com/oapi-codegen/nethttp-middleware"
 )
 
 // errRepoNotAllowed is returned when a valid token doesn't have access to the requested repository.
@@ -140,6 +142,9 @@ func authenticateRequest(ctx context.Context, r *http.Request, verifier *jwtauth
 		if errors.Is(err, errInvalidTokenType) {
 			return nil, errInvalidTokenType
 		}
+		if errors.Is(err, context.Canceled) {
+			return nil, context.Canceled
+		}
 		return nil, fmt.Errorf("invalid token")
 	}
 
@@ -156,6 +161,49 @@ func OapiErrorHandler(w http.ResponseWriter, message string, statusCode int) {
 	fmt.Fprintf(w, `{"code":"%s","message":"%s"}`,
 		http.StatusText(statusCode),
 		message)
+}
+
+// statusClientClosedRequest is the non-standard 499 status proxies use for a
+// request whose client went away before the response. It keeps such requests
+// from being counted as refused credentials.
+const statusClientClosedRequest = 499
+
+func writeClientClosedRequest(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusClientClosedRequest)
+	fmt.Fprint(w, `{"code":"client_closed_request","message":"request canceled"}`)
+}
+
+// OapiValidationErrorHandler writes the response for a request the OpenAPI
+// validator rejected, with the statuses and messages OapiErrorHandler gave as
+// the validator's ErrorHandler. It also sees the error and the request, so a
+// security requirement that failed only because the client went away is
+// answered with 499 and not 401.
+func OapiValidationErrorHandler(_ context.Context, err error, w http.ResponseWriter, r *http.Request, opts nethttpmiddleware.ErrorHandlerOpts) {
+	status, message := opts.StatusCode, err.Error()
+	switch {
+	case status == http.StatusUnauthorized && clientWentAway(r, err):
+		writeClientClosedRequest(w)
+		return
+	case errors.Is(err, routers.ErrMethodNotAllowed):
+		status = http.StatusMethodNotAllowed
+	}
+	if _, ok := err.(*openapi3filter.RequestError); ok {
+		// These are verbose and multi-line, with a usable message on the first.
+		message, _, _ = strings.Cut(message, "\n")
+	}
+	OapiErrorHandler(w, message, status)
+}
+
+// clientWentAway reports whether a failed security requirement is a check the
+// client's departure cut short: the token's verification was canceled, or the
+// validator could not read the body, which it does before it authenticates.
+func clientWentAway(r *http.Request, err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	var unread *openapi3filter.RequestError
+	return errors.As(err, &unread) && errors.Is(r.Context().Err(), context.Canceled)
 }
 
 // extractBearerToken extracts the token from "Bearer <token>" format
@@ -499,6 +547,10 @@ func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(htt
 							return
 						}
 						log.DebugContext(r.Context(), "user token validation failed for registry request", "error", err)
+						if errors.Is(err, context.Canceled) {
+							writeClientClosedRequest(w)
+							return
+						}
 					} else {
 						log.DebugContext(r.Context(), "failed to extract token", "error", err)
 					}
@@ -536,6 +588,10 @@ func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(htt
 				logTokenValidationFailure(r.Context(), log, err, r)
 				if errors.Is(err, errInvalidTokenType) {
 					OapiErrorHandler(w, errInvalidTokenType.Error(), http.StatusUnauthorized)
+					return
+				}
+				if errors.Is(err, context.Canceled) {
+					writeClientClosedRequest(w)
 					return
 				}
 				OapiErrorHandler(w, "invalid token", http.StatusUnauthorized)

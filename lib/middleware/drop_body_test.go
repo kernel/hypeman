@@ -34,8 +34,8 @@ func TestDropUnauthenticatedBody(t *testing.T) {
 	verifier := newTestVerifier(t, testJWTSecret)
 	handler := DropUnauthenticatedBody(verifier, nil)(
 		nethttpmiddleware.OapiRequestValidatorWithOptions(spec, &nethttpmiddleware.Options{
-			Options:      openapi3filter.Options{AuthenticationFunc: OapiAuthenticationFunc(verifier, nil)},
-			ErrorHandler: OapiErrorHandler,
+			Options:              openapi3filter.Options{AuthenticationFunc: OapiAuthenticationFunc(verifier, nil)},
+			ErrorHandlerWithOpts: OapiValidationErrorHandler,
 		})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})),
 	)
 
