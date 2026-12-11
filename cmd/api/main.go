@@ -525,7 +525,7 @@ func run() error {
 			Options: openapi3filter.Options{
 				AuthenticationFunc: mw.OapiAuthenticationFunc(jwtVerifier, revokedTokens),
 			},
-			ErrorHandler: mw.OapiErrorHandler,
+			ErrorHandlerWithOpts: mw.OapiValidationErrorHandler,
 		}
 		r.Use(mw.DropUnauthenticatedBody(jwtVerifier, revokedTokens))
 		r.Use(nethttpmiddleware.OapiRequestValidatorWithOptions(spec, validatorOptions))
