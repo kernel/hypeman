@@ -81,6 +81,9 @@ func (m *manager) createSnapshot(ctx context.Context, id string, req CreateSnaps
 	if err != nil {
 		return nil, err
 	}
+	if err := refusePendingFork(&meta.StoredMetadata); err != nil {
+		return nil, err
+	}
 	if err := m.admitGuestOperation(&meta.StoredMetadata); err != nil {
 		return nil, err
 	}
@@ -287,6 +290,9 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 	if err != nil {
 		return nil, err
 	}
+	if err := refusePendingFork(&sourceMeta.StoredMetadata); err != nil {
+		return nil, err
+	}
 	if err := validateMacOSSnapshotRestore(sourceMeta, rec); err != nil {
 		return nil, err
 	}
@@ -328,7 +334,7 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 		m.recordSnapshotCompressionPreemption(ctx, snapshotCompressionPreemptionRestoreSnapshot, target.Target)
 	}
 
-	restored := cloneStoredMetadataWithoutPendingStandbyCompression(rec.StoredMetadata)
+	restored := cloneStoredMetadataForCopy(rec.StoredMetadata)
 	restored.Id = sourceMeta.Id
 	restored.Name = sourceMeta.Name
 	restored.ExpiresAt = sourceMeta.ExpiresAt
@@ -501,7 +507,7 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 	}
 
 	now := time.Now()
-	forkMeta := cloneStoredMetadataWithoutPendingStandbyCompression(rec.StoredMetadata)
+	forkMeta := cloneStoredMetadataForCopy(rec.StoredMetadata)
 	forkMeta.Id = forkID
 	forkMeta.Name = req.Name
 	forkMeta.CreatedAt = now
@@ -558,6 +564,8 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 		}
 	}
 
+	forkMeta.ForkPending = true
+	forkMeta.ForkTAPUnallocated = forkMeta.usesLinuxNetwork()
 	newMeta := &metadata{StoredMetadata: forkMeta}
 	if forkMeta.MacOS != nil {
 		if err := m.saveMacOSSnapshotFork(ctx, newMeta); err != nil {
@@ -568,14 +576,10 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 	}
 
 	cu.Release()
-	inst, err := m.applyForkTargetState(ctx, forkID, targetState)
-	if err != nil {
-		if cleanupErr := m.cleanupForkInstanceOnError(ctx, forkID); cleanupErr != nil {
-			return nil, fmt.Errorf("apply snapshot fork target state: %w; additionally failed to cleanup forked instance %s: %v", err, forkID, cleanupErr)
-		}
-		return nil, fmt.Errorf("apply snapshot fork target state: %w", err)
+	if _, err := m.applyForkTargetState(ctx, forkID, targetState); err != nil {
+		return nil, m.discardFork(ctx, forkID, fmt.Errorf("apply snapshot fork target state: %w", err))
 	}
-	return inst, nil
+	return m.commitForkOrDiscard(ctx, forkID, targetState)
 }
 
 func (m *manager) copySnapshotPayload(sourceInstanceID, snapshotGuestDir string) error {

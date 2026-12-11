@@ -166,6 +166,7 @@ type manager struct {
 	limits                    ResourceLimits
 	resourceValidator         ResourceValidator // Optional validator for aggregate resource limits
 	instanceLocks             sync.Map          // map[string]*sync.RWMutex - per-instance locks
+	pciDeviceLocks            sync.Map          // device ID -> *sync.Mutex, held across boot or release
 	forkMetadataMu            sync.Mutex
 	macOSBootMu               sync.Mutex // Serialize admission for preserved Mac identities.
 	macOSGuestSubnet          netip.Prefix
@@ -180,6 +181,8 @@ type manager struct {
 	tracer                    trace.Tracer
 	now                       func() time.Time
 	writeFile                 func(string, []byte, os.FileMode) error
+	renameMetadataFn          func(string, string) error
+	syncMetadataDirFn         func(string) error
 	deleteInstanceFn          func(context.Context, string) error
 	discoverVGPU              func() (devices.VGPUFramework, []devices.VirtualFunction, error)
 	createVGPU                func(context.Context, string, string) (*devices.VGPUDevice, error)
@@ -292,6 +295,9 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 		nativeCodecPaths:         make(map[string]string),
 		lifecycleEvents:          newLifecycleSubscribersWithBufferSize(managerConfig.LifecycleEventBufferSize),
 		guestAgentReadyProbe:     probeGuestAgentReady,
+	}
+	if deviceManager != nil {
+		deviceManager.SetLivenessChecker(&instanceLivenessAdapter{manager: m})
 	}
 	m.deleteSnapshotFn = m.deleteSnapshot
 
@@ -546,25 +552,27 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 		return nil, err
 	}
 
-	inst := forked
-	if !forkTargetStateAlreadyApplied(inst, targetState) {
+	if !forkTargetStateAlreadyApplied(forked, targetState) {
 		// Standby -> running forks prepared under RLock can still require the
 		// source write lock if Firecracker snapshot paths could not be rewritten
 		// and restore must temporarily alias the source data dir.
 		if useReadLock && sourceState == StateStandby && targetState == StateRunning && targetRestoreNeedsSourceLock {
-			inst, err = m.applyForkTargetStateWithSourceLock(ctx, lock, id, forked.Id, targetState)
+			_, err = m.applyForkTargetStateWithSourceLock(ctx, lock, id, forked.Id, targetState)
 		} else {
-			inst, err = m.applyForkTargetState(ctx, forked.Id, targetState)
+			_, err = m.applyForkTargetState(ctx, forked.Id, targetState)
 		}
 		if err != nil {
-			if cleanupErr := m.cleanupForkInstanceOnError(ctx, forked.Id); cleanupErr != nil {
-				return nil, fmt.Errorf("apply fork target state: %w; additionally failed to cleanup forked instance %s: %v", err, forked.Id, cleanupErr)
-			}
-			return nil, fmt.Errorf("apply fork target state: %w", err)
+			return nil, m.discardFork(ctx, forked.Id, fmt.Errorf("apply fork target state: %w", err))
 		}
 	}
-	m.notifyLifecycleEvent(ctx, LifecycleEventFork, inst)
-	return inst, nil
+	if forked.ForkPending {
+		forked, err = m.commitForkOrDiscard(ctx, forked.Id, targetState)
+		if err != nil {
+			return nil, err
+		}
+	}
+	m.notifyLifecycleEvent(ctx, LifecycleEventFork, forked)
+	return forked, nil
 }
 
 func (m *manager) applyForkTargetStateWithSourceLock(ctx context.Context, lock *sync.RWMutex, sourceID, forkID string, target State) (*Instance, error) {
@@ -600,12 +608,15 @@ func (m *manager) StandbyInstance(ctx context.Context, id string, req StandbyIns
 			return nil, err
 		}
 		if current.State == StateStandby {
-			return current, nil
+			return m.acceptInactiveForkSource(current)
 		}
 	}
 	inst, err := m.standbyInstance(ctx, id, req, false)
 	if err != nil {
 		return nil, m.recoverSourceAfterFailedStandby(ctx, inst, err)
+	}
+	if inst, err = m.acceptInactiveForkSource(inst); err != nil {
+		return nil, err
 	}
 	m.notifyLifecycleEvent(ctx, LifecycleEventStandby, inst)
 	return inst, nil
@@ -618,6 +629,19 @@ func (m *manager) RestoreInstance(ctx context.Context, id string) (*Instance, er
 	defer lock.Unlock()
 	current, err := m.currentInstanceWithoutHydration(ctx, id)
 	if err != nil {
+		return nil, err
+	}
+	if current.ForkSourceRestorePending && !current.ForkPending {
+		if err := m.recoverForkSourceLocked(ctx, id); err != nil {
+			return nil, err
+		}
+		inst, err := m.currentInstanceWithoutHydration(ctx, id)
+		if err == nil {
+			m.notifyLifecycleEvent(ctx, LifecycleEventRestore, inst)
+		}
+		return inst, err
+	}
+	if err := refusePendingFork(&current.StoredMetadata); err != nil {
 		return nil, err
 	}
 	if current.State == StateRunning || current.State == StateInitializing {
@@ -698,16 +722,20 @@ func (m *manager) StopInstance(ctx context.Context, id string, req StopInstanceR
 		if err != nil {
 			return nil, err
 		}
-		return updated, nil
+		return m.acceptInactiveForkSource(updated)
 	}
 	if err := m.markRestartManualStopLocked(ctx, id); err != nil {
 		return nil, err
 	}
 	inst, err := m.stopInstance(ctx, id, req)
-	if err == nil {
-		m.notifyLifecycleEvent(ctx, LifecycleEventStop, inst)
+	if err != nil {
+		return nil, err
 	}
-	return inst, err
+	if inst, err = m.acceptInactiveForkSource(inst); err != nil {
+		return nil, err
+	}
+	m.notifyLifecycleEvent(ctx, LifecycleEventStop, inst)
+	return inst, nil
 }
 
 // StartInstance starts a stopped instance with optional command overrides
@@ -715,6 +743,9 @@ func (m *manager) StartInstance(ctx context.Context, id string, req StartInstanc
 	lock := m.getInstanceLock(id)
 	lock.Lock()
 	defer lock.Unlock()
+	if err := m.refusePendingForkByID(id); err != nil {
+		return nil, err
+	}
 	if err := m.clearRestartStatusLocked(ctx, id); err != nil {
 		return nil, err
 	}
@@ -790,7 +821,10 @@ func (m *manager) listMetadataForReconcile() ([]StoredMetadata, error) {
 		id := filepath.Base(filepath.Dir(file))
 		meta, err := m.loadMetadata(id)
 		if err != nil {
-			if errors.Is(err, ErrNotFound) {
+			// A directory holding another guest's metadata is a partial fork
+			// copy or a parked source. Neither can have a VMM of its own, so
+			// it holds nothing a reconcile has to account for.
+			if errors.Is(err, ErrNotFound) || errors.Is(err, errMetadataIDMismatch) {
 				continue
 			}
 			return nil, fmt.Errorf("load metadata for instance %s: %w", id, err)
@@ -854,6 +888,11 @@ func (m *manager) getInstanceWithMinIDPrefix(ctx context.Context, idOrName strin
 	if err == nil {
 		m.finalizeResolvedInstance(ctx, inst)
 		return inst, nil
+	}
+
+	// A parked source or partial copy is not a name/prefix lookup.
+	if errors.Is(err, errMetadataIDMismatch) {
+		return nil, ErrNotFound
 	}
 
 	// 2. Resolve exact name or ID prefix from metadata only, then hydrate the

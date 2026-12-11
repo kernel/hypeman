@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"hash/crc32"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/kernel/hypeman/lib/guest"
@@ -19,6 +21,7 @@ import (
 	"github.com/nrednav/cuid2"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 	"gvisor.dev/gvisor/pkg/cleanup"
 )
 
@@ -40,6 +43,9 @@ func (m *manager) forkInstance(ctx context.Context, id string, req ForkInstanceR
 
 	meta, err := m.loadMetadata(id)
 	if err != nil {
+		return nil, "", false, err
+	}
+	if err := refusePendingFork(&meta.StoredMetadata); err != nil {
 		return nil, "", false, err
 	}
 	if err := m.admitGuestOperation(&meta.StoredMetadata); err != nil {
@@ -65,14 +71,31 @@ func (m *manager) forkInstance(ctx context.Context, id string, req ForkInstanceR
 		if err := m.validateForkSupport(ctx, source.HypervisorType); err != nil {
 			return nil, "", false, err
 		}
+		if err := validateForkVolumeSafety(meta.Volumes); err != nil {
+			return nil, "", false, err
+		}
 		if err := ensureGuestAgentReadyForRunningFork(ctx, &source.StoredMetadata); err != nil {
 			return nil, "", false, err
 		}
 
+		meta.ForkSourceRestorePending = true
+		meta.ForkSourceCheckpointReady = false
+		if err := m.saveMetadataDurably(meta); err != nil {
+			return nil, "", false, fmt.Errorf("record running fork source before standby: %w", err)
+		}
 		log.InfoContext(ctx, "fork from running requested; transitioning source to standby",
 			"source_instance_id", id, "hypervisor", source.HypervisorType)
 		if inst, err := m.standbyInstance(ctx, id, StandbyInstanceRequest{}, true); err != nil {
-			return nil, "", false, m.recoverSourceAfterFailedStandby(ctx, inst, fmt.Errorf("standby source instance: %w", err))
+			restoreCtx, cancel := forkSourceRestoreContext(ctx)
+			defer cancel()
+			standbyErr := fmt.Errorf("standby source instance: %w", err)
+			if inst != nil {
+				// Standby stopped the guest but failed to persist the resulting record.
+				if err := m.saveMetadata(&metadata{StoredMetadata: inst.StoredMetadata}); err != nil {
+					return nil, "", false, errors.Join(standbyErr, err)
+				}
+			}
+			return nil, "", false, errors.Join(standbyErr, m.recoverForkSourceLocked(restoreCtx, id))
 		}
 
 		forked, _, forkErr := m.forkInstanceFromStoppedOrStandby(ctx, id, req, true)
@@ -88,10 +111,10 @@ func (m *manager) forkInstance(ctx context.Context, id string, req ForkInstanceR
 		// For Firecracker running-source forks, restoring the fork may temporarily alias
 		// the source data directory. Restore the fork while source remains standby and
 		// under lock, then restore the source.
-		if forkErr == nil && targetState == StateRunning {
-			restoredFork, err := m.applyForkTargetState(ctx, forked.Id, StateRunning)
+		if forkErr == nil && !forkTargetStateAlreadyApplied(forked, targetState) {
+			restoredFork, err := m.applyForkTargetState(ctx, forked.Id, targetState)
 			if err != nil {
-				forkErr = fmt.Errorf("restore forked instance before source restore: %w", err)
+				forkErr = fmt.Errorf("apply fork target state before source restore: %w", err)
 				if cleanupErr := m.cleanupForkInstanceOnError(ctx, forked.Id); cleanupErr != nil {
 					forkErr = fmt.Errorf("%v; additionally failed to cleanup forked instance %s: %v", forkErr, forked.Id, cleanupErr)
 				}
@@ -101,26 +124,12 @@ func (m *manager) forkInstance(ctx context.Context, id string, req ForkInstanceR
 		}
 
 		log.InfoContext(ctx, "restoring source instance after running fork", "source_instance_id", id)
-		restoredSource, restoreErr := m.restoreInstance(ctx, id)
-
-		if restoreErr != nil {
-			if forkErr != nil {
-				return nil, "", false, fmt.Errorf("fork failed: %v; additionally failed to restore source instance: %w", forkErr, restoreErr)
-			}
-			return nil, "", false, fmt.Errorf("restore source instance after fork: %w", restoreErr)
+		if err := m.restoreSourceAfterRunningFork(ctx, id, forked, forkErr); err != nil {
+			return nil, "", false, err
 		}
-		if restoredSource != nil && !restoredSource.NetworkEnabled && (restoredSource.State == StateRunning || restoredSource.State == StateInitializing) {
-			if err := ensureGuestAgentReadyForForkPhase(ctx, &restoredSource.StoredMetadata, "after restoring running fork source"); err != nil {
-				if forkErr != nil {
-					return nil, "", false, fmt.Errorf("fork failed: %v; additionally restored source guest agent was not ready: %w", forkErr, err)
-				}
-				return nil, "", false, fmt.Errorf("wait for restored source guest agent readiness: %w", err)
-			}
-		}
-		if forkErr != nil {
-			return nil, "", false, forkErr
-		}
-		return forked, targetState, false, nil
+		// Keep the source lock from its final state check through the child's commit.
+		committed, err := m.commitForkOrDiscard(ctx, forked.Id, targetState)
+		return committed, targetState, false, err
 	case StateStopped, StateStandby:
 		forked, restoreNeedsSourceLock, err := m.forkInstanceFromStoppedOrStandby(ctx, id, req, false)
 		if err != nil {
@@ -130,6 +139,43 @@ func (m *manager) forkInstance(ctx context.Context, id string, req ForkInstanceR
 	default:
 		return nil, "", false, fmt.Errorf("%w: cannot fork from state %s (must be Stopped or Standby, or Running with from_running=true)", ErrInvalidState, source.State)
 	}
+}
+
+const forkSourceRestoreTimeout = 5 * time.Minute
+
+// The source was running before this request. Give its restore and readiness
+// check their own deadline even if the caller has disconnected.
+func forkSourceRestoreContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), forkSourceRestoreTimeout)
+}
+
+func (m *manager) restoreSourceAfterRunningFork(ctx context.Context, sourceID string, forked *Instance, forkErr error) error {
+	restoreCtx, cancel := forkSourceRestoreContext(ctx)
+	defer cancel()
+	restoreErr := m.restoreRunningForkSource(restoreCtx, sourceID)
+	if forkErr != nil {
+		if restoreErr != nil {
+			return fmt.Errorf("fork failed: %v; additionally failed to %w", forkErr, restoreErr)
+		}
+		return forkErr
+	}
+	if restoreErr == nil {
+		if err := ctx.Err(); err != nil {
+			return m.discardFork(ctx, forked.Id, err)
+		}
+		return nil
+	}
+	if err := m.cleanupForkInstanceOnError(ctx, forked.Id); err != nil {
+		return fmt.Errorf("%w; additionally failed to delete fork %s: %v", restoreErr, forked.Id, err)
+	}
+	if !errors.Is(restoreErr, ErrInsufficientResources) {
+		return restoreErr
+	}
+	// The child may have occupied the capacity the source just released.
+	if err := m.restoreRunningForkSource(restoreCtx, sourceID); err != nil {
+		return fmt.Errorf("%w; source restore after deleting fork: %v", restoreErr, err)
+	}
+	return fmt.Errorf("%w; source restored after deleting fork %s", restoreErr, forked.Id)
 }
 
 func ensureGuestAgentReadyForRunningFork(ctx context.Context, source *StoredMetadata) error {
@@ -182,7 +228,7 @@ func (m *manager) rotateSourceVsockForRestore(ctx context.Context, sourceID, for
 		return fmt.Errorf("get vm starter: %w", err)
 	}
 
-	prepareResult, err := starter.PrepareFork(ctx, hypervisor.ForkPrepareRequest{
+	prepareResult, err := prepareForkWithAliasReadLock(ctx, starter, hypervisor.ForkPrepareRequest{
 		SnapshotConfigPath: m.paths.InstanceSnapshotConfig(sourceID),
 		VsockCID:           newCID,
 		VsockSocket:        stored.VsockSocket,
@@ -280,7 +326,7 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 	}
 
 	now := time.Now().UTC()
-	forkMeta := cloneStoredMetadataWithoutPendingStandbyCompression(meta.StoredMetadata)
+	forkMeta := cloneStoredMetadataForCopy(meta.StoredMetadata)
 	forkMeta.Id = forkID
 	forkMeta.Name = req.Name
 	forkMeta.CreatedAt = now
@@ -364,6 +410,8 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 		restoreNeedsSourceLock = prepareResult.RequiresSnapshotSourceAlias
 	}
 
+	forkMeta.ForkPending = true
+	forkMeta.ForkTAPUnallocated = forkMeta.usesLinuxNetwork()
 	newMeta := &metadata{StoredMetadata: forkMeta}
 	if err := m.saveForkMetadata(ctx, newMeta); err != nil {
 		return nil, false, err
@@ -561,12 +609,170 @@ func forkReturnNeedsGuestAgentReady(inst *Instance, guestReady bool) bool {
 	return inst != nil && (inst.State == StateRunning || inst.State == StateInitializing) && !guestReady
 }
 
+func (m *manager) commitForkOrDiscard(ctx context.Context, id string, target State) (*Instance, error) {
+	inst, err := m.completeFork(ctx, id, target)
+	if err != nil {
+		return nil, m.discardFork(ctx, id, err)
+	}
+	return inst, nil
+}
+
+// completeFork clears the pending mark of a fork that reached its target
+// state. The clear is synced to disk before the request succeeds: if a host
+// crash undid it, the next start would delete a fork whose caller got a
+// success.
+func (m *manager) completeFork(ctx context.Context, id string, target State) (*Instance, error) {
+	lock := m.getInstanceLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	meta, err := m.loadMetadata(id)
+	if err != nil {
+		return nil, fmt.Errorf("load completed fork metadata: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// The child lock was released while the source was restored. Check the
+	// guest we are committing, not the earlier transition result.
+	inst := m.toInstanceWithStateDerivation(ctx, meta, stateFresh)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !forkTargetStateAlreadyApplied(&inst, target) {
+		return nil, fmt.Errorf("%w: fork %s is %s at commit, expected %s", ErrInvalidState, id, inst.State, target)
+	}
+	if meta.ForkPending {
+		meta.ForkPending = false
+		meta.ForkTAPUnallocated = false
+		if err := m.saveMetadataDurably(meta); err != nil {
+			// A directory sync can fail after the rename installed the clear.
+			// Keep a failed delete discoverable by the next startup.
+			meta.ForkPending = true
+			meta.ForkTAPUnallocated = inst.ForkTAPUnallocated
+			if markErr := m.saveMetadataDurably(meta); markErr != nil {
+				return nil, errors.Join(fmt.Errorf("save completed fork metadata: %w", err), fmt.Errorf("restore pending mark: %w", markErr))
+			}
+			return nil, fmt.Errorf("save completed fork metadata: %w", err)
+		}
+	}
+	inst.ForkPending = false
+	inst.ForkTAPUnallocated = false
+	return &inst, nil
+}
+
+// refusePendingFork keeps a fork whose request has not succeeded from being
+// brought up or replaced through the API. It is either still being made or
+// waiting for the next start to delete it, and until then it is listed under
+// the name its caller asked for like any other instance.
+func refusePendingFork(stored *StoredMetadata) error {
+	if stored.ForkPending {
+		return fmt.Errorf("%w: instance is a fork whose request has not completed", ErrInvalidState)
+	}
+	if stored.ForkSourceRestorePending {
+		return fmt.Errorf("%w: interrupted fork source needs to be restored first", ErrInvalidState)
+	}
+	return nil
+}
+
+func (m *manager) refusePendingForkByID(id string) error {
+	meta, err := m.loadMetadata(id)
+	if err != nil {
+		return err
+	}
+	return refusePendingFork(&meta.StoredMetadata)
+}
+
+const interruptedForkRecoveryConcurrency = 8
+
+// RecoverInterruptedForks deletes unfinished children, then restores any sources
+// taken offline to make them. Run before serving requests, under the data directory lock.
+func (m *manager) RecoverInterruptedForks(ctx context.Context) {
+	log := logger.FromContext(ctx)
+	start := time.Now()
+	files, statErrs, err := m.walkMetadataFiles(nil)
+	if err != nil {
+		log.ErrorContext(ctx, "failed to list instances while recovering interrupted forks", "error", err)
+		return
+	}
+	if len(statErrs) > 0 {
+		log.WarnContext(ctx, "cannot tell whether some instances are interrupted forks: their metadata is unreadable", "error", errors.Join(statErrs...))
+	}
+	// Each delete waits on its VMM to exit, and on its guest to shut down
+	// first when the guest holds a passthrough device.
+	var deletes errgroup.Group
+	deletes.SetLimit(interruptedForkRecoveryConcurrency)
+	var deleted, failed atomic.Int64
+	var sources []string
+	for _, file := range files {
+		id := filepath.Base(filepath.Dir(file))
+		meta, err := m.loadMetadata(id)
+		if err != nil {
+			log.WarnContext(ctx, "cannot tell whether instance is an interrupted fork: its metadata is unreadable", "instance_id", id, "error", err)
+			continue
+		}
+		if !meta.ForkPending {
+			if meta.ForkSourceRestorePending {
+				sources = append(sources, id)
+			}
+			continue
+		}
+		name := meta.Name
+		// Nobody was given this guest, so it is shut down cleanly only when a
+		// passthrough device needs its driver unloaded.
+		options := DeleteInstanceOptions{SkipGracefulShutdown: !hasVFIODevices(&meta.StoredMetadata)}
+		deletes.Go(func() error {
+			if err := m.deleteFork(ctx, id, options); err != nil {
+				log.ErrorContext(ctx, "failed to delete interrupted fork; it stays until it is deleted", "instance_id", id, "instance_name", name, "error", err)
+				failed.Add(1)
+				m.recordInterruptedFork(ctx, "delete_failed")
+				return nil
+			}
+			log.WarnContext(ctx, "deleted fork interrupted by a restart", "instance_id", id, "instance_name", name)
+			deleted.Add(1)
+			m.recordInterruptedFork(ctx, "deleted")
+			return nil
+		})
+	}
+	_ = deletes.Wait()
+	// Children may hold the last available capacity. Finish their deletion before restoring sources.
+	var restores errgroup.Group
+	restores.SetLimit(interruptedForkRecoveryConcurrency)
+	for _, id := range sources {
+		restores.Go(func() error {
+			if err := m.recoverForkSource(ctx, id); err != nil {
+				log.ErrorContext(ctx, "could not recover running fork source", "instance_id", id, "error", err)
+			} else {
+				log.InfoContext(ctx, "recovered running fork source", "instance_id", id)
+			}
+			return nil
+		})
+	}
+	_ = restores.Wait()
+	log.InfoContext(ctx, "recovered interrupted forks", "deleted", deleted.Load(), "failed", failed.Load(), "duration", time.Since(start))
+}
+
+// discardFork deletes a fork whose request is failing with cause.
+func (m *manager) discardFork(ctx context.Context, forkID string, cause error) error {
+	if err := m.cleanupForkInstanceOnError(ctx, forkID); err != nil {
+		return fmt.Errorf("%w; additionally failed to cleanup forked instance %s: %v", cause, forkID, err)
+	}
+	return cause
+}
+
 func (m *manager) cleanupForkInstanceOnError(ctx context.Context, forkID string) error {
+	return m.deleteFork(ctx, forkID, DeleteInstanceOptions{})
+}
+
+func (m *manager) deleteFork(ctx context.Context, forkID string, options DeleteInstanceOptions) error {
+	// The request may be failing because its caller went away. The fork must
+	// still be deleted, or it stays up marked until the next start.
+	ctx = context.WithoutCancel(ctx)
 	lock := m.getInstanceLock(forkID)
 	lock.Lock()
 	defer lock.Unlock()
 
-	err := m.deleteInstance(ctx, forkID)
+	err := m.deleteInstanceWithOptions(ctx, forkID, options)
 	if err == nil || errors.Is(err, ErrNotFound) {
 		m.instanceLocks.Delete(forkID)
 		return nil
@@ -657,14 +863,16 @@ func cloneStoredMetadata(src StoredMetadata) StoredMetadata {
 	return dst
 }
 
-func cloneStoredMetadataWithoutPendingStandbyCompression(src StoredMetadata) StoredMetadata {
+func cloneStoredMetadataForCopy(src StoredMetadata) StoredMetadata {
 	dst := cloneStoredMetadata(src)
 	dst.PendingStandbyCompression = nil
+	dst.ForkSourceRestorePending = false
+	dst.ForkSourceCheckpointReady = false
 	return dst
 }
 
 func cloneStoredMetadataForSnapshot(src StoredMetadata) StoredMetadata {
-	dst := cloneStoredMetadataWithoutPendingStandbyCompression(src)
+	dst := cloneStoredMetadataForCopy(src)
 	dst.ExpiresAt = nil
 	return dst
 }

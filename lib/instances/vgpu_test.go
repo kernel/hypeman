@@ -102,6 +102,30 @@ func TestStartCleanupRemovesClaimAfterResetFailure(t *testing.T) {
 	assert.Equal(t, testVGPUProfile, stored.GPUProfile)
 }
 
+func TestPendingForkGPURollbackKeepsRecoveryRecord(t *testing.T) {
+	m := &manager{paths: paths.New(t.TempDir())}
+	meta := saveTestVGPUInstance(t, m, "pending-fork")
+	meta.ForkPending, meta.ForkTAPUnallocated = true, true
+	rollback := *meta
+	meta.GPUFramework, meta.GPUDevicePath = devices.VGPUFrameworkVendorVFIO, testVFDevicePath
+	meta.ForkTAPUnallocated = false
+	meta.IP, meta.MAC = "10.0.0.2", "02:00:00:00:00:02"
+	meta.HypervisorBootID = "previous-boot"
+	require.NoError(t, m.saveMetadata(meta))
+	resetErr := errors.New("device busy")
+	m.destroyVGPU = func(context.Context, devices.VGPUAssignment) error { return resetErr }
+	m.cleanupStartVGPU(t.Context(), &meta.StoredMetadata, rollback)
+	got, err := m.loadMetadata(meta.Id)
+	require.NoError(t, err)
+	require.Equal(t, meta, got, "retain the claim for retry")
+	resetErr = nil
+	m.cleanupStartVGPU(t.Context(), &meta.StoredMetadata, rollback)
+	got, err = m.loadMetadata(meta.Id)
+	require.NoError(t, err)
+	clearStoredVGPUDevice(&meta.StoredMetadata)
+	require.Equal(t, meta, got, "release only the GPU")
+}
+
 func TestStoredVGPUDevicePath(t *testing.T) {
 	t.Parallel()
 

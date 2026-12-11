@@ -858,7 +858,7 @@ func (m *manager) startAndBootVM(
 
 	// Start VM (handles process start, configuration, and boot)
 	log.DebugContext(ctx, "starting VM", "instance_id", stored.Id, "hypervisor", stored.HypervisorType, "version", stored.HypervisorVersion)
-	pid, hv, err := starter.StartVM(ctx, m.paths, stored.HypervisorVersion, stored.SocketPath, vmConfig)
+	pid, hv, err := starter.StartVM(m.forkLaunchContext(ctx, stored), m.paths, stored.HypervisorVersion, stored.SocketPath, vmConfig)
 	if err != nil {
 		return fmt.Errorf("start vm: %w", err)
 	}

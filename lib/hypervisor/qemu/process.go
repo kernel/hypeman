@@ -236,10 +236,13 @@ type startedProcess struct {
 }
 
 func startManagedProcess(cmd *exec.Cmd, socketPath string) (*startedProcess, error) {
-	if err := cmd.Start(); err != nil {
+	return startManagedProcessWith(cmd, socketPath, cmd.Start)
+}
+
+func startManagedProcessWith(cmd *exec.Cmd, socketPath string, start func() error) (*startedProcess, error) {
+	if err := start(); err != nil {
 		return nil, err
 	}
-
 	proc := &startedProcess{
 		pid:        cmd.Process.Pid,
 		socketPath: socketPath,
@@ -390,7 +393,7 @@ func (s *Starter) startQEMUProcess(ctx context.Context, p *paths.Paths, version 
 	cmd.Stderr = vmmLogFile
 
 	processStartTime := time.Now()
-	proc, err := startManagedProcess(cmd, socketPath)
+	proc, err := startManagedProcessWith(cmd, socketPath, func() error { return hypervisor.StartVMMProcess(processCtx, cmd) })
 	if err != nil {
 		processSpan.RecordError(err)
 		processSpan.SetStatus(codes.Error, err.Error())
@@ -667,7 +670,8 @@ func (s *Starter) RestoreVM(ctx context.Context, p *paths.Paths, version string,
 	// The "file:" protocol is deprecated in QEMU 7.2+, use "exec:cat < path" instead
 	memoryFile := filepath.Join(snapshotPath, "memory")
 	incomingURI := "exec:cat < " + memoryFile
-	args = append(args, "-incoming", incomingURI)
+	// Keep vCPUs stopped until the manager records that the checkpoint may no longer be replayed.
+	args = append(args, "-S", "-incoming", incomingURI)
 
 	pid, hv, cu, err := s.startConfiguredProcess(ctx, p, version, socketPath, config, args)
 	if err != nil {

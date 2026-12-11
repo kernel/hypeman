@@ -67,6 +67,13 @@ func (m *manager) restoreInstance(
 		return nil, fmt.Errorf("no snapshot available for instance %s", id)
 	}
 
+	snapshotDir := m.paths.InstanceSnapshotLatest(id)
+	if stored.ForkSourceRestorePending {
+		if err := m.prepareForkSourceCheckpointRestore(meta, snapshotDir); err != nil {
+			return nil, err
+		}
+	}
+
 	// 2a. Validate the instance's image (rootfs) still exists before reserving
 	// resources or invoking the hypervisor shim. A deleted image otherwise fails
 	// deep in storage configuration ("disk image not found"), retrying for ~60s
@@ -100,13 +107,11 @@ func (m *manager) restoreInstance(
 		reservedResources = true
 		defer func() {
 			if reservedResources {
-				m.resourceValidator.FinishAllocation(id)
+				m.finishFailedBootReservation(stored)
 			}
 		}()
 	}
 
-	// 3. Get snapshot directory
-	snapshotDir := m.paths.InstanceSnapshotLatest(id)
 	restoreCompression := m.restoreCompressionConfigForMetrics(stored, snapshotDir)
 	prepareSnapshotCtx, prepareSnapshotSpanEnd := m.startLifecycleStep(ctx, "prepare_snapshot_memory",
 		attribute.String("instance_id", id),
@@ -127,8 +132,12 @@ func (m *manager) restoreInstance(
 	var allocatedNet *network.Allocation
 	proxyRegistered := false
 	releaseNetwork := func() {
-		if !stored.NetworkEnabled {
+		// A failed fork releases its network through delete, after confirming VMM exit.
+		if !stored.NetworkEnabled || stored.ForkPending {
 			return
+		}
+		if stored.ForkSourceRestorePending && requireForkSourceDown(stored) != nil {
+			return // A source restore may also have failed after spawning its process.
 		}
 		if proxyRegistered {
 			m.unregisterEgressProxyInstance(ctx, id)
@@ -167,11 +176,12 @@ func (m *manager) restoreInstance(
 				attribute.String("operation", "restore_network_create_allocation"),
 			)
 			netConfig, err := m.networkManager.CreateAllocation(allocateCtx, network.AllocateRequest{
-				InstanceID:    id,
-				InstanceName:  stored.Name,
-				DownloadBps:   stored.NetworkBandwidthDownload,
-				UploadBps:     stored.NetworkBandwidthUpload,
-				UploadCeilBps: stored.NetworkBandwidthUpload * int64(m.networkManager.GetUploadBurstMultiplier()),
+				BeforeCreateTAP: m.forkNetworkReservation(meta),
+				InstanceID:      id,
+				InstanceName:    stored.Name,
+				DownloadBps:     stored.NetworkBandwidthDownload,
+				UploadBps:       stored.NetworkBandwidthUpload,
+				UploadCeilBps:   stored.NetworkBandwidthUpload * int64(m.networkManager.GetUploadBurstMultiplier()),
 			})
 			allocateSpanEnd(err)
 			if err != nil {
@@ -297,6 +307,10 @@ func (m *manager) restoreInstance(
 	}
 	defer releaseRestoreSlotOnce()
 
+	if len(stored.Devices) > 0 {
+		defer m.lockPCIDevices(stored.Devices)()
+	}
+
 	// 5. Transition: Standby → Paused (start hypervisor + restore)
 	restoreCtx, restoreSpanEnd := m.startLifecycleStep(ctx, "restore_from_snapshot",
 		attribute.String("instance_id", id),
@@ -336,6 +350,11 @@ func (m *manager) restoreInstance(
 		}
 	}
 
+	if err := m.invalidateForkSourceCheckpoint(meta); err != nil {
+		// The paused VMM may still own the disk and TAP. Leave it for recovery.
+		return nil, fmt.Errorf("invalidate fork source checkpoint before resume: %w", err)
+	}
+
 	// 6. Transition: Paused → Running (resume)
 	resumeCtx, resumeSpanEnd := m.startLifecycleStep(ctx, "resume_vm",
 		attribute.String("instance_id", id),
@@ -346,8 +365,10 @@ func (m *manager) restoreInstance(
 	if err := hv.Resume(resumeCtx); err != nil {
 		resumeSpanEnd(err)
 		log.ErrorContext(ctx, "failed to resume VM", "instance_id", id, "error", err)
-		// Cleanup on failure
-		hv.Shutdown(ctx)
+		// A lost reply can leave a marked source running. Recovery will query it again.
+		if !stored.ForkSourceRestorePending {
+			hv.Shutdown(ctx)
+		}
 		releaseNetwork()
 		return nil, fmt.Errorf("resume vm failed: %w", err)
 	}
@@ -375,7 +396,9 @@ func (m *manager) restoreInstance(
 			reconfigureSpanEnd(err)
 			log.ErrorContext(ctx, "failed to configure guest network after restore", "instance_id", id, "error", err)
 			_ = hv.Shutdown(ctx)
-			m.rollbackAdmissionAllocationActive(stored)
+			if !stored.forkLaunchTracked() {
+				m.rollbackAdmissionAllocationActive(stored)
+			}
 			releaseNetwork()
 			return nil, fmt.Errorf("configure guest network after restore: %w", err)
 		}
@@ -383,16 +406,15 @@ func (m *manager) restoreInstance(
 	}
 	releaseRestoreSlotOnce()
 
-	// 8. Delete snapshot after successful restore unless the hypervisor is keeping it
-	// as the base for the next standby snapshot.
-	if m.supportsSnapshotBaseReuse(stored.HypervisorType) {
-		retainedBaseDir := m.paths.InstanceSnapshotBase(id)
-		if err := restoreRetainedSnapshotBase(snapshotDir, retainedBaseDir); err != nil {
-			log.WarnContext(ctx, "failed to retain snapshot base after restore", "instance_id", id, "error", err)
+	// A fork source keeps its checkpoint until the final live state check.
+	if !stored.ForkSourceRestorePending {
+		if m.supportsSnapshotBaseReuse(stored.HypervisorType) {
+			if err := restoreRetainedSnapshotBase(snapshotDir, m.paths.InstanceSnapshotBase(id)); err != nil {
+				log.WarnContext(ctx, "failed to retain snapshot base after restore", "instance_id", id, "error", err)
+			}
+		} else if stored.MacOS == nil {
+			os.RemoveAll(snapshotDir) // Best effort, ignore errors
 		}
-	} else if stored.MacOS == nil {
-		log.InfoContext(ctx, "deleting snapshot after successful restore", "instance_id", id)
-		os.RemoveAll(snapshotDir) // Best effort, ignore errors
 	}
 
 	// 9. Persist runtime metadata updates without resetting StartedAt.
@@ -406,7 +428,9 @@ func (m *manager) restoreInstance(
 	stored.SnapshotNetworkLimits = nil
 	meta = &metadata{StoredMetadata: *stored}
 	if err := m.saveMetadata(meta); err != nil {
-		// VM is running but metadata failed
+		if meta.forkLaunchTracked() {
+			return nil, fmt.Errorf("save fork metadata after restore: %w", err)
+		}
 		log.WarnContext(ctx, "failed to update metadata after restore", "instance_id", id, "error", err)
 	}
 
@@ -464,7 +488,7 @@ func (m *manager) restoreFromSnapshot(
 
 	// Restore VM from snapshot (handles process start + restore)
 	log.DebugContext(ctx, "restoring VM from snapshot", "instance_id", stored.Id, "hypervisor", stored.HypervisorType, "version", stored.HypervisorVersion, "snapshot_dir", snapshotDir)
-	pid, hv, err := starter.RestoreVM(ctx, m.paths, stored.HypervisorVersion, stored.SocketPath, snapshotDir)
+	pid, hv, err := starter.RestoreVM(m.forkLaunchContext(ctx, stored), m.paths, stored.HypervisorVersion, stored.SocketPath, snapshotDir)
 	if err != nil {
 		return 0, nil, fmt.Errorf("restore vm: %w", err)
 	}

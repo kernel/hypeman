@@ -63,6 +63,8 @@ func (m *manager) ensureDirectories(id string) error {
 	return nil
 }
 
+var errMetadataIDMismatch = errors.New("instance metadata ID mismatch")
+
 // loadMetadata loads instance metadata from disk
 func (m *manager) loadMetadata(id string) (*metadata, error) {
 	return m.loadMetadataTimed(id, nil)
@@ -71,14 +73,18 @@ func (m *manager) loadMetadata(id string) (*metadata, error) {
 // loadMetadataTimed is loadMetadata for scans: it adds the time spent in each
 // step to timings.
 func (m *manager) loadMetadataTimed(id string, timings *metadataScanTimings) (*metadata, error) {
+	start := time.Now()
+	defer hypervisor.LockSnapshotSourceAliasReaders()()
+	timings.lap(metadataScanStepAliasLockWait, id, start)
+	return m.readMetadataWhileCanonical(id, timings)
+}
+
+// Caller holds the snapshot source alias read lock.
+func (m *manager) readMetadataWhileCanonical(id string, timings *metadataScanTimings) (*metadata, error) {
 	if err := paths.ValidatePathComponent(id); err != nil {
 		return nil, ErrNotFound
 	}
 	start := time.Now()
-	unlockAliasReaders := hypervisor.LockSnapshotSourceAliasReaders()
-	defer unlockAliasReaders()
-	start = timings.lap(metadataScanStepAliasLockWait, id, start)
-
 	metaPath := m.paths.InstanceMetadata(id)
 
 	data, err := os.ReadFile(metaPath)
@@ -97,11 +103,37 @@ func (m *manager) loadMetadataTimed(id string, timings *metadataScanTimings) (*m
 		return nil, fmt.Errorf("unmarshal metadata: %w", err)
 	}
 
+	// A parked fork source, the link left at its path, and a fork copy cut
+	// short by an older binary all hold another guest's metadata.
+	if meta.Id != id {
+		if err := paths.ValidatePathComponent(meta.Id); err != nil {
+			return nil, fmt.Errorf("invalid instance ID %q in %s: %w", meta.Id, metaPath, err)
+		}
+		return nil, fmt.Errorf("%w: directory %q contains metadata for %q", errMetadataIDMismatch, id, meta.Id)
+	}
 	return &meta, nil
 }
 
 // saveMetadata saves instance metadata to disk
 func (m *manager) saveMetadata(meta *metadata) error {
+	return m.writeMetadata(meta, false)
+}
+
+// saveMetadataDurably is saveMetadata for a write that a host crash must not
+// undo once it has returned: it syncs the file and its directory.
+func (m *manager) saveMetadataDurably(meta *metadata) error {
+	return m.writeMetadata(meta, true)
+}
+
+func (m *manager) writeMetadata(meta *metadata, durable bool) error {
+	if err := m.writeMetadataFile(meta, durable); err != nil {
+		return err
+	}
+	m.syncAdmissionAllocation(meta)
+	return nil
+}
+
+func (m *manager) writeMetadataFile(meta *metadata, durable bool) error {
 	if err := paths.ValidatePathComponent(meta.Id); err != nil {
 		return err
 	}
@@ -130,17 +162,45 @@ func (m *manager) saveMetadata(meta *metadata) error {
 		tmp.Close()
 		return fmt.Errorf("chmod temporary metadata: %w", err)
 	}
+	if durable {
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			return fmt.Errorf("sync temporary metadata: %w", err)
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temporary metadata: %w", err)
 	}
 
-	if err := os.Rename(tmpPath, metaPath); err != nil {
+	rename := m.renameMetadataFn
+	if rename == nil {
+		rename = os.Rename
+	}
+	if err := rename(tmpPath, metaPath); err != nil {
 		return fmt.Errorf("rename metadata: %w", err)
 	}
 
-	m.syncAdmissionAllocation(meta)
+	if durable {
+		// The rename lasts only once the directory is synced too.
+		sync := m.syncMetadataDirFn
+		if sync == nil {
+			sync = syncPath
+		}
+		if err := sync(filepath.Dir(metaPath)); err != nil {
+			return fmt.Errorf("sync instance directory: %w", err)
+		}
+	}
 
 	return nil
+}
+
+func syncPath(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }
 
 // createOverlayDisk creates a sparse overlay disk for the instance
@@ -209,7 +269,7 @@ func (m *manager) listMetadataFiles() ([]string, error) {
 // fail-closed callers treat an unreadable instance as an error instead of
 // silently missing it.
 func (m *manager) listMetadataFilesStrict() ([]string, error) {
-	files, statErrs, err := m.walkMetadataFiles(nil)
+	files, statErrs, err := m.walkCanonicalMetadataFiles(nil)
 	if err != nil {
 		return nil, err
 	}
@@ -219,8 +279,17 @@ func (m *manager) listMetadataFilesStrict() ([]string, error) {
 	return files, nil
 }
 
-// walkMetadataFiles returns readable metadata paths plus one error per
-// instance whose metadata could not be stat'd for a reason other than absence.
+// A directory temporarily parked by a restore is still a real instance. A
+// resource inventory must not miss it between ReadDir and the metadata reads.
+func (m *manager) walkCanonicalMetadataFiles(timings *metadataScanTimings) ([]string, []error, error) {
+	start := time.Now()
+	defer hypervisor.LockSnapshotSourceAliasReaders()()
+	timings.lap(metadataScanStepAliasLockWait, "", start)
+	return m.walkMetadataFiles(timings)
+}
+
+// walkMetadataFiles omits absent records, but includes uncertain paths so a
+// listing can report their guests as Unknown and preserve their TAPs.
 // It adds the time spent listing and stat'ing to timings.
 func (m *manager) walkMetadataFiles(timings *metadataScanTimings) ([]string, []error, error) {
 	guestsDir := m.paths.GuestsDir()
@@ -247,11 +316,13 @@ func (m *manager) walkMetadataFiles(timings *metadataScanTimings) ([]string, []e
 		metaPath := filepath.Join(guestsDir, entry.Name(), "metadata.json")
 		_, err := os.Stat(metaPath)
 		start = timings.lap(metadataScanStepStat, entry.Name(), start)
-		if err == nil {
-			metaFiles = append(metaFiles, metaPath)
-		} else if !os.IsNotExist(err) {
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
 			statErrs = append(statErrs, fmt.Errorf("stat metadata for instance %s: %w", entry.Name(), err))
 		}
+		metaFiles = append(metaFiles, metaPath)
 	}
 
 	return metaFiles, statErrs, nil

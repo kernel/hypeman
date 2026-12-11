@@ -20,6 +20,83 @@ import (
 	"github.com/vishvananda/netns"
 )
 
+func TestTAPReleaseRequiresUnambiguousOwner(t *testing.T) {
+	const child = "abcdefgh-child"
+	p := paths.New(t.TempDir())
+	m := &manager{paths: p}
+	tap := GenerateTAPName(child)
+	live := func() ([]net.Interface, error) { return []net.Interface{{Name: tap}}, nil }
+
+	remove, err := m.canRemoveTAP(child, tap, live)
+	require.NoError(t, err)
+	require.True(t, remove)
+
+	require.NoError(t, os.MkdirAll(p.InstanceDir("abcdefgh-source"), 0755))
+	remove, err = m.canRemoveTAP(child, tap, live)
+	require.ErrorContains(t, err, "also matches guest abcdefgh-source")
+	require.False(t, remove)
+
+	remove, err = m.canRemoveTAP(child, tap, func() ([]net.Interface, error) { return nil, nil })
+	require.NoError(t, err)
+	require.False(t, remove)
+}
+
+func TestTAPOwnerCanReleaseBeforeUnallocatedForkIsDeleted(t *testing.T) {
+	const owner, other = "abcdefgh-owner", "abcdefgh-other"
+	p := paths.New(t.TempDir())
+	m := &manager{paths: p}
+	require.NoError(t, os.MkdirAll(p.InstanceDir(other), 0755))
+	tap := GenerateTAPName(owner)
+	live := func() ([]net.Interface, error) { return []net.Interface{{Name: tap}}, nil }
+	for _, tc := range []struct {
+		record    string
+		removable bool
+	}{
+		{`{"Id":"abcdefgh-other","fork_pending":true,"fork_tap_unallocated":true}`, true},
+		{`{"Id":"abcdefgh-other","fork_pending":true}`, false},
+		{`{"Id":"foreign","fork_pending":true,"fork_tap_unallocated":true}`, false},
+		{`{`, false},
+	} {
+		require.NoError(t, os.WriteFile(p.InstanceMetadata(other), []byte(tc.record), 0600))
+		ok, err := m.canRemoveTAP(owner, tap, live)
+		require.Equal(t, tc.removable, ok)
+		require.Equal(t, tc.removable, err == nil)
+		require.Error(t, m.checkTAPAvailable(owner, tap), "allocation never ignores a colliding directory")
+	}
+}
+
+func TestTAPReservationRefusesCollidingGuestWithoutAllocation(t *testing.T) {
+	p := paths.New(t.TempDir())
+	require.NoError(t, os.MkdirAll(p.InstanceDir("abcdefgh-source"), 0755))
+	m := &manager{paths: p, config: &config.Config{}}
+	nw := newDefaultNetwork("br-test", "10.10.10.0/30", "10.10.10.1")
+	_, err := m.reserveAllocationIdentityLocked(t.Context(), nw, AllocateRequest{InstanceID: "abcdefgh-child", InstanceName: "child"})
+	require.ErrorContains(t, err, "also matches guest abcdefgh-source")
+	require.Empty(t, m.pendingAllocations)
+}
+
+func TestCreateAllocationRecordsOnlyAcceptedTAPNames(t *testing.T) {
+	p := paths.New(t.TempDir())
+	m := &manager{paths: p, config: &config.Config{}}
+	m.setDefaultNetwork(newDefaultNetwork("br-test", "10.10.10.0/30", "10.10.10.1"))
+	const owner = "abcdefgh-owner"
+	require.NoError(t, os.MkdirAll(p.InstanceDir(owner), 0755))
+	writeErr := errors.New("cannot record network reservation")
+	calls := 0
+	req := AllocateRequest{InstanceID: "abcdefgh-child", InstanceName: "child", BeforeCreateTAP: func(*NetworkConfig) error {
+		calls++
+		return writeErr
+	}}
+	_, err := m.CreateAllocation(t.Context(), req)
+	require.ErrorContains(t, err, "also matches guest "+owner)
+	require.Zero(t, calls)
+	require.NoError(t, os.Remove(p.InstanceDir(owner)))
+	_, err = m.CreateAllocation(t.Context(), req)
+	require.ErrorIs(t, err, writeErr)
+	require.Equal(t, 1, calls)
+	require.Empty(t, m.pendingAllocations, "a rejected write must not reserve an address")
+}
+
 func TestParseBridgeFilters(t *testing.T) {
 	output := `filter parent 1: protocol all pref 1 basic chain 0
 filter parent 1: protocol all pref 1 basic chain 0 handle 0x1 flowid 1:a3f2

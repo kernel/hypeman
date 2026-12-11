@@ -89,15 +89,6 @@ func (m *manager) restoreSnapshotSource(ctx context.Context, stored *StoredMetad
 	return err
 }
 
-func resumeSnapshotAfterError(ctx context.Context, stored *StoredMetadata, hv hypervisor.Hypervisor) error {
-	if stored.MacOS != nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-	}
-	return hv.Resume(ctx)
-}
-
 func (m *manager) validateMacOSSnapshotSchedule(ctx context.Context, meta *metadata) error {
 	if meta.MacOS == nil {
 		return nil

@@ -180,6 +180,12 @@ func run() error {
 	if err := lockDataDir(cfg.DataDir); err != nil {
 		return fmt.Errorf("lock data directory %q: %w", cfg.DataDir, err)
 	}
+	// A source that cannot be put back is left as it is and never resolves
+	// to another guest, so the rest of the host starts without it.
+	parkedErr := instances.RecoverParkedForkSources(paths.New(cfg.DataDir))
+	if parkedErr != nil {
+		slog.Error("failed to recover parked fork sources", "error", parkedErr)
+	}
 
 	// Configure GPU profile cache TTL
 	devices.SetGPUProfileCacheTTL(cfg.GPU.ProfileCacheTTL)
@@ -365,13 +371,18 @@ func run() error {
 		logger.Warn("failed to setup HTB on bridge (network rate limiting disabled)", "error", err)
 	}
 
-	// Reconcile device state (clears orphaned attachments from crashed VMs)
-	// Set up liveness checker so device reconciliation can accurately detect orphaned attachments
-	logger.Info("Reconciling device state...")
-	livenessChecker := instances.NewLivenessChecker(app.InstanceManager)
-	if livenessChecker != nil {
-		app.DeviceManager.SetLivenessChecker(livenessChecker)
+	// Source restores during fork recovery must go through ordinary resource admission.
+	app.InstanceManager.SetResourceValidator(app.ResourceManager)
+	// Recover interrupted forks before either device reconciler runs.
+	if parkedErr != nil {
+		logger.Warn("skipping interrupted fork recovery: source aliases need repair", "error", parkedErr)
+	} else if r, ok := app.InstanceManager.(interface{ RecoverInterruptedForks(context.Context) }); ok {
+		r.RecoverInterruptedForks(ctx)
+	} else {
+		logger.Warn("instance manager does not implement RecoverInterruptedForks")
 	}
+
+	logger.Info("Reconciling device state...")
 	if err := app.DeviceManager.ReconcileDevices(app.Ctx); err != nil {
 		logger.Error("failed to reconcile device state", "error", err)
 		return fmt.Errorf("reconcile device state: %w", err)
@@ -383,12 +394,6 @@ func run() error {
 	} else {
 		logger.Warn("instance manager does not implement StartVGPUReconciler")
 	}
-
-	// Wire up resource validator for aggregate limit checking
-	// This enables the instance manager to validate CPU, memory, network, and GPU
-	// availability before creating or starting instances.
-	app.InstanceManager.SetResourceValidator(app.ResourceManager)
-	logger.Info("Resource validator configured")
 
 	// Initialize ingress manager (starts Caddy daemon and DNS server for dynamic upstreams)
 	logger.Info("Initializing ingress manager...")
