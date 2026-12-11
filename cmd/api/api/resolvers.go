@@ -26,6 +26,20 @@ func (r InstanceResolver) Resolve(ctx context.Context, idOrName string) (string,
 	return inst.Id, inst, nil
 }
 
+type standbyTransferResolver struct {
+	manager interface {
+		ResolveStandbyTransfer(context.Context, string) (*instances.Instance, error)
+	}
+}
+
+func (r standbyTransferResolver) Resolve(ctx context.Context, lookup string) (string, any, error) {
+	inst, err := r.manager.ResolveStandbyTransfer(ctx, lookup)
+	if err != nil {
+		return "", nil, err
+	}
+	return inst.Id, inst, nil
+}
+
 // VolumeResolver adapts volumes.Manager to middleware.ResourceResolver.
 type VolumeResolver struct {
 	Manager volumes.Manager
@@ -86,13 +100,19 @@ func (r BuilderResolver) Resolve(ctx context.Context, idOrName string) (string, 
 
 // NewResolvers creates Resolvers from the ApiService managers.
 func (s *ApiService) NewResolvers() middleware.Resolvers {
-	return middleware.Resolvers{
+	resolvers := middleware.Resolvers{
 		Instance: InstanceResolver{Manager: s.InstanceManager},
 		Volume:   VolumeResolver{Manager: s.VolumeManager},
 		Ingress:  IngressResolver{Manager: s.IngressManager},
 		Image:    ImageResolver{Manager: s.ImageManager},
 		Builder:  BuilderResolver{Manager: s.BuilderManager},
 	}
+	if manager, ok := s.InstanceManager.(interface {
+		ResolveStandbyTransfer(context.Context, string) (*instances.Instance, error)
+	}); ok {
+		resolvers.StandbyTransfer = standbyTransferResolver{manager: manager}
+	}
+	return resolvers
 }
 
 // ResolverErrorResponder handles resolver errors by writing appropriate HTTP responses.

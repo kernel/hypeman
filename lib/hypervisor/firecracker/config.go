@@ -323,3 +323,12 @@ func bytesToMiB(bytes int64) int64 {
 	}
 	return out
 }
+
+// SnapshotUsesJailer reports how the snapshot's device paths were recorded.
+func SnapshotUsesJailer(instanceDir string) (bool, error) {
+	meta, err := loadRestoreMetadata(instanceDir)
+	if err != nil {
+		return false, err
+	}
+	return meta.Jail != nil, nil
+}

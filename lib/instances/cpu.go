@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/kernel/hypeman/lib/vmm"
 )
@@ -162,3 +163,29 @@ func calculateGuestTopology(vcpus int, host *HostTopology) *vmm.CpuTopology {
 		Packages:       &packages,
 	}
 }
+
+// HostCPUIdentity returns the vendor and whitespace-normalized model reported by Linux.
+// Unavailable fields are empty rather than inferred from the architecture.
+func HostCPUIdentity() (vendor, model string) { return hostCPUIdentity() }
+
+var hostCPUIdentity = sync.OnceValues(func() (vendor, model string) {
+	f, err := os.Open("/proc/cpuinfo")
+	if err != nil {
+		return "", ""
+	}
+	defer f.Close()
+	s := bufio.NewScanner(f)
+	for s.Scan() {
+		key, value, _ := strings.Cut(s.Text(), ":")
+		switch strings.TrimSpace(key) {
+		case "vendor_id":
+			vendor = strings.TrimSpace(value)
+		case "model name":
+			model = strings.Join(strings.Fields(value), " ")
+		}
+		if vendor != "" && model != "" {
+			break
+		}
+	}
+	return vendor, model
+})
