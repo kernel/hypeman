@@ -221,3 +221,9 @@ data_dir: /var/lib/hypeman
 #   max_concurrent_pushes: 2     # concurrent outbound registry pushes
 #   push_timeout: 30m
 #   max_overlay_size: 100GB
+
+# Standby imports are disabled until trusted HTTPS source origins are configured.
+# Only add peers trusted to supply VM snapshots, including memory and disks.
+# instances:
+#   standby_import_sources: ["https://peer.example.com:4973"]
+#   standby_import_allow_cpu_mismatch: false

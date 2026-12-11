@@ -19,6 +19,7 @@ type Manager interface {
 
 	// Instance allocation operations (called by instance manager)
 	CreateAllocation(ctx context.Context, req AllocateRequest) (*NetworkConfig, error)
+	ReserveIdentity(ctx context.Context, req AllocateRequest) (*NetworkConfig, func(), error)
 	RecreateAllocation(ctx context.Context, instanceID string, downloadBps, uploadBps int64) error
 	// UpdateRateLimits replaces the bandwidth limits on an instance's existing TAP.
 	UpdateRateLimits(ctx context.Context, instanceID string, downloadBps, uploadBps int64) error

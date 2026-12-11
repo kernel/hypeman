@@ -1,0 +1,185 @@
+package standbyarchive
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+var ErrInvalidArchive = errors.New("invalid standby archive")
+
+const maxSmallFile = 4 << 20
+const maxConfigDisk = 64 << 20
+
+type Reader struct {
+	Manifest Manifest
+	decoder  *zstd.Decoder
+	tar      *tar.Reader
+}
+
+func Open(r io.Reader) (*Reader, error) {
+	z, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
+	if err != nil {
+		return nil, err
+	}
+	a := &Reader{decoder: z, tar: tar.NewReader(z)}
+	err = a.readManifest()
+	if err != nil {
+		a.Close()
+		return nil, err
+	}
+	return a, nil
+}
+
+func (a *Reader) readManifest() error {
+	h, err := a.tar.Next()
+	if err != nil {
+		return fmt.Errorf("read manifest: %w", err)
+	}
+	if h.Name != ManifestPath || h.Typeflag != tar.TypeReg || h.Size > maxSmallFile || h.Size <= 0 {
+		return fmt.Errorf("%w: expected bounded manifest.json first", ErrInvalidArchive)
+	}
+	data, err := io.ReadAll(a.tar)
+	if err != nil {
+		return err
+	}
+	m := &a.Manifest
+	if err := json.Unmarshal(data, m); err != nil || m.SchemaVersion != 1 || len(m.Files) != len(filePaths) {
+		return fmt.Errorf("%w: unexpected manifest", ErrInvalidArchive)
+	}
+	for i, f := range m.Files {
+		digest, err := hex.DecodeString(f.SHA256)
+		large := f.Path == OverlayPath || f.Path == MemoryPath
+		limit := int64(maxSmallFile)
+		if f.Path == ConfigDiskPath {
+			limit = maxConfigDisk
+		}
+		if f.Path != filePaths[i] || f.Size <= 0 || (!large && f.Size > limit) ||
+			f.AllocatedBytes < 0 || f.AllocatedBytes > f.Size || f.Sparse != (f.AllocatedBytes < f.Size) ||
+			(f.Sparse && !large) || err != nil || len(digest) != sha256.Size {
+			return fmt.Errorf("%w: invalid file record for %s", ErrInvalidArchive, filePaths[i])
+		}
+	}
+	return nil
+}
+
+func (a *Reader) Metadata() ([]byte, error) {
+	var b bytes.Buffer
+	f := a.Manifest.Files[0]
+	if err := a.copyFile(context.Background(), &b, f); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
+}
+
+// Extract writes the remaining files under dir. It never accepts archive names
+// outside the manifest's fixed allowlist, links, or caller-supplied file modes.
+func (a *Reader) Extract(ctx context.Context, dir string) error {
+	for _, f := range a.Manifest.Files[1:] {
+		name := filepath.Join(dir, f.Path)
+		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+			return err
+		}
+		if err := a.extractFile(ctx, name, f); err != nil {
+			return fmt.Errorf("extract %s: %w", f.Path, err)
+		}
+	}
+	if _, err := a.tar.Next(); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: extra tar entry", ErrInvalidArchive)
+	}
+	// A valid tar may appear complete before the zstd frame checksum arrives.
+	var extra [1]byte
+	if _, err := io.ReadFull(a.decoder, extra[:]); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: data after end of tar", ErrInvalidArchive)
+	}
+	return nil
+}
+
+func (a *Reader) extractFile(ctx context.Context, name string, f File) error {
+	out, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	var w io.Writer = out
+	if f.Sparse {
+		w = &sparseOutput{file: out, remaining: f.AllocatedBytes}
+	}
+	if err := a.copyFile(ctx, w, f); err != nil {
+		out.Close()
+		return err
+	}
+	err = ctx.Err()
+	if err == nil && f.Sparse {
+		err = out.Truncate(f.Size)
+	}
+	return errors.Join(err, out.Close())
+}
+
+func (a *Reader) copyFile(ctx context.Context, w io.Writer, f File) error {
+	h, err := a.tar.Next()
+	if err != nil {
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	if h.Name != f.Path || h.Size != f.Size || h.Typeflag != tar.TypeReg || f.Sparse != (h.PAXRecords["GNU.sparse.major"] == "1") {
+		return fmt.Errorf("%w: unexpected entry for %s", ErrInvalidArchive, f.Path)
+	}
+	digest := sha256.New()
+	if _, err := io.CopyN(io.MultiWriter(w, digest), contextReader{ctx, a.tar}, f.Size); err != nil {
+		return err
+	}
+	if !bytes.EqualFold([]byte(hex.EncodeToString(digest.Sum(nil))), []byte(f.SHA256)) {
+		return fmt.Errorf("%w: SHA-256 mismatch for %s", ErrInvalidArchive, f.Path)
+	}
+	return nil
+}
+
+func (a *Reader) Close() { a.decoder.Close() }
+
+type sparseOutput struct {
+	file      *os.File
+	remaining int64
+}
+
+func (w *sparseOutput) Write(data []byte) (int, error) {
+	// io.CopyN supplies 32 KiB buffers (except at EOF). Check at filesystem
+	// block granularity to preserve holes without writing zero-filled blocks.
+	var zeros [4096]byte
+	for offset := 0; offset < len(data); {
+		end := min(offset+len(zeros), len(data))
+		block := data[offset:end]
+		if bytes.Equal(block, zeros[:len(block)]) {
+			if _, err := w.file.Seek(int64(len(block)), io.SeekCurrent); err != nil {
+				return offset, err
+			}
+		} else {
+			w.remaining -= int64(len(block))
+			if w.remaining < 0 {
+				return offset, fmt.Errorf("%w: sparse file exceeds allocated bytes", ErrInvalidArchive)
+			}
+			if n, err := w.file.Write(block); err != nil {
+				return offset + n, err
+			}
+		}
+		offset = end
+	}
+	return len(data), nil
+}

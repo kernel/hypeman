@@ -86,6 +86,8 @@ type ResourceLimits struct {
 
 // ManagerConfig holds non-resource manager behavior settings.
 type ManagerConfig struct {
+	StandbyImportSources              []string
+	StandbyImportAllowCPUMismatch     bool
 	MacOSOnly                         bool
 	MacOSGuestSubnet                  netip.Prefix // pool for macOS guest networks; zero uses DefaultMacOSGuestSubnet
 	LifecycleEventBufferSize          int
@@ -232,6 +234,9 @@ type manager struct {
 
 	vfioTermGrace time.Duration
 
+	standbyImportSources          []string
+	standbyImportAllowCPUMismatch bool
+
 	// Hypervisor support
 	vmStarters               map[hypervisor.Type]hypervisor.VMStarter
 	defaultHypervisor        hypervisor.Type // Default hypervisor type when not specified in request
@@ -295,6 +300,9 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 		nativeCodecPaths:         make(map[string]string),
 		lifecycleEvents:          newLifecycleSubscribersWithBufferSize(managerConfig.LifecycleEventBufferSize),
 		guestAgentReadyProbe:     probeGuestAgentReady,
+
+		standbyImportSources:          managerConfig.StandbyImportSources,
+		standbyImportAllowCPUMismatch: managerConfig.StandbyImportAllowCPUMismatch,
 	}
 	m.deleteSnapshotFn = m.deleteSnapshot
 

@@ -329,6 +329,7 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 	}
 
 	restored := cloneStoredMetadataWithoutPendingStandbyCompression(rec.StoredMetadata)
+	restored.ImportID = ""
 	restored.Id = sourceMeta.Id
 	restored.Name = sourceMeta.Name
 	restored.ExpiresAt = sourceMeta.ExpiresAt
@@ -502,6 +503,8 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 
 	now := time.Now()
 	forkMeta := cloneStoredMetadataWithoutPendingStandbyCompression(rec.StoredMetadata)
+	forkMeta.ImportID = ""
+	forkMeta.PendingNetworkReconfigure = false
 	forkMeta.Id = forkID
 	forkMeta.Name = req.Name
 	forkMeta.CreatedAt = now

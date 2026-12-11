@@ -281,6 +281,8 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 
 	now := time.Now().UTC()
 	forkMeta := cloneStoredMetadataWithoutPendingStandbyCompression(meta.StoredMetadata)
+	forkMeta.ImportID = ""
+	forkMeta.PendingNetworkReconfigure = false
 	forkMeta.Id = forkID
 	forkMeta.Name = req.Name
 	forkMeta.CreatedAt = now
@@ -666,5 +668,6 @@ func cloneStoredMetadataWithoutPendingStandbyCompression(src StoredMetadata) Sto
 func cloneStoredMetadataForSnapshot(src StoredMetadata) StoredMetadata {
 	dst := cloneStoredMetadataWithoutPendingStandbyCompression(src)
 	dst.ExpiresAt = nil
+	dst.ImportID = ""
 	return dst
 }

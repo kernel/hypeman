@@ -192,35 +192,6 @@ func (m *manager) restoreInstance(
 			}
 			stored.IP = netConfig.IP
 			stored.MAC = netConfig.MAC
-
-			prepareForkCtx, prepareForkSpanEnd := m.startLifecycleStep(networkCtx, "restore_network.prepare_fork_network",
-				attribute.String("instance_id", id),
-				attribute.String("hypervisor", string(stored.HypervisorType)),
-				attribute.String("operation", "restore_network_prepare_fork_network"),
-			)
-			_, err = starter.PrepareFork(prepareForkCtx, hypervisor.ForkPrepareRequest{
-				SnapshotConfigPath: m.paths.InstanceSnapshotConfig(id),
-				VsockCID:           stored.VsockCID,
-				VsockSocket:        stored.VsockSocket,
-				Network: &hypervisor.ForkNetworkConfig{
-					TAPDevice: netConfig.TAPDevice,
-					IP:        netConfig.IP,
-					MAC:       netConfig.MAC,
-					Netmask:   netConfig.Netmask,
-				},
-			})
-			prepareForkSpanEnd(err)
-			if err != nil {
-				networkSpanEnd(err)
-				if errors.Is(err, hypervisor.ErrNotSupported) {
-					log.ErrorContext(ctx, "forked standby network rewrite not supported for hypervisor", "instance_id", id, "hypervisor", stored.HypervisorType)
-					releaseNetwork()
-					return nil, fmt.Errorf("%w: standby fork restore network rewrite is not supported for hypervisor %s", ErrNotSupported, stored.HypervisorType)
-				}
-				log.ErrorContext(ctx, "failed to patch snapshot network identity", "instance_id", id, "error", err)
-				releaseNetwork()
-				return nil, fmt.Errorf("rewrite snapshot config: %w", err)
-			}
 		} else {
 			log.InfoContext(ctx, "recreating network for restore", "instance_id", id, "network", "default",
 				"download_bps", stored.NetworkBandwidthDownload, "upload_bps", stored.NetworkBandwidthUpload)
@@ -237,6 +208,48 @@ func (m *manager) restoreInstance(
 				return nil, fmt.Errorf("recreate network: %w", err)
 			}
 		}
+		if stored.PendingNetworkReconfigure && allocatedNet == nil {
+			allocatedNet, err = m.networkManager.GetAllocation(networkCtx, id)
+			if err == nil && allocatedNet == nil {
+				err = fmt.Errorf("imported network identity not found")
+			}
+			if err != nil {
+				networkSpanEnd(err)
+				releaseNetwork()
+				return nil, fmt.Errorf("read imported network allocation: %w", err)
+			}
+		}
+		if allocatedNet != nil {
+			prepareForkCtx, prepareForkSpanEnd := m.startLifecycleStep(networkCtx, "restore_network.prepare_fork_network",
+				attribute.String("instance_id", id),
+				attribute.String("hypervisor", string(stored.HypervisorType)),
+				attribute.String("operation", "restore_network_prepare_fork_network"),
+			)
+			_, err = starter.PrepareFork(prepareForkCtx, hypervisor.ForkPrepareRequest{
+				SnapshotConfigPath: m.paths.InstanceSnapshotConfig(id),
+				VsockCID:           stored.VsockCID,
+				VsockSocket:        stored.VsockSocket,
+				Network: &hypervisor.ForkNetworkConfig{
+					TAPDevice: allocatedNet.TAPDevice,
+					IP:        allocatedNet.IP,
+					MAC:       allocatedNet.MAC,
+					Netmask:   allocatedNet.Netmask,
+				},
+			})
+			prepareForkSpanEnd(err)
+			if err != nil {
+				networkSpanEnd(err)
+				if errors.Is(err, hypervisor.ErrNotSupported) {
+					log.ErrorContext(ctx, "forked standby network rewrite not supported for hypervisor", "instance_id", id, "hypervisor", stored.HypervisorType)
+					releaseNetwork()
+					return nil, fmt.Errorf("%w: standby fork restore network rewrite is not supported for hypervisor %s", ErrNotSupported, stored.HypervisorType)
+				}
+				log.ErrorContext(ctx, "failed to patch snapshot network identity", "instance_id", id, "error", err)
+				releaseNetwork()
+				return nil, fmt.Errorf("rewrite snapshot config: %w", err)
+			}
+		}
+
 		networkSpanEnd(nil)
 	}
 
@@ -374,12 +387,19 @@ func (m *manager) restoreInstance(
 		if err := reconfigureGuestNetwork(reconfigureCtx, stored, allocatedNet); err != nil {
 			reconfigureSpanEnd(err)
 			log.ErrorContext(ctx, "failed to configure guest network after restore", "instance_id", id, "error", err)
-			_ = hv.Shutdown(ctx)
+			if stored.PendingNetworkReconfigure {
+				if killErr := m.killHypervisor(context.WithoutCancel(ctx), &Instance{StoredMetadata: *stored}); killErr != nil {
+					return nil, errors.Join(err, killErr)
+				}
+			} else {
+				_ = hv.Shutdown(ctx)
+			}
 			m.rollbackAdmissionAllocationActive(stored)
 			releaseNetwork()
 			return nil, fmt.Errorf("configure guest network after restore: %w", err)
 		}
 		reconfigureSpanEnd(nil)
+		stored.PendingNetworkReconfigure = false
 	}
 	releaseRestoreSlotOnce()
 
