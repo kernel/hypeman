@@ -793,3 +793,19 @@ func NewUniqueMAC(used []string) (string, error) {
 	}
 	return allocateUniqueMACFromSet(usedMACs, generateMAC)
 }
+
+// ReserveIdentity allocates an IP and MAC without creating a TAP. Release the
+// reservation only once instance metadata is visible to ListAllocations, or on rollback.
+func (m *manager) ReserveIdentity(ctx context.Context, req AllocateRequest) (*NetworkConfig, func(), error) {
+	netConfig, err := m.EffectiveDefaultNetwork()
+	if err != nil {
+		return nil, nil, err
+	}
+	m.mu.Lock()
+	identity, err := m.reserveAllocationIdentityLocked(ctx, netConfig, req)
+	m.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	return identity, func() { m.forgetPendingAllocation(req.InstanceID) }, nil
+}

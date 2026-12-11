@@ -131,10 +131,15 @@ func ProvideInstanceManager(p *paths.Paths, cfg *config.Config, imageManager ima
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse network.macos_subnet_cidr %q: %w", cfg.Network.MacOSSubnetCIDR, err)
 	}
+	if err := instances.CleanStandbyImportStaging(context.Background(), p, volumeManager); err != nil {
+		return nil, fmt.Errorf("clean interrupted standby imports: %w", err)
+	}
 	managerConfig := instances.ManagerConfig{
-		MacOSOnly:                cfg.MacOSOnly,
-		MacOSGuestSubnet:         macOSGuestSubnet,
-		LifecycleEventBufferSize: cfg.Instances.LifecycleEventBufferSize,
+		StandbyImportSources:          cfg.Instances.StandbyImportSources,
+		StandbyImportAllowCPUMismatch: cfg.Instances.StandbyImportAllowCPUMismatch,
+		MacOSOnly:                     cfg.MacOSOnly,
+		MacOSGuestSubnet:              macOSGuestSubnet,
+		LifecycleEventBufferSize:      cfg.Instances.LifecycleEventBufferSize,
 		MaxConcurrentRestoresByHypervisor: map[hypervisor.Type]int{
 			hypervisor.TypeFirecracker: cfg.Hypervisor.FirecrackerMaxConcurrentRestores,
 		},

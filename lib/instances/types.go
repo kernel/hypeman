@@ -119,6 +119,10 @@ type StoredMetadata struct {
 	IP             string // Assigned IP address (empty if NetworkEnabled=false)
 	MAC            string // Assigned MAC address (empty if NetworkEnabled=false)
 
+	// Standby import identity and deferred guest network setup.
+	ImportID                  string `json:"import_id,omitempty"`
+	PendingNetworkReconfigure bool   `json:"pending_network_reconfigure,omitempty"`
+
 	// Attached volumes
 	Volumes []VolumeAttachment // Volumes attached to this instance
 

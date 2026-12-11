@@ -886,6 +886,54 @@ components:
             for a stopped snapshot or fork until the guest is booted and stopped
             gracefully again.
 
+    StandbyImportRequest:
+      type: object
+      required: [id, import_id, source_url, source_bearer_token, allocate_network]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 63
+        import_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        source_url:
+          type: string
+          description: Trusted peer's HTTPS /instances/{id}/export URL
+        source_bearer_token:
+          type: string
+          minLength: 1
+          writeOnly: true
+          description: Short-lived token authorized to read the source instance
+        allocate_network:
+          type: boolean
+          description: Must be true for a networked source; the target reserves a new IP and MAC
+
+    StandbyImportResult:
+      type: object
+      required: [id, name, state, ip, mac, pending_network_reconfigure, transfer_bytes, duration_ms]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        state:
+          type: string
+          enum: [Standby]
+        ip:
+          type: string
+        mac:
+          type: string
+        pending_network_reconfigure:
+          type: boolean
+        transfer_bytes:
+          type: integer
+          format: int64
+        duration_ms:
+          type: integer
+          format: int64
+
     StandbyInstanceRequest:
       type: object
       properties:
@@ -2916,6 +2964,76 @@ paths:
                 $ref: "#/components/schemas/Error"
         500:
           description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /instances/import:
+    post:
+      summary: Import a Firecracker standby instance from a trusted peer
+      description: Pulls and verifies the source archive before atomically publishing a standby instance with the same ID. The source is not deleted.
+      operationId: importInstance
+      security:
+        - bearerAuth: []
+      tags: [instances]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StandbyImportRequest"
+      responses:
+        200:
+          description: Matching standby import already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StandbyImportResult"
+        201:
+          description: Standby instance imported
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StandbyImportResult"
+        400:
+          description: Invalid request or untrusted source origin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        409:
+          description: Instance ID or name conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        422:
+          description: Incompatible snapshot or destination
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        424:
+          description: Source or target dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        499:
+          description: Source export or client canceled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        500:
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        507:
+          description: Insufficient target disk space
           content:
             application/json:
               schema:
