@@ -497,10 +497,10 @@ func run() error {
 		// Access logger AFTER otelchi so trace context is available
 		r.Use(mw.AccessLogger(accessLogger))
 		if httpMetricsMw != nil {
-			// Skip HTTP metrics for SSE streaming endpoints (logs)
+			// Skip HTTP metrics for long-lived streams (logs, standby export)
 			r.Use(func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if strings.HasSuffix(r.URL.Path, "/logs") {
+					if strings.HasSuffix(r.URL.Path, "/logs") || strings.HasSuffix(r.URL.Path, "/export") {
 						next.ServeHTTP(w, r)
 						return
 					}

@@ -3,63 +3,116 @@ package standbyarchive
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"fmt"
+	"hash"
 	"io"
 	"strconv"
-	"strings"
 )
 
 type extent struct{ offset, size int64 }
 
-// Go's tar reader understands GNU sparse 1.0, but its writer does not emit it.
-// Write its PAX header separately, then use tar.Writer for the packed body.
-func writeSparseHeader(tw *tar.Writer, raw io.Writer, f sourceFile) error {
-	var pax strings.Builder
-	for _, field := range [][2]string{
-		{"GNU.sparse.major", "1"}, {"GNU.sparse.minor", "0"},
-		{"GNU.sparse.name", f.Path}, {"GNU.sparse.realsize", strconv.FormatInt(f.Size, 10)},
-	} {
-		record := field[0] + "=" + field[1] + "\n"
-		n := len(record) + 2
-		for size := len(record) + 1 + len(strconv.Itoa(n)); size != n; size = len(record) + 1 + len(strconv.Itoa(n)) {
-			n = size
-		}
-		fmt.Fprintf(&pax, "%d %s", n, record)
+const tarBlockSize = 512
+
+// maxUSTARSize is the largest size a USTAR size field holds. Larger members put
+// their size in a PAX record. It is a variable so tests can exercise that path
+// with small files.
+var maxUSTARSize int64 = 1<<33 - 1
+
+// maxSparseExtents bounds the sparse map. Each extent is at most two 20-digit
+// lines, so this many stay under the 1 MiB limit Go's tar reader puts on the map.
+// A file with more extents is archived dense.
+const maxSparseExtents = 16384
+
+// writeSparseEntry writes one GNU sparse 1.0 member to raw, in the layout GNU tar
+// writes: a PAX header with the sparse keys, the member header, the sparse map,
+// then the data extents. Only the data is hashed.
+func writeSparseEntry(ctx context.Context, raw io.Writer, h hash.Hash, file sourceFile) error {
+	// The map is the entry count, offset and size pairs, then a zero-length
+	// extent at the logical size, padded to a block.
+	var sparseMap bytes.Buffer
+	fmt.Fprintln(&sparseMap, len(file.extents)+1)
+	for _, e := range file.extents {
+		fmt.Fprintf(&sparseMap, "%d\n%d\n", e.offset, e.size)
 	}
-	var buf bytes.Buffer
-	x := tar.NewWriter(&buf)
-	if err := x.WriteHeader(&tar.Header{Name: "PaxHeaders/sparse", Mode: 0600, Size: int64(pax.Len()), Format: tar.FormatUSTAR}); err != nil {
+	fmt.Fprintf(&sparseMap, "%d\n0\n", file.Size)
+	sparseMap.Write(make([]byte, (tarBlockSize-sparseMap.Len()%tarBlockSize)%tarBlockSize))
+	stored := file.AllocatedBytes + int64(sparseMap.Len())
+
+	pax := paxRecord("GNU.sparse.major", "1") + paxRecord("GNU.sparse.minor", "0") +
+		paxRecord("GNU.sparse.name", file.Path) + paxRecord("GNU.sparse.realsize", strconv.FormatInt(file.Size, 10))
+	memberSize := stored
+	if stored > maxUSTARSize {
+		pax += paxRecord("size", strconv.FormatInt(stored, 10))
+		memberSize = 0
+	}
+	// tar.Writer cannot write a PAX header itself, so it goes in as a regular
+	// USTAR entry whose type byte and checksum are patched afterwards.
+	var hdr bytes.Buffer
+	x := tar.NewWriter(&hdr)
+	err := x.WriteHeader(&tar.Header{Name: "PaxHeaders/sparse", Mode: 0600, Size: int64(len(pax)), Format: tar.FormatUSTAR})
+	if err == nil {
+		_, err = io.WriteString(x, pax)
+	}
+	if err == nil {
+		err = x.WriteHeader(&tar.Header{Name: "GNUSparseFile.0/" + file.Path, Mode: 0600, Size: memberSize, Format: tar.FormatUSTAR})
+	}
+	if err != nil {
 		return err
 	}
-	if _, err := io.WriteString(x, pax.String()); err != nil {
-		return err
+	blk := hdr.Bytes()[:tarBlockSize]
+	blk[156] = tar.TypeXHeader
+	copy(blk[148:156], "        ")
+	var sum int
+	for _, b := range blk {
+		sum += int(b)
 	}
-	if err := x.Flush(); err != nil {
-		return err
-	}
-	block := buf.Bytes()[:512]
-	block[156] = tar.TypeXHeader
-	copy(block[148:156], "        ")
-	var checksum int
-	for _, b := range block {
-		checksum += int(b)
-	}
-	copy(block[148:156], fmt.Sprintf("%06o\x00 ", checksum))
-	if _, err := raw.Write(buf.Bytes()); err != nil {
+	copy(blk[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	hdr.Write(sparseMap.Bytes())
+	if _, err := raw.Write(hdr.Bytes()); err != nil {
 		return err
 	}
 
-	var sparseMap bytes.Buffer
-	fmt.Fprintln(&sparseMap, len(f.extents)+1)
-	for _, x := range f.extents {
-		fmt.Fprintf(&sparseMap, "%d\n%d\n", x.offset, x.size)
+	var pos int64
+	for _, e := range file.extents {
+		if err := hashZeros(ctx, h, e.offset-pos); err != nil {
+			return err
+		}
+		if _, err := io.CopyN(io.MultiWriter(raw, h), contextReader{ctx, io.NewSectionReader(file.f, e.offset, e.size)}, e.size); err != nil {
+			return err
+		}
+		pos = e.offset + e.size
 	}
-	// An ending zero-length extent preserves the logical EOF past a trailing hole.
-	fmt.Fprintf(&sparseMap, "%d\n0\n", f.Size)
-	sparseMap.Write(make([]byte, (512-sparseMap.Len()%512)%512))
-	if err := tw.WriteHeader(&tar.Header{Name: "GNUSparseFile/" + f.Path, Mode: 0600, Size: f.AllocatedBytes + int64(sparseMap.Len())}); err != nil {
+	if err := hashZeros(ctx, h, file.Size-pos); err != nil {
 		return err
 	}
-	_, err := tw.Write(sparseMap.Bytes())
+	_, err = raw.Write(make([]byte, (tarBlockSize-stored%tarBlockSize)%tarBlockSize))
 	return err
+}
+
+// paxRecord encodes one PAX record. The leading length counts the whole record,
+// including its own decimal digits.
+func paxRecord(key, value string) string {
+	body := len(" =\n") + len(key) + len(value)
+	n := body + 1
+	for n != body+len(strconv.Itoa(n)) {
+		n = body + len(strconv.Itoa(n))
+	}
+	return fmt.Sprintf("%d %s=%s\n", n, key, value)
+}
+
+var zeroChunk [1 << 20]byte
+
+// hashZeros feeds n zero bytes to h, covering a sparse hole without reading it.
+// It checks ctx between chunks, so a large hole cannot hold a canceled export.
+func hashZeros(ctx context.Context, h hash.Hash, n int64) error {
+	for n > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		k := min(n, int64(len(zeroChunk)))
+		h.Write(zeroChunk[:k])
+		n -= k
+	}
+	return nil
 }

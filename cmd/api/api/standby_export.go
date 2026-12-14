@@ -28,12 +28,8 @@ type standbyExportResponse struct {
 }
 
 func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter) error {
-	exporter, ok := r.manager.(instances.StandbyExporter)
-	if !ok {
-		return (oapi.ExportInstance500JSONResponse{Code: "internal_error", Message: "standby export unavailable"}).VisitExportInstanceResponse(w)
-	}
 	started := false
-	err := exporter.ExportStandby(r.ctx, r.id, func(ctx context.Context, write instances.StandbyStream) error {
+	err := r.manager.ExportStandby(r.ctx, r.id, func(ctx context.Context, write instances.StandbyStream) error {
 		controller := http.NewResponseController(w)
 		var stop func() bool
 		done := make(chan struct{})
@@ -48,7 +44,8 @@ func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter
 			}
 			stop = context.AfterFunc(ctx, func() {
 				defer close(done)
-				// Interrupt a response write even when the peer stops reading.
+				// Break a write that the peer has stopped reading. This also ends
+				// the connection's writes, so no trailer can follow a cancellation.
 				_ = controller.SetWriteDeadline(time.Now())
 			})
 			w.Header().Set("Content-Type", standbyarchive.MediaType)
@@ -61,16 +58,10 @@ func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter
 		if err == nil {
 			err = controller.Flush()
 		}
-		if started {
-			switch {
-			case ctx.Err() != nil:
-				w.Header().Set(standbyarchive.StatusTrailer, "canceled")
-				return ctx.Err()
-			case err != nil:
-				w.Header().Set(standbyarchive.StatusTrailer, "failed")
-			default:
-				w.Header().Set(standbyarchive.StatusTrailer, "complete")
-			}
+		// Only a completed stream carries the trailer. A canceled stream breaks the
+		// connection, so its body also ends without the terminating chunk.
+		if started && err == nil {
+			w.Header().Set(standbyarchive.StatusTrailer, "complete")
 		}
 		return err
 	})

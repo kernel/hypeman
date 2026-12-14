@@ -140,6 +140,11 @@ func (m *manager) RunSnapshotSchedules(ctx context.Context) error {
 			break
 		}
 
+		// A standby export can hold an instance for up to its timeout. Skip it so it
+		// does not stall the schedules of other instances; the next tick retries.
+		if m.exportActive(instanceID) {
+			continue
+		}
 		readNow := m.now().UTC()
 		lock := m.getInstanceLock(instanceID)
 		lock.RLock()

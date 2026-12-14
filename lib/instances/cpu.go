@@ -166,9 +166,7 @@ func calculateGuestTopology(vcpus int, host *HostTopology) *vmm.CpuTopology {
 
 // HostCPUIdentity returns the vendor and whitespace-normalized model reported by Linux.
 // Unavailable fields are empty rather than inferred from the architecture.
-func HostCPUIdentity() (vendor, model string) { return hostCPUIdentity() }
-
-var hostCPUIdentity = sync.OnceValues(func() (vendor, model string) {
+var HostCPUIdentity = sync.OnceValues(func() (vendor, model string) {
 	f, err := os.Open("/proc/cpuinfo")
 	if err != nil {
 		return "", ""

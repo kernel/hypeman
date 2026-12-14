@@ -26,14 +26,14 @@ func (r InstanceResolver) Resolve(ctx context.Context, idOrName string) (string,
 	return inst.Id, inst, nil
 }
 
-type standbyTransferResolver struct {
-	manager interface {
-		ResolveStandbyTransfer(context.Context, string) (*instances.Instance, error)
-	}
+// instanceIdentityResolver resolves without the instance lock, so wake, delete,
+// fork, and export never wait behind a queued writer.
+type instanceIdentityResolver struct {
+	manager instances.Manager
 }
 
-func (r standbyTransferResolver) Resolve(ctx context.Context, lookup string) (string, any, error) {
-	inst, err := r.manager.ResolveStandbyTransfer(ctx, lookup)
+func (r instanceIdentityResolver) Resolve(ctx context.Context, lookup string) (string, any, error) {
+	inst, err := r.manager.ResolveInstanceIdentity(ctx, lookup)
 	if err != nil {
 		return "", nil, err
 	}
@@ -100,19 +100,14 @@ func (r BuilderResolver) Resolve(ctx context.Context, idOrName string) (string, 
 
 // NewResolvers creates Resolvers from the ApiService managers.
 func (s *ApiService) NewResolvers() middleware.Resolvers {
-	resolvers := middleware.Resolvers{
-		Instance: InstanceResolver{Manager: s.InstanceManager},
-		Volume:   VolumeResolver{Manager: s.VolumeManager},
-		Ingress:  IngressResolver{Manager: s.IngressManager},
-		Image:    ImageResolver{Manager: s.ImageManager},
-		Builder:  BuilderResolver{Manager: s.BuilderManager},
+	return middleware.Resolvers{
+		Instance:         InstanceResolver{Manager: s.InstanceManager},
+		InstanceIdentity: instanceIdentityResolver{manager: s.InstanceManager},
+		Volume:           VolumeResolver{Manager: s.VolumeManager},
+		Ingress:          IngressResolver{Manager: s.IngressManager},
+		Image:            ImageResolver{Manager: s.ImageManager},
+		Builder:          BuilderResolver{Manager: s.BuilderManager},
 	}
-	if manager, ok := s.InstanceManager.(interface {
-		ResolveStandbyTransfer(context.Context, string) (*instances.Instance, error)
-	}); ok {
-		resolvers.StandbyTransfer = standbyTransferResolver{manager: manager}
-	}
-	return resolvers
 }
 
 // ResolverErrorResponder handles resolver errors by writing appropriate HTTP responses.
