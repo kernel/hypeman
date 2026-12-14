@@ -22,10 +22,7 @@ import (
 
 func (m *manager) preflightStandbyImport(ctx context.Context, req StandbyImportRequest, a standbyarchive.Manifest, stored *StoredMetadata) (hypervisor.VMConfig, error) {
 	var cfg hypervisor.VMConfig
-	if err := validateInstanceName(stored.Name); err != nil {
-		return cfg, fmt.Errorf("%w: invalid instance name", ErrNotSupported)
-	}
-	if !filepath.IsAbs(a.SourceDataDir) || a.SourceDataDir != filepath.Clean(a.SourceDataDir) ||
+	if validateInstanceName(stored.Name) != nil || !filepath.IsAbs(a.SourceDataDir) || a.SourceDataDir != filepath.Clean(a.SourceDataDir) ||
 		stored.DataDir != paths.New(a.SourceDataDir).InstanceDir(req.ID) || a.InstanceID != req.ID || stored.Id != req.ID ||
 		stored.HypervisorType != hypervisor.TypeFirecracker || stored.HypervisorVersion != a.FirecrackerVersion ||
 		stored.KernelVersion != a.KernelVersion || stored.Platform != a.Platform || stored.ResolvedImage != a.ResolvedImage ||
@@ -64,8 +61,8 @@ func (m *manager) preflightStandbyImport(ctx context.Context, req StandbyImportR
 	if !a.Jailed && len(a.SourceDataDir) != len(filepath.Clean(m.paths.DataDir())) {
 		return cfg, fmt.Errorf("%w: unjailed data directory paths must have equal lengths", ErrNotSupported)
 	}
-	if stored.NetworkEnabled && (!req.AllocateNetwork || stored.SkipGuestAgent) {
-		return cfg, fmt.Errorf("%w: networked imports require allocate_network and a guest agent", ErrNotSupported)
+	if stored.NetworkEnabled && stored.SkipGuestAgent {
+		return cfg, fmt.Errorf("%w: networked imports require a guest agent", ErrNotSupported)
 	}
 	for _, vol := range stored.Volumes {
 		if !vol.Readonly || vol.Overlay {
@@ -103,8 +100,7 @@ func (m *manager) preflightStandbyImport(ctx context.Context, req StandbyImportR
 		img, err = m.imageManager.CreateImage(ctx, images.CreateImageRequest{Name: a.ResolvedImage, Platform: a.Platform})
 	}
 	if err == nil {
-		// As with create, a pull still in progress fails fast instead of holding
-		// the source's export stream open; the caller retries with the same import_id.
+		// Like create, a pull in progress fails fast; the caller retries with the same import_id.
 		img, err = awaitResolvedImage(ctx, m.imageManager, img, a.ResolvedImage, a.Platform, logger.FromContext(ctx))
 	}
 	if err != nil {

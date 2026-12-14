@@ -18,8 +18,7 @@ import (
 
 var ErrInvalidArchive = errors.New("invalid standby archive")
 
-const maxSmallFile = 4 << 20
-const maxConfigDisk = 64 << 20
+const maxSmallFile, maxConfigDisk = 4 << 20, 64 << 20
 
 type Reader struct {
 	Manifest Manifest
@@ -33,8 +32,7 @@ func Open(r io.Reader) (*Reader, error) {
 		return nil, err
 	}
 	a := &Reader{decoder: z, tar: tar.NewReader(z)}
-	err = a.readManifest()
-	if err != nil {
+	if err := a.readManifest(); err != nil {
 		a.Close()
 		return nil, err
 	}

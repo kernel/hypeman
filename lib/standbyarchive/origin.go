@@ -6,9 +6,8 @@ import (
 	"strings"
 )
 
-// CanonicalOrigin returns the canonical HTTPS origin for a trusted standby
-// import source. The host is lowercased, the default port 443 is dropped, and a
-// lone trailing slash is accepted. Paths, queries, fragments and userinfo are rejected.
+// CanonicalOrigin lowercases the host and drops port 443 and a trailing slash.
+// Anything but a bare https origin is rejected.
 func CanonicalOrigin(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Opaque != "" || u.User != nil ||

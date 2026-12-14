@@ -32,7 +32,6 @@ var (
 
 type StandbyImportRequest struct {
 	ID, ImportID, SourceURL, SourceBearerToken string
-	AllocateNetwork                            bool
 }
 
 type StandbyImportResult struct {
@@ -59,8 +58,7 @@ func CleanStandbyImportStaging(ctx context.Context, p *paths.Paths, vm volumes.M
 		return err
 	}
 	for _, entry := range entries {
-		// The import replaces metadata.json atomically before the first volume
-		// attachment, so a stage whose metadata is missing or unreadable holds none.
+		// metadata.json is replaced atomically before the first attachment, so a stage without it holds none.
 		stage := filepath.Join(dir, entry.Name())
 		data, err := os.ReadFile(filepath.Join(stage, standbyarchive.MetadataPath))
 		var meta StoredMetadata
@@ -93,24 +91,18 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 		return nil, fmt.Errorf("%w: instance has an operation in progress", ErrAlreadyExists)
 	}
 	// An import that publishes nothing drops the lock entry it created, as create does.
-	removeLock := ownsLock
+	exists, published := false, false
 	defer func() {
-		if removeLock {
+		if ownsLock && !exists && !published {
 			m.instanceLocks.CompareAndDelete(req.ID, lock)
 		}
 		lock.Unlock()
 	}()
-	if inst, err := m.currentInstanceWithoutHydration(ctx, req.ID); err == nil {
-		removeLock = false
-		if inst.State == StateStandby && inst.ImportID == req.ImportID {
+	if _, err := os.Lstat(m.paths.InstanceDir(req.ID)); err == nil {
+		exists = true
+		if inst, err := m.currentInstanceWithoutHydration(ctx, req.ID); err == nil && inst.State == StateStandby && inst.ImportID == req.ImportID {
 			return &StandbyImportResult{Instance: inst, Duration: time.Since(start)}, nil
 		}
-		return nil, ErrAlreadyExists
-	} else if !errors.Is(err, ErrNotFound) {
-		return nil, err
-	}
-	if _, err := os.Lstat(m.paths.InstanceDir(req.ID)); err == nil {
-		removeLock = false
 		return nil, ErrAlreadyExists
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -139,8 +131,7 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	if err != nil {
 		return nil, err
 	}
-	// Reserve only disk: a standby instance holds no CPU or memory until it wakes.
-	// The reservation is released after publication makes the instance visible.
+	// Reserve disk only; a standby instance holds no CPU or memory until it wakes.
 	if m.resourceValidator != nil {
 		if err := m.resourceValidator.ReserveAllocation(ctx, req.ID, 0, 0, 0, 0, 0, storedDiskReservationBytes(&meta.StoredMetadata), false); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrImportDisk, err)
@@ -178,8 +169,7 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	stored.ImportID = req.ImportID
 	stored.IP, stored.MAC = "", ""
 	stored.PendingNetworkReconfigure = stored.NetworkEnabled
-	// The source keeps its history while it stays in standby, so the target starts
-	// its own phase, exit and restart accounting, as a fork does.
+	// Like a fork, the target starts its own accounting; the source keeps its history.
 	stored.ExitCode = nil
 	stored.ExitMessage = ""
 	stored.RestartStatus = restartpolicy.Status{}
@@ -206,8 +196,7 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	if err := os.MkdirAll(m.paths.GuestsDir(), 0755); err != nil {
 		return nil, err
 	}
-	// Startup cleanup reads the staged metadata to release volumes, so it is
-	// written before the first durable attachment.
+	// Startup cleanup reads this metadata to release the attachments made below.
 	if err := writeMetadataFile(filepath.Join(stage, standbyarchive.MetadataPath), &meta); err != nil {
 		return nil, err
 	}
@@ -215,7 +204,6 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	if err := releaseImportVolumes(ctx, m.volumeManager, req.ID, stored.Volumes); err != nil {
 		return nil, fmt.Errorf("%w: release stale import attachments: %v", ErrImportDependency, err)
 	}
-	published := false
 	defer func() {
 		if !published {
 			if err := releaseImportVolumes(context.WithoutCancel(ctx), m.volumeManager, req.ID, stored.Volumes); err != nil {
@@ -233,15 +221,13 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 		return nil, err
 	}
 	published = true
-	removeLock = false
 	inst := m.toInstanceWithoutHydration(ctx, &meta)
 	m.notifyLifecycleEvent(ctx, LifecycleEventStandby, &inst)
 	return &StandbyImportResult{Instance: &inst, Created: true, TransferBytes: wire.bytes, Duration: time.Since(start)}, nil
 }
 
-// publishStandbyImport admits the name, reserves the target address and renames
-// the staged instance into place. forkMetadataMu covers only these steps, so name
-// admission and publication stay atomic with forks without waiting on volume I/O.
+// publishStandbyImport admits the name, reserves the address and renames the stage
+// into place under forkMetadataMu, so admission stays atomic with forks.
 func (m *manager) publishStandbyImport(ctx context.Context, id, stage string, meta *metadata) error {
 	m.forkMetadataMu.Lock()
 	defer m.forkMetadataMu.Unlock()
@@ -285,10 +271,9 @@ func (m *manager) ensureImportNameAvailable(ctx context.Context, name string) er
 	return nil
 }
 
-// stopFailedRestore stops a VMM whose restore failed after it started. Instances
-// that were not imported keep the existing Shutdown call. An imported Firecracker
-// VM is killed, because Firecracker has no VMM shutdown API, and its guest-agent
-// connection, VMM state and sockets are dropped, as stop does.
+// stopFailedRestore stops a VMM whose restore failed after it started. Imported
+// Firecracker VMs have no VMM shutdown API, so they are killed and their runtime
+// state is dropped as stop does; other instances keep the existing Shutdown call.
 func (m *manager) stopFailedRestore(ctx context.Context, hv hypervisor.Hypervisor, stored *StoredMetadata) error {
 	if !stored.PendingNetworkReconfigure {
 		_ = hv.Shutdown(ctx)

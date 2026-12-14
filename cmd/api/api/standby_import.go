@@ -21,7 +21,7 @@ func (s *ApiService) ImportInstance(ctx context.Context, req oapi.ImportInstance
 	}
 	result, err := importer.ImportStandby(ctx, instances.StandbyImportRequest{
 		ID: req.Body.Id, ImportID: req.Body.ImportId, SourceURL: req.Body.SourceUrl,
-		SourceBearerToken: *req.Body.SourceBearerToken, AllocateNetwork: req.Body.AllocateNetwork,
+		SourceBearerToken: *req.Body.SourceBearerToken,
 	})
 	if err != nil {
 		switch {

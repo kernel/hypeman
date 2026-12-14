@@ -888,7 +888,7 @@ components:
 
     StandbyImportRequest:
       type: object
-      required: [id, import_id, source_url, source_bearer_token, allocate_network]
+      required: [id, import_id, source_url, source_bearer_token]
       properties:
         id:
           type: string
@@ -906,9 +906,6 @@ components:
           minLength: 1
           writeOnly: true
           description: Short-lived token authorized to read the source instance
-        allocate_network:
-          type: boolean
-          description: Must be true for a networked source; the target reserves a new IP and MAC
 
     StandbyImportResult:
       type: object

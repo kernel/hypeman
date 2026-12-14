@@ -32,10 +32,6 @@ func standbyTestPeer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	return peer
 }
 
-func standbyTestClient(peer *httptest.Server) *http.Client {
-	return &http.Client{Transport: peer.Client().Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-}
-
 func writeStandbyTestFile(t *testing.T, name string, data []byte) {
 	t.Helper()
 	require.NoError(t, os.MkdirAll(filepath.Dir(name), 0700))
@@ -98,8 +94,8 @@ func TestStandbyImportAtomicPublish(t *testing.T) {
 		}
 	})
 	m.standbyImportSources = []string{peer.URL}
-	m.standbyPullClient = standbyTestClient(peer)
-	req := StandbyImportRequest{ID: id, ImportID: "move-1", SourceURL: peer.URL + "/instances/" + id + "/export", SourceBearerToken: "test-token", AllocateNetwork: true}
+	m.standbyPullClient = peer.Client()
+	req := StandbyImportRequest{ID: id, ImportID: "move-1", SourceURL: peer.URL + "/instances/" + id + "/export", SourceBearerToken: "test-token"}
 	_, err = m.ImportStandby(ctx, req)
 	require.ErrorIs(t, err, ErrNotSupported, "missing source CPU model must fail closed")
 	require.NoDirExists(t, importStagingDir(dst))
@@ -199,10 +195,10 @@ func TestCrossHostStandbyMove(t *testing.T) {
 		}
 	})
 	dst.standbyImportSources = []string{peer.URL}
-	dst.standbyPullClient = standbyTestClient(peer)
+	dst.standbyPullClient = peer.Client()
 	result, err := dst.ImportStandby(ctx, StandbyImportRequest{
 		ID: id, ImportID: "move-1", SourceURL: peer.URL + "/instances/" + id + "/export",
-		SourceBearerToken: "test-token", AllocateNetwork: true,
+		SourceBearerToken: "test-token",
 	})
 	require.NoError(t, err)
 	require.Equal(t, StateStandby, result.Instance.State)
@@ -244,7 +240,7 @@ func TestStandbyImportStreamErrors(t *testing.T) {
 			m := NewManager(dst, importReadyImage{}, system.NewManager(dst), network.NewManager(dst, cfg, nil), nil, nil, ResourceLimits{}, hypervisor.TypeFirecracker, SnapshotPolicy{}, nil, nil).(*manager)
 			// A configured peer with a trailing slash must still be trusted.
 			m.standbyImportSources = canonicalStandbyOrigins([]string{peer.URL + "/"})
-			m.standbyPullClient = standbyTestClient(peer)
+			m.standbyPullClient = peer.Client()
 
 			_, err := m.ImportStandby(context.Background(), StandbyImportRequest{ID: id, ImportID: "import-1", SourceURL: peer.URL + "/instances/" + id + "/export", SourceBearerToken: "test-token"})
 			require.ErrorIs(t, err, tc.want)

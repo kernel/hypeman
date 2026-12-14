@@ -14,8 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// canonicalStandbyOrigins normalizes configured peers. Config validation rejects
-// malformed entries at startup, so dropping them here cannot widen trust.
+// Config validation rejects malformed sources, so dropping them cannot widen trust.
 func canonicalStandbyOrigins(sources []string) []string {
 	origins := make([]string, 0, len(sources))
 	for _, source := range sources {
@@ -74,9 +73,8 @@ func (m *manager) pullStandbyExport(ctx context.Context, req StandbyImportReques
 	return nil, fmt.Errorf("%w: unexpected source response (%d)", ErrImportSource, resp.StatusCode)
 }
 
-// importStreamError classifies a failure while reading or extracting the export.
-// Transport failures and truncation mean the transfer was canceled. Context and
-// disk errors pass through unchanged. Remaining errors come from the archive contents.
+// importStreamError reports transport failures and truncation as a canceled transfer,
+// passes context and disk errors through, and treats the rest as archive content errors.
 func importStreamError(resp *http.Response, wire *byteCounter, err error) error {
 	trailer := resp.Trailer.Get(standbyarchive.StatusTrailer)
 	var pathErr *os.PathError
@@ -99,8 +97,7 @@ func importStreamError(resp *http.Response, wire *byteCounter, err error) error 
 type byteCounter struct {
 	io.Reader
 	bytes int64
-	// err is the first non-EOF error returned by the HTTP body, which is a transport failure.
-	err error
+	err   error // first non-EOF read error, i.e. a transport failure
 }
 
 func (r *byteCounter) Read(b []byte) (int, error) {
