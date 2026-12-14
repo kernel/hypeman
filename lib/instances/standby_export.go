@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
@@ -113,7 +114,8 @@ func (m *manager) standbyExportManifest(ctx context.Context, id string) (standby
 
 // exportableInstance loads id and checks that it can be exported. The archive has
 // no entries for volume overlays, devices, or vGPUs, and a restored state would
-// point at host-local paths for them.
+// point at host-local paths for them. Read-only volumes are reattached by the
+// importer from its own host.
 func (m *manager) exportableInstance(ctx context.Context, id string) (Instance, error) {
 	meta, err := m.loadMetadata(id)
 	if err != nil {
@@ -123,8 +125,9 @@ func (m *manager) exportableInstance(ctx context.Context, id string) (Instance, 
 	if inst.State != StateStandby || inst.HypervisorType != hypervisor.TypeFirecracker {
 		return Instance{}, fmt.Errorf("%w: export requires a Firecracker instance in standby", ErrInvalidState)
 	}
-	if len(inst.Volumes) > 0 || len(inst.Devices) > 0 || inst.GPUProfile != "" {
-		return Instance{}, fmt.Errorf("%w: export does not support instances with volumes, devices, or GPUs", ErrInvalidState)
+	if slices.ContainsFunc(inst.Volumes, func(v VolumeAttachment) bool { return !v.Readonly || v.Overlay }) ||
+		len(inst.Devices) > 0 || inst.GPUProfile != "" {
+		return Instance{}, fmt.Errorf("%w: export supports only read-only volumes without overlays, and no devices or GPUs", ErrInvalidState)
 	}
 	return inst, nil
 }

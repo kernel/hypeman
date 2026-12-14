@@ -60,6 +60,8 @@ func TestArchiveRoundTrip(t *testing.T) {
 			require.NoError(t, err)
 			defer z.Close()
 			var manifest Manifest
+			var sums map[string]string
+			var names []string
 			tr := tar.NewReader(z)
 			for {
 				h, err := tr.Next()
@@ -67,21 +69,27 @@ func TestArchiveRoundTrip(t *testing.T) {
 					break
 				}
 				require.NoError(t, err)
+				names = append(names, h.Name)
 				data, err := io.ReadAll(tr)
 				require.NoError(t, err)
-				if h.Name == ManifestPath {
+				switch h.Name {
+				case ManifestPath:
 					require.NoError(t, json.Unmarshal(data, &manifest))
-					continue
+				case ChecksumsPath:
+					require.NoError(t, json.Unmarshal(data, &sums))
+				default:
+					require.Equal(t, want[h.Name], data, h.Name)
 				}
-				require.Equal(t, want[h.Name], data, h.Name)
 				if h.Name == OverlayPath || h.Name == MemoryPath {
 					require.Equal(t, tar.FormatPAX, h.Format, h.Name)
 				}
 			}
+			require.Equal(t, append(append([]string{ManifestPath}, filePaths[:]...), ChecksumsPath), names)
 			require.Len(t, manifest.Files, len(filePaths))
 			for _, file := range manifest.Files {
 				sum := sha256.Sum256(want[file.Path])
-				require.Equal(t, hex.EncodeToString(sum[:]), file.SHA256, file.Path)
+				require.Equal(t, hex.EncodeToString(sum[:]), sums[file.Path], file.Path)
+				require.Equal(t, int64(len(want[file.Path])), file.Size, file.Path)
 				require.Equal(t, file.Path == OverlayPath || file.Path == MemoryPath, file.Sparse, file.Path)
 			}
 		})

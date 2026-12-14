@@ -19,6 +19,7 @@ const (
 	MediaType      = "application/zstd"
 	StatusTrailer  = "X-Hypeman-Export-Status"
 	ManifestPath   = "manifest.json"
+	ChecksumsPath  = "checksums.json"
 	MetadataPath   = "metadata.json"
 	ConfigPath     = "firecracker-config.json"
 	OverlayPath    = "overlay.raw"
@@ -27,9 +28,8 @@ const (
 	MemoryPath     = "snapshots/snapshot-latest/memory"
 )
 
-// Order is part of the protocol: metadata streams first so a reader can validate
-// the instance before disks or RAM arrive. The manifest, which carries the hashes,
-// is the final entry.
+// Order is part of the protocol: metadata streams first, right after the manifest,
+// so a reader can validate the instance before disks or RAM arrive.
 var filePaths = [...]string{MetadataPath, ConfigPath, StatePath, ConfigDiskPath, OverlayPath, MemoryPath}
 
 type Manifest struct {
@@ -54,7 +54,6 @@ type File struct {
 	Size           int64  `json:"size"`
 	AllocatedBytes int64  `json:"allocated_bytes"`
 	Sparse         bool   `json:"sparse"`
-	SHA256         string `json:"sha256"`
 }
 
 type sourceFile struct {
@@ -91,11 +90,17 @@ func (s Sources) Close() {
 	}
 }
 
-// Write sends a zstd frame containing a GNU sparse tar archive. Hashes cover the
-// logical file contents, holes included, and are computed while each file
-// streams, so begin runs before any file is read. The source files must not
-// change during Write.
+// Write sends a zstd frame containing a GNU sparse tar archive: manifest.json,
+// the instance files, then checksums.json. The manifest holds sizes and host
+// details, so a reader can check the transfer before disks or RAM arrive. The
+// checksums cover each file's logical contents, holes included, and are computed
+// while streaming, so begin runs before any file is read. The source files must
+// not change during Write.
 func Write(ctx context.Context, w io.Writer, files Sources, manifest Manifest, begin func() error) error {
+	manifest.Files = make([]File, 0, len(files))
+	for _, file := range files {
+		manifest.Files = append(manifest.Files, file.File)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -107,14 +112,17 @@ func Write(ctx context.Context, w io.Writer, files Sources, manifest Manifest, b
 		return err
 	}
 	tw := tar.NewWriter(zw)
-	manifest.Files = make([]File, 0, len(files))
+	if err := writeJSON(tw, ManifestPath, manifest); err != nil {
+		return err
+	}
+	sums := make(map[string]string, len(files))
 	for _, file := range files {
 		sum, err := writeFile(ctx, tw, zw, file)
 		if err != nil {
 			return fmt.Errorf("stream %s: %w", file.Path, err)
 		}
-		file.SHA256 = sum
-		manifest.Files = append(manifest.Files, file.File)
+		sums[file.Path] = sum
+		// Send the manifest and metadata now, so the reader can start its checks.
 		if file.Path == MetadataPath {
 			if err := tw.Flush(); err != nil {
 				return err
@@ -127,20 +135,25 @@ func Write(ctx context.Context, w io.Writer, files Sources, manifest Manifest, b
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	data, err := json.Marshal(manifest)
-	if err != nil {
-		return err
-	}
-	if err := tw.WriteHeader(&tar.Header{Name: ManifestPath, Mode: 0600, Size: int64(len(data))}); err != nil {
-		return err
-	}
-	if _, err := tw.Write(data); err != nil {
+	if err := writeJSON(tw, ChecksumsPath, sums); err != nil {
 		return err
 	}
 	if err := tw.Close(); err != nil {
 		return err
 	}
 	return zw.Close()
+}
+
+func writeJSON(tw *tar.Writer, name string, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(data))}); err != nil {
+		return err
+	}
+	_, err = tw.Write(data)
+	return err
 }
 
 func inspectFile(dir, name string) (sourceFile, error) {

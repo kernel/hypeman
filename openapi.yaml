@@ -3043,7 +3043,7 @@ paths:
   /instances/{id}/export:
     get:
       summary: Export a Firecracker standby instance
-      description: Returns a zstd-compressed sparse tar with manifest.json as its last entry. Waking the source cancels the stream. A completed export has X-Hypeman-Export-Status complete as a response trailer; other endings have no complete trailer.
+      description: Returns a zstd-compressed sparse tar with manifest.json first, then the instance files, then checksums.json with each file's SHA-256. Waking the source cancels the stream. A completed export has X-Hypeman-Export-Status complete as a response trailer; other endings have no complete trailer.
       tags: [instances]
       operationId: exportInstance
       security:
