@@ -17,7 +17,7 @@ func (s *ApiService) ImportInstance(ctx context.Context, req oapi.ImportInstance
 	}
 	importer, ok := s.InstanceManager.(instances.StandbyImporter)
 	if !ok {
-		return oapi.ImportInstance422JSONResponse{Code: "not_supported", Message: "standby import unavailable"}, nil
+		return oapi.ImportInstance500JSONResponse{Code: "internal_error", Message: "standby import unavailable"}, nil
 	}
 	result, err := importer.ImportStandby(ctx, instances.StandbyImportRequest{
 		ID: req.Body.Id, ImportID: req.Body.ImportId, SourceURL: req.Body.SourceUrl,

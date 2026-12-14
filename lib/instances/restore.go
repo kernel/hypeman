@@ -359,8 +359,10 @@ func (m *manager) restoreInstance(
 	if err := hv.Resume(resumeCtx); err != nil {
 		resumeSpanEnd(err)
 		log.ErrorContext(ctx, "failed to resume VM", "instance_id", id, "error", err)
-		// Cleanup on failure
-		hv.Shutdown(ctx)
+		// Firecracker has no VMM shutdown API, so kill the process for every hypervisor.
+		if killErr := m.killHypervisor(context.WithoutCancel(ctx), &Instance{StoredMetadata: *stored}); killErr != nil {
+			return nil, errors.Join(fmt.Errorf("resume vm failed: %w", err), killErr)
+		}
 		releaseNetwork()
 		return nil, fmt.Errorf("resume vm failed: %w", err)
 	}
@@ -387,12 +389,8 @@ func (m *manager) restoreInstance(
 		if err := reconfigureGuestNetwork(reconfigureCtx, stored, allocatedNet); err != nil {
 			reconfigureSpanEnd(err)
 			log.ErrorContext(ctx, "failed to configure guest network after restore", "instance_id", id, "error", err)
-			if stored.PendingNetworkReconfigure {
-				if killErr := m.killHypervisor(context.WithoutCancel(ctx), &Instance{StoredMetadata: *stored}); killErr != nil {
-					return nil, errors.Join(err, killErr)
-				}
-			} else {
-				_ = hv.Shutdown(ctx)
+			if killErr := m.killHypervisor(context.WithoutCancel(ctx), &Instance{StoredMetadata: *stored}); killErr != nil {
+				return nil, errors.Join(err, killErr)
 			}
 			m.rollbackAdmissionAllocationActive(stored)
 			releaseNetwork()
@@ -424,6 +422,7 @@ func (m *manager) restoreInstance(
 	resumePhase, _ := runningPhaseFromMarkers(stored)
 	stored.Phases.Record(resumePhase, time.Now().UTC())
 	stored.SnapshotNetworkLimits = nil
+	stored.ImportID = ""
 	meta = &metadata{StoredMetadata: *stored}
 	if err := m.saveMetadata(meta); err != nil {
 		// VM is running but metadata failed

@@ -23,11 +23,13 @@ func ValidateStandbyImport(p *paths.Paths, starter hypervisor.VMStarter, version
 			return fmt.Errorf("custom Firecracker binary does not match %s", version)
 		}
 	}
-	if jailed {
-		cfg := getJailerConfig()
-		if !cfg.Enabled {
-			return fmt.Errorf("target jailer is disabled")
-		}
+	cfg := getJailerConfig()
+	switch {
+	case jailed && !cfg.Enabled:
+		return fmt.Errorf("target jailer is disabled")
+	case !jailed && cfg.Enabled:
+		return fmt.Errorf("target requires jailed snapshots")
+	case jailed:
 		_, err = resolveJailerPath(p, version, cfg)
 	}
 	return err

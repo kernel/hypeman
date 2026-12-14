@@ -13,9 +13,11 @@ import (
 
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/hypervisor/firecracker"
+	"github.com/kernel/hypeman/lib/instances/phasetracking"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/paths"
+	restartpolicy "github.com/kernel/hypeman/lib/restart-policy"
 	"github.com/kernel/hypeman/lib/standbyarchive"
 	"github.com/kernel/hypeman/lib/volumes"
 )
@@ -88,12 +90,20 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 
-	lock := m.getInstanceLock(req.ID)
+	lock, ownsLock := m.loadOrStoreInstanceLock(req.ID)
 	if !lock.TryLock() {
 		return nil, fmt.Errorf("%w: instance has an operation in progress", ErrAlreadyExists)
 	}
-	defer lock.Unlock()
+	// An import that publishes nothing drops the lock entry it created, as create does.
+	removeLock := ownsLock
+	defer func() {
+		if removeLock {
+			m.instanceLocks.CompareAndDelete(req.ID, lock)
+		}
+		lock.Unlock()
+	}()
 	if inst, err := m.currentInstanceWithoutHydration(ctx, req.ID); err == nil {
+		removeLock = false
 		if inst.State == StateStandby && inst.ImportID == req.ImportID {
 			return &StandbyImportResult{Instance: inst, Duration: time.Since(start)}, nil
 		}
@@ -102,6 +112,7 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 		return nil, err
 	}
 	if _, err := os.Lstat(m.paths.InstanceDir(req.ID)); err == nil {
+		removeLock = false
 		return nil, ErrAlreadyExists
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -161,6 +172,15 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	stored.ImportID = req.ImportID
 	stored.IP, stored.MAC = "", ""
 	stored.PendingNetworkReconfigure = stored.NetworkEnabled
+	// The source keeps its history while it stays in standby, so the target starts
+	// its own phase, exit and restart accounting, as a fork does.
+	stored.ExitCode = nil
+	stored.ExitMessage = ""
+	stored.RestartStatus = restartpolicy.Status{}
+	stored.Phases.Reset()
+	stored.Phases.Record(phasetracking.PhaseStandby, time.Now().UTC())
+	meta.AutoStandbyRuntime = nil
+	meta.HealthCheckRuntime = nil
 	if err := firecracker.RebaseStandbyImport(stage, archive.Manifest.SourceDataDir, filepath.Clean(m.paths.DataDir()), archive.Manifest.Jailed, cfg); err != nil {
 		return nil, fmt.Errorf("%w: rebase Firecracker state: %v", ErrNotSupported, err)
 	}
@@ -173,31 +193,12 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	if err := os.MkdirAll(filepath.Join(stage, "logs"), 0755); err != nil {
 		return nil, err
 	}
-
-	m.forkMetadataMu.Lock()
-	defer m.forkMetadataMu.Unlock()
-	if err := m.ensureInstanceNameAvailableForSnapshotFork(ctx, stored.Name, stored.NetworkEnabled); err != nil {
-		return nil, err
-	}
-	if stored.NetworkEnabled {
-		identity, release, err := m.networkManager.ReserveIdentity(ctx, network.AllocateRequest{InstanceID: req.ID, InstanceName: stored.Name})
-		if errors.Is(err, network.ErrNameExists) {
-			return nil, ErrAlreadyExists
-		}
-		if err != nil {
-			return nil, fmt.Errorf("reserve target network identity: %w", err)
-		}
-		defer release()
-		stored.IP, stored.MAC = identity.IP, identity.MAC
-	}
 	if err := os.MkdirAll(m.paths.GuestsDir(), 0755); err != nil {
 		return nil, err
 	}
-	data, err = json.Marshal(&meta)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(stage, standbyarchive.MetadataPath), data, 0600); err != nil {
+	// Startup cleanup reads the staged metadata to release volumes, so it is
+	// written before the first durable attachment.
+	if err := writeStagedImportMetadata(stage, &meta); err != nil {
 		return nil, err
 	}
 	// An attachment under this ID with no published instance is left by an interrupted import.
@@ -220,17 +221,56 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 		}
 		attached = append(attached, vol)
 	}
-	if err := ctx.Err(); err != nil {
+	if err := m.publishStandbyImport(ctx, req.ID, stage, &meta); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(stage, stored.DataDir); err != nil {
-		return nil, fmt.Errorf("publish standby instance: %w", err)
-	}
 	published = true
-	m.syncAdmissionAllocation(&meta)
+	removeLock = false
 	inst := m.toInstanceWithoutHydration(ctx, &meta)
 	m.notifyLifecycleEvent(ctx, LifecycleEventStandby, &inst)
 	return &StandbyImportResult{Instance: &inst, Created: true, TransferBytes: wire.bytes, Duration: time.Since(start)}, nil
+}
+
+// publishStandbyImport admits the name, reserves the target address and renames
+// the staged instance into place. forkMetadataMu covers only these steps, so name
+// admission and publication stay atomic with forks without waiting on volume I/O.
+func (m *manager) publishStandbyImport(ctx context.Context, id, stage string, meta *metadata) error {
+	m.forkMetadataMu.Lock()
+	defer m.forkMetadataMu.Unlock()
+	stored := &meta.StoredMetadata
+	if err := m.ensureInstanceNameAvailableForSnapshotFork(ctx, stored.Name, stored.NetworkEnabled); err != nil {
+		return err
+	}
+	if stored.NetworkEnabled {
+		identity, release, err := m.networkManager.ReserveIdentity(ctx, network.AllocateRequest{InstanceID: id, InstanceName: stored.Name})
+		if errors.Is(err, network.ErrNameExists) {
+			return ErrAlreadyExists
+		}
+		if err != nil {
+			return fmt.Errorf("reserve target network identity: %w", err)
+		}
+		defer release()
+		stored.IP, stored.MAC = identity.IP, identity.MAC
+	}
+	if err := writeStagedImportMetadata(stage, meta); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Rename(stage, stored.DataDir); err != nil {
+		return fmt.Errorf("publish standby instance: %w", err)
+	}
+	m.syncAdmissionAllocation(meta)
+	return nil
+}
+
+func writeStagedImportMetadata(stage string, meta *metadata) error {
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(stage, standbyarchive.MetadataPath), data, 0600)
 }
 
 func releaseImportVolumes(ctx context.Context, m volumes.Manager, id string, vols []VolumeAttachment) error {
