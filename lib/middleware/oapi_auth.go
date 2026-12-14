@@ -153,12 +153,7 @@ func authenticateRequest(ctx context.Context, r *http.Request, verifier *jwtauth
 		return nil, fmt.Errorf("invalid token")
 	}
 	if secretSigned {
-		// Bare /v2 is the registry root, like /v2/, but takes this path.
-		kind := jwtauth.KindAPI
-		if r.URL.Path == "/v2" {
-			kind = jwtauth.KindRegistry
-		}
-		recordUserToken(verifier, r, kind, claims)
+		recordUserToken(verifier, r, jwtauth.KindAPI, claims)
 	}
 
 	return claims, nil
@@ -291,7 +286,7 @@ func GetUserIDFromContext(ctx context.Context) string {
 
 // isRegistryPath checks if the request is for the OCI registry endpoints (/v2/...)
 func isRegistryPath(path string) bool {
-	return strings.HasPrefix(path, "/v2/")
+	return path == "/v2" || strings.HasPrefix(path, "/v2/")
 }
 
 // isTokenEndpoint checks if the request is for the /v2/token endpoint

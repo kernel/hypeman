@@ -329,6 +329,47 @@ func TestJwtAuth_RegistryPermissions(t *testing.T) {
 	}
 }
 
+func TestJwtAuth_RegistryRoot(t *testing.T) {
+	server := accesstokentest.NewServer(t)
+	verifier := newTestVerifier(t, testJWTSecret).WithAccessTokens(server.Verifier(t))
+	revokedToken := generateUserToken(t, "revoked")
+	revoked, err := tokenrevocation.New([]string{tokenrevocation.Hash(revokedToken)})
+	require.NoError(t, err)
+	handler := JwtAuth(verifier, revoked)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("registry handler should not receive credentials")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	builder := generateRegistryToken(t, "test")
+	for _, tt := range []struct {
+		name, auth string
+		want       int
+	}{
+		{"anonymous", "", http.StatusUnauthorized},
+		{"invalid", "Bearer invalid", http.StatusUnauthorized},
+		{"revoked", "Bearer " + revokedToken, http.StatusUnauthorized},
+		{"user", "Bearer " + generateUserToken(t, "user"), http.StatusOK},
+		{"builder", "Bearer " + builder, http.StatusOK},
+		{"basic", "Basic " + base64.StdEncoding.EncodeToString([]byte(builder+":")), http.StatusOK},
+		{"reader", "Bearer " + server.Token(t, accesstokentest.Claims("reader", "image:read"), nil), http.StatusOK},
+		{"unrelated scope", "Bearer " + server.Token(t, accesstokentest.Claims("other", "instance:read"), nil), http.StatusForbidden},
+	} {
+		for _, path := range []string{"/v2", "/v2/"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			if tt.auth != "" {
+				req.Header.Set("Authorization", tt.auth)
+			}
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			assert.Equal(t, tt.want, rr.Code, "%s: %s", tt.name, path)
+			if tt.want == http.StatusUnauthorized {
+				assert.Contains(t, rr.Header().Get("WWW-Authenticate"), "/v2/token")
+			}
+		}
+	}
+}
+
 func TestJwtAuth_RegistryUnauthorizedResponse(t *testing.T) {
 	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

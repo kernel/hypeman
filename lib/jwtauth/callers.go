@@ -2,6 +2,7 @@ package jwtauth
 
 import (
 	"context"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -43,6 +44,7 @@ const (
 	maxCallerLogKeys  = 1024
 
 	hostAddrRefresh = time.Minute
+	hostAddrRetry   = 5 * time.Second
 )
 
 type peerAddrKey struct{}
@@ -106,8 +108,15 @@ func NewCallers(meter metric.Meter, cfg CallersConfig) (*Callers, error) {
 		return nil, err
 	}
 	sources := newCallerSources(cfg.GuestNetworks, cfg.Hostnames)
-	sources.refreshing.Store(true)
-	go sources.refresh()
+	if len(cfg.Hostnames) == 0 {
+		sources.refresh()
+	} else {
+		// Publish interface addresses before serving requests, without waiting for DNS.
+		next, ok := sources.loadInterfaces()
+		sources.host.Store(&hostAddrs{addrs: maps.Clone(next.addrs)})
+		sources.refreshing.Store(true)
+		go sources.resolve(next, ok)
+	}
 	return &Callers{
 		requests: requests,
 		sources:  sources,
@@ -277,7 +286,7 @@ type hostAddrs struct {
 	addrs      map[netip.Addr]struct{}
 	interfaces []netip.Addr
 	resolved   map[string][]netip.Addr
-	loaded     time.Time
+	refreshAt  time.Time
 }
 
 func newCallerSources(guests []netip.Prefix, hostnames []string) *callerSources {
@@ -340,17 +349,16 @@ func (s *callerSources) classifyAddr(addr netip.Addr) string {
 	return SourceRemote
 }
 
-// isHost reports whether addr is one of this host's addresses. A miss on a
-// set older than hostAddrRefresh reloads it in the background, so the request
-// never waits for it.
+// isHost reports whether addr is one of this host's addresses. A miss after
+// the refresh deadline reloads the set in the background.
 func (s *callerSources) isHost(addr netip.Addr) bool {
 	host := s.host.Load()
 	if _, ok := host.addrs[addr]; ok {
 		return true
 	}
-	if s.now().Sub(host.loaded) >= hostAddrRefresh && s.refreshing.CompareAndSwap(false, true) {
+	if !s.now().Before(host.refreshAt) && s.refreshing.CompareAndSwap(false, true) {
 		// Another refresh may have published since this snapshot was loaded.
-		if s.now().Sub(s.host.Load().loaded) < hostAddrRefresh {
+		if s.host.Load() != host {
 			s.refreshing.Store(false)
 		} else {
 			go s.refresh()
@@ -362,17 +370,13 @@ func (s *callerSources) isHost(addr netip.Addr) bool {
 // refresh loads the interface addresses and the addresses the hostnames
 // resolve to. A failed listing or lookup keeps the previous addresses.
 func (s *callerSources) refresh() {
-	defer s.refreshing.Store(false)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	s.resolve(s.loadInterfaces())
+}
 
-	previous := s.host.Load()
-	next := &hostAddrs{
-		addrs:    make(map[netip.Addr]struct{}),
-		resolved: make(map[string][]netip.Addr, len(s.hostnames)),
-		loaded:   s.now(),
-	}
-	if ifaceAddrs, err := s.interfaceAddrs(); err == nil {
+func (s *callerSources) loadInterfaces() (*hostAddrs, bool) {
+	next := &hostAddrs{addrs: make(map[netip.Addr]struct{})}
+	ifaceAddrs, err := s.interfaceAddrs()
+	if err == nil {
 		for _, a := range ifaceAddrs {
 			if ipNet, ok := a.(*net.IPNet); ok {
 				if addr, ok := netip.AddrFromSlice(ipNet.IP); ok {
@@ -381,14 +385,25 @@ func (s *callerSources) refresh() {
 			}
 		}
 	} else {
-		next.interfaces = previous.interfaces
+		next.interfaces = s.host.Load().interfaces
 	}
 	for _, addr := range next.interfaces {
 		next.addrs[addr] = struct{}{}
 	}
+	return next, err == nil
+}
+
+func (s *callerSources) resolve(next *hostAddrs, complete bool) {
+	defer s.refreshing.Store(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	previous := s.host.Load()
+	next.resolved = make(map[string][]netip.Addr, len(s.hostnames))
 	for _, hostname := range s.hostnames {
 		addrs, err := s.lookup(ctx, hostname)
 		if err != nil {
+			complete = false
 			addrs = previous.resolved[hostname]
 		}
 		next.resolved[hostname] = addrs
@@ -396,5 +411,10 @@ func (s *callerSources) refresh() {
 			next.addrs[addr.Unmap().WithZone("")] = struct{}{}
 		}
 	}
+	interval := hostAddrRefresh
+	if !complete {
+		interval = hostAddrRetry
+	}
+	next.refreshAt = s.now().Add(interval)
 	s.host.Store(next)
 }

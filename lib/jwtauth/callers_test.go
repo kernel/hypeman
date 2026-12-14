@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -100,6 +101,69 @@ func TestCallerSources(t *testing.T) {
 	}
 }
 
+func TestNewCallersClassifiesHostImmediately(t *testing.T) {
+	addrs, err := net.InterfaceAddrs()
+	require.NoError(t, err)
+	for _, addr := range addrs {
+		network, ok := addr.(*net.IPNet)
+		if !ok || network.IP.IsLoopback() {
+			continue
+		}
+		r := requestFrom(net.JoinHostPort(network.IP.String(), "5000"))
+		meter := sdkmetric.NewMeterProvider().Meter("test")
+		for _, hosts := range [][]string{nil, {"203.0.113.7"}} {
+			c, err := NewCallers(meter, CallersConfig{Hostnames: hosts})
+			require.NoError(t, err)
+			source, _ := c.sources.classify(r)
+			require.Equal(t, SourceHost, source)
+		}
+		return
+	}
+	t.Skip("no non-loopback interface")
+}
+
+func TestCallerSourcesRetryFailedListing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newCallerSources(nil, nil)
+		addr := netip.MustParseAddr("192.0.2.10")
+		s.interfaceAddrs = func() ([]net.Addr, error) { return nil, errors.New("listing failed") }
+		s.refresh()
+		s.interfaceAddrs = func() ([]net.Addr, error) {
+			return []net.Addr{&net.IPNet{IP: addr.AsSlice()}}, nil
+		}
+		time.Sleep(5 * time.Second)
+		assert.False(t, s.isHost(addr))
+		synctest.Wait()
+		require.True(t, s.isHost(addr))
+	})
+}
+
+func TestCallerSourcesThrottleFailedLookups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		addr := netip.MustParseAddr("203.0.113.7")
+		calls := 0
+		s := testSources(t, []string{"api.example.test"}, func(context.Context, string) ([]netip.Addr, error) {
+			calls++
+			if calls < 3 {
+				return nil, errors.New("lookup failed")
+			}
+			return []netip.Addr{addr}, nil
+		})
+		for want := 1; want <= 2; want++ {
+			for range 100 {
+				s.isHost(addr)
+				synctest.Wait()
+			}
+			require.Equal(t, want, calls)
+			time.Sleep(5 * time.Second)
+			s.isHost(addr)
+			synctest.Wait()
+		}
+		require.True(t, s.isHost(addr))
+		require.Equal(t, 3, calls)
+	})
+}
+
 func TestCallerSourcesKeepResolvedAddressesOnLookupFailure(t *testing.T) {
 	fail := false
 	s := testSources(t, []string{"api.example.test"}, func(context.Context, string) ([]netip.Addr, error) {
@@ -145,12 +209,11 @@ func TestCallerSourcesRefreshOnMiss(t *testing.T) {
 	}
 
 	// A fresh set is not reloaded on a miss.
-	s.host.Load().loaded = now
 	assert.Equal(t, SourceRemote, s.classifyAddr(added))
 	assert.False(t, s.refreshing.Load())
 
 	// A stale one is, in the background.
-	s.host.Load().loaded = now.Add(-hostAddrRefresh)
+	now = now.Add(hostAddrRefresh)
 	assert.Equal(t, SourceRemote, s.classifyAddr(added))
 	require.Eventually(t, func() bool { return s.classifyAddr(added) == SourceHost }, time.Second, time.Millisecond)
 }
@@ -179,7 +242,6 @@ func newTestCallers(t *testing.T, details bool) (*Callers, *sdkmetric.ManualRead
 		Details:       details,
 	})
 	require.NoError(t, err)
-	require.Eventually(t, func() bool { return !c.sources.refreshing.Load() }, time.Second, time.Millisecond)
 	now := time.Now()
 	c.now = func() time.Time { return now }
 	return c, reader, &bytes.Buffer{}, &now
