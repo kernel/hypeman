@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"os"
 	"sort"
 	"strconv"
 )
@@ -70,9 +69,8 @@ func encodeSparseMap(extents []extent, size int64) []byte {
 
 // writeSparseEntry writes one GNU sparse 1.0 member to raw, in the layout GNU tar
 // writes: a PAX header with the sparse keys, the member header, the sparse map,
-// then the data extents. Only the data is hashed. The caller must flush tw first,
-// because the member bypasses it.
-func writeSparseEntry(ctx context.Context, raw io.Writer, h hash.Hash, src *os.File, file sourceFile) error {
+// then the data extents. Only the data is hashed.
+func writeSparseEntry(ctx context.Context, raw io.Writer, h hash.Hash, file sourceFile) error {
 	sparseMap := encodeSparseMap(file.extents, file.Size)
 	stored := file.AllocatedBytes + int64(len(sparseMap))
 
@@ -92,19 +90,13 @@ func writeSparseEntry(ctx context.Context, raw io.Writer, h hash.Hash, src *os.F
 		return err
 	}
 
-	if _, err := raw.Write(paxHdr); err != nil {
-		return err
-	}
-	if _, err := io.WriteString(raw, pax); err != nil {
-		return err
-	}
-	if _, err := raw.Write(make([]byte, (tarBlockSize-len(pax)%tarBlockSize)%tarBlockSize)); err != nil {
-		return err
-	}
-	if _, err := raw.Write(member); err != nil {
-		return err
-	}
-	if _, err := raw.Write(sparseMap); err != nil {
+	var hdr bytes.Buffer
+	hdr.Write(paxHdr)
+	hdr.WriteString(pax)
+	hdr.Write(make([]byte, (tarBlockSize-len(pax)%tarBlockSize)%tarBlockSize))
+	hdr.Write(member)
+	hdr.Write(sparseMap)
+	if _, err := raw.Write(hdr.Bytes()); err != nil {
 		return err
 	}
 
@@ -113,7 +105,7 @@ func writeSparseEntry(ctx context.Context, raw io.Writer, h hash.Hash, src *os.F
 		if err := hashZeros(ctx, h, e.offset-pos); err != nil {
 			return err
 		}
-		if _, err := io.CopyN(io.MultiWriter(raw, h), contextReader{ctx, io.NewSectionReader(src, e.offset, e.size)}, e.size); err != nil {
+		if _, err := io.CopyN(io.MultiWriter(raw, h), contextReader{ctx, io.NewSectionReader(file.f, e.offset, e.size)}, e.size); err != nil {
 			return err
 		}
 		pos = e.offset + e.size

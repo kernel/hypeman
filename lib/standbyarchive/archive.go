@@ -66,42 +66,36 @@ type sourceFile struct {
 // Sources holds open descriptors for the archived files. Streaming reads these
 // descriptors rather than reopening paths, so a directory rename or symlink swap
 // after Open cannot change what is archived.
-type Sources struct {
-	files []sourceFile
-}
+type Sources []sourceFile
 
 // Open inspects and opens each archived file in dir. The caller must Close the
 // result. Open must run where the source directory cannot be swapped, such as
 // under the snapshot source alias reader lock.
-func Open(dir string) (*Sources, error) {
-	s := &Sources{files: make([]sourceFile, 0, len(filePaths))}
+func Open(dir string) (Sources, error) {
+	s := make(Sources, 0, len(filePaths))
 	for _, name := range filePaths {
 		file, err := inspectFile(dir, name)
 		if err != nil {
 			s.Close()
 			return nil, fmt.Errorf("inspect %s: %w", name, err)
 		}
-		s.files = append(s.files, file)
+		s = append(s, file)
 	}
 	return s, nil
 }
 
 // Close releases the descriptors held by s.
-func (s *Sources) Close() {
-	for _, file := range s.files {
-		if file.f != nil {
-			file.f.Close()
-		}
+func (s Sources) Close() {
+	for _, file := range s {
+		file.f.Close()
 	}
-	s.files = nil
 }
 
 // Write sends a zstd frame containing a GNU sparse tar archive. Hashes cover the
 // logical file contents, holes included, and are computed while each file
 // streams, so begin runs before any file is read. The source files must not
 // change during Write.
-func Write(ctx context.Context, w io.Writer, src *Sources, manifest Manifest, begin func() error) error {
-	files := src.files
+func Write(ctx context.Context, w io.Writer, files Sources, manifest Manifest, begin func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -185,25 +179,18 @@ func inspectFile(dir, name string) (sourceFile, error) {
 
 // writeFile streams one file and returns the SHA-256 of its logical contents.
 func writeFile(ctx context.Context, tw *tar.Writer, raw io.Writer, file sourceFile) (string, error) {
-	f := file.f
 	h := sha256.New()
-	if !file.Sparse {
-		if err := tw.WriteHeader(&tar.Header{Name: file.Path, Mode: 0600, Size: file.Size}); err != nil {
-			return "", err
+	var err error
+	if file.Sparse {
+		// The sparse member bypasses tw, so tw's pending padding goes out first.
+		if err = tw.Flush(); err == nil {
+			err = writeSparseEntry(ctx, raw, h, file)
 		}
+	} else if err = tw.WriteHeader(&tar.Header{Name: file.Path, Mode: 0600, Size: file.Size}); err == nil {
 		// The descriptor's offset is not zero after extent inspection, so read by offset.
-		if _, err := io.CopyN(io.MultiWriter(tw, h), contextReader{ctx, io.NewSectionReader(f, 0, file.Size)}, file.Size); err != nil {
-			return "", err
-		}
-		return hex.EncodeToString(h.Sum(nil)), nil
+		_, err = io.CopyN(io.MultiWriter(tw, h), contextReader{ctx, io.NewSectionReader(file.f, 0, file.Size)}, file.Size)
 	}
-	if err := tw.Flush(); err != nil {
-		return "", err
-	}
-	if err := writeSparseEntry(ctx, raw, h, f, file); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hex.EncodeToString(h.Sum(nil)), err
 }
 
 type contextReader struct {

@@ -34,12 +34,16 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 	}
 	defer m.unregisterExport(id)
 
+	// Making the memory raw rewrites metadata and snapshot files, so it runs under
+	// the exclusive lock.
 	lock.Lock()
-	if err := ctx.Err(); err != nil {
-		lock.Unlock()
-		return err
+	inst, err := m.exportableInstance(ctx, id)
+	if err == nil {
+		err = ctx.Err()
 	}
-	err := m.prepareStandbyExport(ctx, id)
+	if err == nil {
+		err = m.ensureSnapshotMemoryReady(ctx, m.paths.InstanceSnapshotLatest(id), m.snapshotJobKeyForInstance(id), inst.HypervisorType)
+	}
 	lock.Unlock()
 	if err != nil {
 		return err
@@ -67,7 +71,7 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 
 // openStandbySources opens the archive inputs in dir while no fork restore can
 // swap the directory out from under them.
-func openStandbySources(dir string) (*standbyarchive.Sources, error) {
+func openStandbySources(dir string) (standbyarchive.Sources, error) {
 	unlock := hypervisor.LockSnapshotSourceAliasReaders()
 	defer unlock()
 	return standbyarchive.Open(dir)
@@ -100,16 +104,6 @@ func (m *manager) exportActive(id string) bool {
 	m.exportMu.Lock()
 	defer m.exportMu.Unlock()
 	return m.activeExports[id] != nil
-}
-
-// prepareStandbyExport makes the snapshot memory raw. It rewrites metadata and
-// snapshot files, so the caller must hold the exclusive instance lock.
-func (m *manager) prepareStandbyExport(ctx context.Context, id string) error {
-	inst, err := m.exportableInstance(ctx, id)
-	if err != nil {
-		return err
-	}
-	return m.ensureSnapshotMemoryReady(ctx, m.paths.InstanceSnapshotLatest(id), m.snapshotJobKeyForInstance(id), inst.HypervisorType)
 }
 
 // standbyExportManifest builds the archive manifest for an instance that has

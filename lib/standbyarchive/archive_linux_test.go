@@ -139,15 +139,13 @@ func TestLimitExtentsKeepsCoverageUnderMapLimit(t *testing.T) {
 	limited := limitExtents(extents, maxSparseExtents)
 	require.LessOrEqual(t, len(limited), maxSparseExtents)
 	require.Less(t, len(encodeSparseMap(limited, size)), 1<<20)
+	j := 0
 	for _, e := range extents {
-		covered := false
-		for _, l := range limited {
-			if e.offset >= l.offset && e.offset+e.size <= l.offset+l.size {
-				covered = true
-				break
-			}
+		for j < len(limited)-1 && limited[j].offset+limited[j].size < e.offset+e.size {
+			j++
 		}
-		require.True(t, covered, "data at %d not covered", e.offset)
+		l := limited[j]
+		require.True(t, l.offset <= e.offset && e.offset+e.size <= l.offset+l.size, "data at %d not covered", e.offset)
 	}
 }
 
