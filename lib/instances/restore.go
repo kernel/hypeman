@@ -360,12 +360,8 @@ func (m *manager) restoreInstance(
 		resumeSpanEnd(err)
 		log.ErrorContext(ctx, "failed to resume VM", "instance_id", id, "error", err)
 		// Cleanup on failure
-		if stored.PendingNetworkReconfigure {
-			if killErr := m.abortImportedRestore(context.WithoutCancel(ctx), stored); killErr != nil {
-				return nil, errors.Join(fmt.Errorf("resume vm failed: %w", err), killErr)
-			}
-		} else {
-			hv.Shutdown(ctx)
+		if killErr := m.stopFailedRestore(ctx, hv, stored); killErr != nil {
+			return nil, errors.Join(fmt.Errorf("resume vm failed: %w", err), killErr)
 		}
 		releaseNetwork()
 		return nil, fmt.Errorf("resume vm failed: %w", err)
@@ -393,12 +389,8 @@ func (m *manager) restoreInstance(
 		if err := reconfigureGuestNetwork(reconfigureCtx, stored, allocatedNet); err != nil {
 			reconfigureSpanEnd(err)
 			log.ErrorContext(ctx, "failed to configure guest network after restore", "instance_id", id, "error", err)
-			if stored.PendingNetworkReconfigure {
-				if killErr := m.abortImportedRestore(context.WithoutCancel(ctx), stored); killErr != nil {
-					return nil, errors.Join(err, killErr)
-				}
-			} else {
-				_ = hv.Shutdown(ctx)
+			if killErr := m.stopFailedRestore(ctx, hv, stored); killErr != nil {
+				return nil, errors.Join(err, killErr)
 			}
 			m.rollbackAdmissionAllocationActive(stored)
 			releaseNetwork()

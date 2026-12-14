@@ -62,22 +62,16 @@ func CleanStandbyImportStaging(ctx context.Context, p *paths.Paths, vm volumes.M
 		// The import replaces metadata.json atomically before the first volume
 		// attachment, so a stage whose metadata is missing or unreadable holds none.
 		stage := filepath.Join(dir, entry.Name())
-		if entry.IsDir() {
-			data, err := os.ReadFile(filepath.Join(stage, standbyarchive.MetadataPath))
-			if err == nil {
-				var meta StoredMetadata
-				if json.Unmarshal(data, &meta) == nil && paths.ValidatePathComponent(meta.Id) == nil {
-					if _, err := os.Stat(p.InstanceDir(meta.Id)); errors.Is(err, os.ErrNotExist) {
-						if err := releaseImportVolumes(ctx, vm, meta.Id, meta.Volumes); err != nil {
-							return err
-						}
-					} else if err != nil {
-						return err
-					}
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
+		data, err := os.ReadFile(filepath.Join(stage, standbyarchive.MetadataPath))
+		var meta StoredMetadata
+		if err == nil && json.Unmarshal(data, &meta) == nil && paths.ValidatePathComponent(meta.Id) == nil {
+			_, err = os.Stat(p.InstanceDir(meta.Id))
+			if errors.Is(err, os.ErrNotExist) {
+				err = releaseImportVolumes(ctx, vm, meta.Id, meta.Volumes)
 			}
+		}
+		if err != nil && entry.IsDir() && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 		if err := os.RemoveAll(stage); err != nil {
 			return err
@@ -214,18 +208,17 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	}
 	// Startup cleanup reads the staged metadata to release volumes, so it is
 	// written before the first durable attachment.
-	if err := writeStagedImportMetadata(stage, &meta); err != nil {
+	if err := writeMetadataFile(filepath.Join(stage, standbyarchive.MetadataPath), &meta); err != nil {
 		return nil, err
 	}
 	// An attachment under this ID with no published instance is left by an interrupted import.
 	if err := releaseImportVolumes(ctx, m.volumeManager, req.ID, stored.Volumes); err != nil {
 		return nil, fmt.Errorf("%w: release stale import attachments: %v", ErrImportDependency, err)
 	}
-	var attached []VolumeAttachment
 	published := false
 	defer func() {
 		if !published {
-			if err := releaseImportVolumes(context.WithoutCancel(ctx), m.volumeManager, req.ID, attached); err != nil {
+			if err := releaseImportVolumes(context.WithoutCancel(ctx), m.volumeManager, req.ID, stored.Volumes); err != nil {
 				keepStage = true
 				logger.FromContext(ctx).ErrorContext(ctx, "release standby import volumes", "instance_id", req.ID, "error", err)
 			}
@@ -235,7 +228,6 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 		if err := m.volumeManager.AttachVolume(ctx, vol.VolumeID, volumes.AttachVolumeRequest{InstanceID: req.ID, MountPath: vol.MountPath, Readonly: true}); err != nil {
 			return nil, fmt.Errorf("%w: attach target volume %s: %v", ErrImportDependency, vol.VolumeID, err)
 		}
-		attached = append(attached, vol)
 	}
 	if err := m.publishStandbyImport(ctx, req.ID, stage, &meta); err != nil {
 		return nil, err
@@ -269,7 +261,7 @@ func (m *manager) publishStandbyImport(ctx context.Context, id, stage string, me
 		defer release()
 		stored.IP, stored.MAC = identity.IP, identity.MAC
 	}
-	if err := writeStagedImportMetadata(stage, meta); err != nil {
+	if err := writeMetadataFile(filepath.Join(stage, standbyarchive.MetadataPath), meta); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -293,37 +285,16 @@ func (m *manager) ensureImportNameAvailable(ctx context.Context, name string) er
 	return nil
 }
 
-// writeStagedImportMetadata replaces the staged metadata.json atomically in the
-// format saveMetadata uses, so startup cleanup never reads a partial file.
-func writeStagedImportMetadata(stage string, meta *metadata) error {
-	data, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		return err
+// stopFailedRestore stops a VMM whose restore failed after it started. Instances
+// that were not imported keep the existing Shutdown call. An imported Firecracker
+// VM is killed, because Firecracker has no VMM shutdown API, and its guest-agent
+// connection, VMM state and sockets are dropped, as stop does.
+func (m *manager) stopFailedRestore(ctx context.Context, hv hypervisor.Hypervisor, stored *StoredMetadata) error {
+	if !stored.PendingNetworkReconfigure {
+		_ = hv.Shutdown(ctx)
+		return nil
 	}
-	tmp, err := os.CreateTemp(stage, ".metadata-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0644); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), filepath.Join(stage, standbyarchive.MetadataPath))
-}
-
-// abortImportedRestore stops an imported Firecracker VM whose restore failed after
-// the VMM started. Firecracker has no VMM shutdown API, so the process is killed
-// and its guest-agent connection, VMM state and sockets are dropped, as stop does.
-func (m *manager) abortImportedRestore(ctx context.Context, stored *StoredMetadata) error {
-	if err := m.killHypervisor(ctx, &Instance{StoredMetadata: *stored}); err != nil {
+	if err := m.killHypervisor(context.WithoutCancel(ctx), &Instance{StoredMetadata: *stored}); err != nil {
 		return err
 	}
 	if dialer, err := hypervisor.NewVsockDialer(stored.HypervisorType, stored.VsockSocket, stored.VsockCID); err == nil {

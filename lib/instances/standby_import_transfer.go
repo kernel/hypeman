@@ -78,23 +78,19 @@ func (m *manager) pullStandbyExport(ctx context.Context, req StandbyImportReques
 // Transport failures and truncation mean the transfer was canceled. Context and
 // disk errors pass through unchanged. Remaining errors come from the archive contents.
 func importStreamError(resp *http.Response, wire *byteCounter, err error) error {
-	switch resp.Trailer.Get(standbyarchive.StatusTrailer) {
-	case "failed":
-		return ErrImportSource
-	case "canceled":
-		return ErrImportSourceCanceled
-	}
-	if errors.Is(wire.err, context.Canceled) || errors.Is(wire.err, context.DeadlineExceeded) {
-		return wire.err
-	}
-	if wire.err != nil || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
-		return ErrImportSourceCanceled
-	}
-	if errors.Is(err, standbyarchive.ErrInvalidArchive) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, unix.ENOSPC) {
-		return err
-	}
+	trailer := resp.Trailer.Get(standbyarchive.StatusTrailer)
 	var pathErr *os.PathError
-	if errors.As(err, &pathErr) {
+	switch {
+	case trailer == "failed":
+		return ErrImportSource
+	case trailer == "canceled":
+		return ErrImportSourceCanceled
+	case errors.Is(wire.err, context.Canceled), errors.Is(wire.err, context.DeadlineExceeded):
+		return wire.err
+	case wire.err != nil, errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
+		return ErrImportSourceCanceled
+	case errors.Is(err, standbyarchive.ErrInvalidArchive), errors.Is(err, context.Canceled),
+		errors.Is(err, context.DeadlineExceeded), errors.Is(err, unix.ENOSPC), errors.As(err, &pathErr):
 		return err
 	}
 	return fmt.Errorf("%w: %v", standbyarchive.ErrInvalidArchive, err)

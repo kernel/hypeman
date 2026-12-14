@@ -108,14 +108,23 @@ func (m *manager) saveMetadata(meta *metadata) error {
 	unlockAliasReaders := hypervisor.LockSnapshotSourceAliasReaders()
 	defer unlockAliasReaders()
 
-	metaPath := m.paths.InstanceMetadata(meta.Id)
+	if err := writeMetadataFile(m.paths.InstanceMetadata(meta.Id), meta); err != nil {
+		return err
+	}
 
+	m.syncAdmissionAllocation(meta)
+
+	return nil
+}
+
+// writeMetadataFile replaces path atomically, so readers never see a partial file.
+func writeMetadataFile(path string, meta *metadata) error {
 	data, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal metadata: %w", err)
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(metaPath), ".metadata-*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".metadata-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temporary metadata: %w", err)
 	}
@@ -134,12 +143,9 @@ func (m *manager) saveMetadata(meta *metadata) error {
 		return fmt.Errorf("close temporary metadata: %w", err)
 	}
 
-	if err := os.Rename(tmpPath, metaPath); err != nil {
+	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("rename metadata: %w", err)
 	}
-
-	m.syncAdmissionAllocation(meta)
-
 	return nil
 }
 

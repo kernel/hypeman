@@ -117,17 +117,16 @@ func (m *manager) preflightStandbyImport(ctx context.Context, req StandbyImportR
 	if err != nil {
 		return cfg, fmt.Errorf("%w: %v", ErrImportDependency, err)
 	}
-	if len(cfg.Disks) < baseInstanceDiskCount {
-		return cfg, fmt.Errorf("%w: unexpected Firecracker disk layout", ErrNotSupported)
-	}
-	for _, path := range []string{cfg.KernelPath, cfg.InitrdPath, cfg.Disks[0].Path} {
-		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-			return cfg, fmt.Errorf("%w: target kernel, initrd or root disk unavailable", ErrImportDependency)
+	// The overlay and config disks arrive in the archive; everything else must exist here.
+	targetFiles := []string{cfg.KernelPath, cfg.InitrdPath}
+	for i, disk := range cfg.Disks {
+		if i == 0 || i >= baseInstanceDiskCount {
+			targetFiles = append(targetFiles, disk.Path)
 		}
 	}
-	for _, disk := range cfg.Disks[baseInstanceDiskCount:] {
-		if info, err := os.Stat(disk.Path); err != nil || !info.Mode().IsRegular() {
-			return cfg, fmt.Errorf("%w: target volume disk unavailable", ErrImportDependency)
+	for _, path := range targetFiles {
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			return cfg, fmt.Errorf("%w: target kernel, initrd, root disk or volume unavailable", ErrImportDependency)
 		}
 	}
 	return cfg, m.checkStandbyImportDisk(a)
