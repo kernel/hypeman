@@ -2,6 +2,8 @@
 
 package network
 
+import "github.com/kernel/hypeman/cmd/api/config"
+
 const (
 	vzNATBridge  = "nat"
 	vzNATSubnet  = "192.168.64.0/24"
@@ -13,4 +15,14 @@ const (
 // guests; host-level Shared_Net_Address overrides are not currently supported.
 func (m *manager) platformDefaultNetwork() (*Network, error) {
 	return newDefaultNetwork(vzNATBridge, vzNATSubnet, vzNATGateway), nil
+}
+
+// GuestSubnets returns the subnets guests get addresses from: the macOS guest
+// pool, and the shared NAT network Linux guests use unless only macOS guests
+// run.
+func GuestSubnets(cfg *config.Config) []string {
+	if cfg.MacOSOnly {
+		return []string{cfg.Network.MacOSSubnetCIDR}
+	}
+	return []string{cfg.Network.MacOSSubnetCIDR, vzNATSubnet}
 }
