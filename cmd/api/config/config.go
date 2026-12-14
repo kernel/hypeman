@@ -17,6 +17,7 @@ import (
 	"github.com/kernel/hypeman/lib/accesstoken"
 	"github.com/kernel/hypeman/lib/jwtauth"
 	"github.com/kernel/hypeman/lib/snapshot"
+	"github.com/kernel/hypeman/lib/standbyarchive"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/env"
 	"github.com/knadh/koanf/providers/file"
@@ -797,7 +798,7 @@ func (c *Config) Validate() error {
 		}
 	}
 	for i, source := range c.Instances.StandbyImportSources {
-		if _, err := CanonicalStandbyOrigin(source); err != nil {
+		if _, err := standbyarchive.CanonicalOrigin(source); err != nil {
 			return fmt.Errorf("instances.standby_import_sources[%d]: %w", i, err)
 		}
 	}

@@ -10,7 +10,6 @@ import (
 	"os"
 	"slices"
 
-	"github.com/kernel/hypeman/cmd/api/config"
 	"github.com/kernel/hypeman/lib/standbyarchive"
 	"golang.org/x/sys/unix"
 )
@@ -20,7 +19,7 @@ import (
 func canonicalStandbyOrigins(sources []string) []string {
 	origins := make([]string, 0, len(sources))
 	for _, source := range sources {
-		if origin, err := config.CanonicalStandbyOrigin(source); err == nil {
+		if origin, err := standbyarchive.CanonicalOrigin(source); err == nil {
 			origins = append(origins, origin)
 		}
 	}
@@ -42,7 +41,7 @@ func (m *manager) pullStandbyExport(ctx context.Context, req StandbyImportReques
 		u.EscapedPath() != "/instances/"+req.ID+"/export" || req.SourceBearerToken == "" {
 		return nil, fmt.Errorf("%w: source_url must be an HTTPS export URL for id, with a bearer token", ErrInvalidRequest)
 	}
-	origin, err := config.CanonicalStandbyOrigin(u.Scheme + "://" + u.Host)
+	origin, err := standbyarchive.CanonicalOrigin(u.Scheme + "://" + u.Host)
 	if err != nil || !slices.Contains(m.standbyImportSources, origin) {
 		return nil, fmt.Errorf("%w: source origin is not a trusted standby peer", ErrInvalidRequest)
 	}
@@ -66,8 +65,11 @@ func (m *manager) pullStandbyExport(ctx context.Context, req StandbyImportReques
 		return resp, nil
 	}
 	resp.Body.Close()
-	if resp.StatusCode == http.StatusConflict || resp.StatusCode == 499 {
+	switch resp.StatusCode {
+	case 499:
 		return nil, ErrImportSourceCanceled
+	case http.StatusConflict:
+		return nil, fmt.Errorf("%w: source instance is not in standby", ErrImportSource)
 	}
 	return nil, fmt.Errorf("%w: unexpected source response (%d)", ErrImportSource, resp.StatusCode)
 }

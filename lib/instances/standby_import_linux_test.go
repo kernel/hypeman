@@ -225,6 +225,22 @@ func TestCrossHostStandbyMove(t *testing.T) {
 	}, 5*time.Second, 100*time.Millisecond, fmt.Sprintf("counter did not continue past %d", counter))
 }
 
+func TestStandbyImportSourceNotInStandby(t *testing.T) {
+	const id = "source-running"
+	peer := standbyTestPeer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+	})
+	cfg := &config.Config{Network: config.NetworkConfig{BridgeName: "testbr", SubnetCIDR: "172.31.254.0/24", SubnetGateway: "172.31.254.1"}}
+	dst := paths.New(filepath.Join(t.TempDir(), "dst"))
+	m := NewManager(dst, importReadyImage{}, system.NewManager(dst), network.NewManager(dst, cfg, nil), nil, nil, ResourceLimits{}, hypervisor.TypeFirecracker, SnapshotPolicy{}, nil, nil).(*manager)
+	m.standbyImportSources = canonicalStandbyOrigins([]string{peer.URL})
+	m.standbyPullClient = standbyTestClient(peer)
+
+	_, err := m.ImportStandby(context.Background(), StandbyImportRequest{ID: id, ImportID: "conflict-1", SourceURL: peer.URL + "/instances/" + id + "/export", SourceBearerToken: "test-token"})
+	require.ErrorIs(t, err, ErrImportSource)
+	require.False(t, errors.Is(err, ErrImportSourceCanceled))
+}
+
 func TestStandbyImportRejectsCorruptArchive(t *testing.T) {
 	ctx := context.Background()
 	const id = "corrupt-archive"

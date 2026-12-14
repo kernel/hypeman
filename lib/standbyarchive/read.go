@@ -87,7 +87,7 @@ func (a *Reader) Metadata() ([]byte, error) {
 func (a *Reader) Extract(ctx context.Context, dir string) error {
 	for _, f := range a.Manifest.Files[1:] {
 		name := filepath.Join(dir, f.Path)
-		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
 			return err
 		}
 		if err := a.extractFile(ctx, name, f); err != nil {

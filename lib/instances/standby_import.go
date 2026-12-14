@@ -11,6 +11,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/kernel/hypeman/lib/guest"
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/hypervisor/firecracker"
 	"github.com/kernel/hypeman/lib/instances/phasetracking"
@@ -58,7 +59,8 @@ func CleanStandbyImportStaging(ctx context.Context, p *paths.Paths, vm volumes.M
 		return err
 	}
 	for _, entry := range entries {
-		// The metadata is written before making the first durable volume attachment.
+		// The import replaces metadata.json atomically before the first volume
+		// attachment, so a stage whose metadata is missing or unreadable holds none.
 		stage := filepath.Join(dir, entry.Name())
 		if entry.IsDir() {
 			data, err := os.ReadFile(filepath.Join(stage, standbyarchive.MetadataPath))
@@ -69,6 +71,8 @@ func CleanStandbyImportStaging(ctx context.Context, p *paths.Paths, vm volumes.M
 						if err := releaseImportVolumes(ctx, vm, meta.Id, meta.Volumes); err != nil {
 							return err
 						}
+					} else if err != nil {
+						return err
 					}
 				}
 			} else if !errors.Is(err, os.ErrNotExist) {
@@ -141,6 +145,14 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	if err != nil {
 		return nil, err
 	}
+	// Reserve only disk: a standby instance holds no CPU or memory until it wakes.
+	// The reservation is released after publication makes the instance visible.
+	if m.resourceValidator != nil {
+		if err := m.resourceValidator.ReserveAllocation(ctx, req.ID, 0, 0, 0, 0, 0, storedDiskReservationBytes(&meta.StoredMetadata), false); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrImportDisk, err)
+		}
+		defer m.resourceValidator.FinishAllocation(req.ID)
+	}
 
 	staging := importStagingDir(m.paths)
 	if err := os.MkdirAll(staging, 0700); err != nil {
@@ -193,6 +205,10 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	if err := os.MkdirAll(filepath.Join(stage, "logs"), 0755); err != nil {
 		return nil, err
 	}
+	// MkdirTemp creates the stage 0700; published instance directories are 0755.
+	if err := os.Chmod(stage, 0755); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(m.paths.GuestsDir(), 0755); err != nil {
 		return nil, err
 	}
@@ -238,13 +254,14 @@ func (m *manager) publishStandbyImport(ctx context.Context, id, stage string, me
 	m.forkMetadataMu.Lock()
 	defer m.forkMetadataMu.Unlock()
 	stored := &meta.StoredMetadata
-	if err := m.ensureInstanceNameAvailableForSnapshotFork(ctx, stored.Name, stored.NetworkEnabled); err != nil {
+	if err := m.ensureImportNameAvailable(ctx, stored.Name); err != nil {
 		return err
 	}
 	if stored.NetworkEnabled {
+		// ReserveIdentity also rejects a name held by a pending network allocation.
 		identity, release, err := m.networkManager.ReserveIdentity(ctx, network.AllocateRequest{InstanceID: id, InstanceName: stored.Name})
 		if errors.Is(err, network.ErrNameExists) {
-			return ErrAlreadyExists
+			return fmt.Errorf("%w: instance name '%s' already exists in network", ErrAlreadyExists, stored.Name)
 		}
 		if err != nil {
 			return fmt.Errorf("reserve target network identity: %w", err)
@@ -265,12 +282,61 @@ func (m *manager) publishStandbyImport(ctx context.Context, id, stage string, me
 	return nil
 }
 
+func (m *manager) ensureImportNameAvailable(ctx context.Context, name string) error {
+	exists, err := m.instanceNameExists(ctx, name, "standby_import")
+	if err != nil {
+		return fmt.Errorf("check instance name availability: %w", err)
+	}
+	if exists {
+		return fmt.Errorf("%w: instance name '%s' already exists", ErrAlreadyExists, name)
+	}
+	return nil
+}
+
+// writeStagedImportMetadata replaces the staged metadata.json atomically in the
+// format saveMetadata uses, so startup cleanup never reads a partial file.
 func writeStagedImportMetadata(stage string, meta *metadata) error {
-	data, err := json.Marshal(meta)
+	data, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(stage, standbyarchive.MetadataPath), data, 0600)
+	tmp, err := os.CreateTemp(stage, ".metadata-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(stage, standbyarchive.MetadataPath))
+}
+
+// abortImportedRestore stops an imported Firecracker VM whose restore failed after
+// the VMM started. Firecracker has no VMM shutdown API, so the process is killed
+// and its guest-agent connection, VMM state and sockets are dropped, as stop does.
+func (m *manager) abortImportedRestore(ctx context.Context, stored *StoredMetadata) error {
+	if err := m.killHypervisor(ctx, &Instance{StoredMetadata: *stored}); err != nil {
+		return err
+	}
+	if dialer, err := hypervisor.NewVsockDialer(stored.HypervisorType, stored.VsockSocket, stored.VsockCID); err == nil {
+		guest.CloseConn(dialer.Key())
+	}
+	hypervisor.ReleaseVMMState(stored.HypervisorType, stored.SocketPath)
+	_ = os.Remove(stored.VsockSocket)
+	if matches, err := filepath.Glob(stored.VsockSocket + "_*"); err == nil {
+		for _, match := range matches {
+			_ = os.Remove(match)
+		}
+	}
+	return nil
 }
 
 func releaseImportVolumes(ctx context.Context, m volumes.Manager, id string, vols []VolumeAttachment) error {

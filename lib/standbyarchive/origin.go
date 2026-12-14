@@ -1,4 +1,4 @@
-package config
+package standbyarchive
 
 import (
 	"fmt"
@@ -6,13 +6,13 @@ import (
 	"strings"
 )
 
-// CanonicalStandbyOrigin returns the canonical HTTPS origin for a trusted standby
+// CanonicalOrigin returns the canonical HTTPS origin for a trusted standby
 // import source. The host is lowercased, the default port 443 is dropped, and a
 // lone trailing slash is accepted. Paths, queries, fragments and userinfo are rejected.
-func CanonicalStandbyOrigin(raw string) (string, error) {
+func CanonicalOrigin(raw string) (string, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.Opaque != "" || u.User != nil ||
-		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Opaque != "" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", fmt.Errorf("%q must be a bare https origin such as https://peer.example.com:4973", raw)
 	}
 	host := strings.ToLower(u.Hostname())
