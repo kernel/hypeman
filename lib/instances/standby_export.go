@@ -70,12 +70,12 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 }
 
 // registerExport records cancel as the active export for id. It refuses when
-// another export is active or a wake is waiting, so exports never queue behind
-// one another or delay a wake.
+// another export is active or a write is waiting for the lock, so exports never
+// queue behind one another or delay a wake or write.
 func (m *manager) registerExport(id string, cancel context.CancelFunc) error {
 	m.exportMu.Lock()
 	defer m.exportMu.Unlock()
-	if m.pendingWakes[id] != 0 || m.activeExports[id] != nil {
+	if m.pendingLocks[id] != 0 || m.activeExports[id] != nil {
 		return fmt.Errorf("%w: instance has an operation in progress", ErrInvalidState)
 	}
 	if m.activeExports == nil {
@@ -137,25 +137,41 @@ func (m *manager) exportableInstance(ctx context.Context, id string) (Instance, 
 // until the lock is held. Use it only for operations that can wake or replace the
 // instance, not for ordinary writes.
 func (m *manager) lockPreemptingExports(id string) func() {
+	unlock, _ := m.lockAroundExports(id, true)
+	return unlock
+}
+
+// lockUnlessExporting takes the instance lock for an ordinary write. It fails with
+// ErrInvalidState while an export is active rather than wait behind it, and blocks
+// new exports while it waits for other holders.
+func (m *manager) lockUnlessExporting(id string) (func(), error) {
+	return m.lockAroundExports(id, false)
+}
+
+func (m *manager) lockAroundExports(id string, preempt bool) (func(), error) {
 	m.exportMu.Lock()
-	if m.pendingWakes == nil {
-		m.pendingWakes = make(map[string]int)
-	}
-	m.pendingWakes[id]++
 	if cancel := m.activeExports[id]; cancel != nil {
+		if !preempt {
+			m.exportMu.Unlock()
+			return nil, fmt.Errorf("%w: instance has an active standby export", ErrInvalidState)
+		}
 		cancel()
 	}
+	if m.pendingLocks == nil {
+		m.pendingLocks = make(map[string]int)
+	}
+	m.pendingLocks[id]++
 	m.exportMu.Unlock()
 
 	lock := m.getInstanceLock(id)
 	lock.Lock()
 	m.exportMu.Lock()
-	m.pendingWakes[id]--
-	if m.pendingWakes[id] == 0 {
-		delete(m.pendingWakes, id)
+	m.pendingLocks[id]--
+	if m.pendingLocks[id] == 0 {
+		delete(m.pendingLocks, id)
 	}
 	m.exportMu.Unlock()
-	return lock.Unlock
+	return lock.Unlock, nil
 }
 
 // ResolveInstanceIdentity resolves only identity, so a wake or export never waits
