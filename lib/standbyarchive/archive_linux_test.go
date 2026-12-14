@@ -4,7 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -22,40 +25,57 @@ func TestSparseArchive(t *testing.T) {
 		require.NoError(t, os.WriteFile(name, []byte(path), 0600))
 	}
 	for _, path := range []string{OverlayPath, MemoryPath} {
-		name := filepath.Join(dir, path)
-		require.NoError(t, os.Truncate(name, 1<<20))
+		require.NoError(t, os.Truncate(filepath.Join(dir, path), 1<<20))
 	}
+	// A hardlinked memory file is archived the same way as any other sparse file.
 	require.NoError(t, os.Link(filepath.Join(dir, MemoryPath), filepath.Join(dir, "shared-memory")))
 	var out bytes.Buffer
 	require.NoError(t, Write(context.Background(), &out, dir, Manifest{SchemaVersion: 1}, func() error { return nil }))
 	z, err := zstd.NewReader(&out)
 	require.NoError(t, err)
 	defer z.Close()
+
+	contents := map[string][]byte{}
+	var manifest Manifest
 	tr := tar.NewReader(z)
-	h, err := tr.Next()
-	require.NoError(t, err)
-	require.Equal(t, ManifestPath, h.Name)
-	var m Manifest
-	require.NoError(t, json.NewDecoder(tr).Decode(&m))
-	for _, file := range m.Files {
+	for {
 		h, err := tr.Next()
-		require.NoError(t, err)
-		require.Equal(t, file.Path, h.Name)
-		require.Equal(t, file.Size, h.Size)
-		switch file.Path {
-		case OverlayPath:
-			require.True(t, file.Sparse)
-			require.Less(t, file.AllocatedBytes, file.Size)
-		case MemoryPath:
-			require.False(t, file.Sparse)
-			require.Equal(t, file.Size, file.AllocatedBytes)
+		if errors.Is(err, io.EOF) {
+			break
 		}
+		require.NoError(t, err)
 		data, err := io.ReadAll(tr)
 		require.NoError(t, err)
+		if h.Name == ManifestPath {
+			require.NoError(t, json.Unmarshal(data, &manifest))
+			continue
+		}
+		contents[h.Name] = data
+	}
+	require.Len(t, manifest.Files, len(filePaths))
+	for _, file := range manifest.Files {
 		want, err := os.ReadFile(filepath.Join(dir, file.Path))
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(want, data), "archive changed %s", file.Path)
+		require.Equal(t, want, contents[file.Path], "archive changed %s", file.Path)
+		sum := sha256.Sum256(want)
+		require.Equal(t, hex.EncodeToString(sum[:]), file.SHA256, file.Path)
+		switch file.Path {
+		case OverlayPath, MemoryPath:
+			require.True(t, file.Sparse)
+			require.Less(t, file.AllocatedBytes, file.Size)
+		}
 	}
-	_, err = tr.Next()
-	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestSparseHeaderAboveEightGiB(t *testing.T) {
+	const size = 9 << 30
+	// The tar entry size is the allocated bytes plus the map, so the allocation
+	// itself must cross 8 GiB to reach the PAX size path.
+	f := sourceFile{File: File{Path: MemoryPath, Size: size, AllocatedBytes: size}, extents: []extent{{0, size}}}
+	var buf bytes.Buffer
+	require.NoError(t, writeSparseHeader(tar.NewWriter(&buf), &buf, f))
+	hdr, err := tar.NewReader(&buf).Next()
+	require.NoError(t, err)
+	require.Equal(t, MemoryPath, hdr.Name)
+	require.Equal(t, int64(size), hdr.Size)
 }

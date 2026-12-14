@@ -48,7 +48,8 @@ func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter
 			}
 			stop = context.AfterFunc(ctx, func() {
 				defer close(done)
-				// Interrupt a response write even when the peer stops reading.
+				// Break a write that the peer has stopped reading. This also ends
+				// the connection's writes, so no trailer can follow a cancellation.
 				_ = controller.SetWriteDeadline(time.Now())
 			})
 			w.Header().Set("Content-Type", standbyarchive.MediaType)
@@ -62,14 +63,12 @@ func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter
 			err = controller.Flush()
 		}
 		if started {
-			switch {
-			case ctx.Err() != nil:
-				w.Header().Set(standbyarchive.StatusTrailer, "canceled")
-				return ctx.Err()
-			case err != nil:
-				w.Header().Set(standbyarchive.StatusTrailer, "failed")
-			default:
+			// Only a completed stream carries "complete". Any other end leaves the
+			// body without the terminating chunk, and clients treat that as incomplete.
+			if err == nil {
 				w.Header().Set(standbyarchive.StatusTrailer, "complete")
+			} else {
+				w.Header().Set(standbyarchive.StatusTrailer, "failed")
 			}
 		}
 		return err

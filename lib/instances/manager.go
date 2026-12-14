@@ -458,9 +458,8 @@ func (m *manager) DeleteInstance(ctx context.Context, id string) error {
 
 // DeleteInstanceWithOptions stops and deletes an instance with the supplied options.
 func (m *manager) DeleteInstanceWithOptions(ctx context.Context, id string, options DeleteInstanceOptions) error {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockPreemptingExports(id)
+	defer unlock()
 
 	return m.deleteInstanceLockedWithOptions(ctx, id, options)
 }
@@ -555,7 +554,7 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 		// source write lock if Firecracker snapshot paths could not be rewritten
 		// and restore must temporarily alias the source data dir.
 		if useReadLock && sourceState == StateStandby && targetState == StateRunning && targetRestoreNeedsSourceLock {
-			inst, err = m.applyForkTargetStateWithSourceLock(ctx, lock, id, forked.Id, targetState)
+			inst, err = m.applyForkTargetStateWithSourceLock(ctx, id, forked.Id, targetState)
 		} else {
 			inst, err = m.applyForkTargetState(ctx, forked.Id, targetState)
 		}
@@ -570,9 +569,9 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 	return inst, nil
 }
 
-func (m *manager) applyForkTargetStateWithSourceLock(ctx context.Context, lock *sync.RWMutex, sourceID, forkID string, target State) (*Instance, error) {
-	lock.Lock()
-	defer lock.Unlock()
+func (m *manager) applyForkTargetStateWithSourceLock(ctx context.Context, sourceID, forkID string, target State) (*Instance, error) {
+	unlock := m.lockPreemptingExports(sourceID)
+	defer unlock()
 	sourceMeta, err := m.loadMetadata(sourceID)
 	if err != nil {
 		return nil, fmt.Errorf("reload source metadata before aliased fork restore: %w", err)
@@ -616,7 +615,7 @@ func (m *manager) StandbyInstance(ctx context.Context, id string, req StandbyIns
 
 // RestoreInstance restores an instance from standby
 func (m *manager) RestoreInstance(ctx context.Context, id string) (*Instance, error) {
-	unlock := m.lockForWake(id)
+	unlock := m.lockPreemptingExports(id)
 	defer unlock()
 	current, err := m.currentInstanceWithoutHydration(ctx, id)
 	if err != nil {
@@ -673,9 +672,8 @@ func (m *manager) RestoreInstance(ctx context.Context, id string) (*Instance, er
 }
 
 func (m *manager) RestoreSnapshot(ctx context.Context, id string, snapshotID string, req RestoreSnapshotRequest) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockPreemptingExports(id)
+	defer unlock()
 	inst, err := m.restoreSnapshot(ctx, id, snapshotID, req)
 	if err == nil {
 		m.notifyLifecycleEvent(ctx, LifecycleEventRestore, inst)

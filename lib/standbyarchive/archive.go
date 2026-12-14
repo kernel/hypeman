@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -27,7 +28,9 @@ const (
 	MemoryPath     = "snapshots/snapshot-latest/memory"
 )
 
-// Order is part of the protocol: preflight must be able to read metadata before disks or RAM.
+// Order is part of the protocol: metadata streams first so a reader can validate
+// the instance before disks or RAM arrive. The manifest, which carries the hashes,
+// is the final entry.
 var filePaths = [...]string{MetadataPath, ConfigPath, StatePath, ConfigDiskPath, OverlayPath, MemoryPath}
 
 type Manifest struct {
@@ -60,22 +63,18 @@ type sourceFile struct {
 	extents []extent
 }
 
-// Write sends a zstd frame containing a GNU sparse tar archive. Hashes cover
-// logical file contents, including holes. The source files must not change during Write.
+// Write sends a zstd frame containing a GNU sparse tar archive. Hashes cover the
+// logical file contents, holes included, and are computed while each file
+// streams, so begin runs before any file is read. The source files must not
+// change during Write.
 func Write(ctx context.Context, w io.Writer, dir string, manifest Manifest, begin func() error) error {
 	files := make([]sourceFile, 0, len(filePaths))
-	manifest.Files = make([]File, 0, len(filePaths))
 	for _, name := range filePaths {
-		file, err := inspectFile(ctx, dir, name)
+		file, err := inspectFile(dir, name)
 		if err != nil {
 			return fmt.Errorf("inspect %s: %w", name, err)
 		}
 		files = append(files, file)
-		manifest.Files = append(manifest.Files, file.File)
-	}
-	data, err := json.Marshal(manifest)
-	if err != nil {
-		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -88,16 +87,14 @@ func Write(ctx context.Context, w io.Writer, dir string, manifest Manifest, begi
 		return err
 	}
 	tw := tar.NewWriter(zw)
-	if err := tw.WriteHeader(&tar.Header{Name: ManifestPath, Mode: 0600, Size: int64(len(data))}); err != nil {
-		return err
-	}
-	if _, err := tw.Write(data); err != nil {
-		return err
-	}
+	manifest.Files = make([]File, 0, len(files))
 	for _, file := range files {
-		if err := writeFile(ctx, tw, zw, dir, file); err != nil {
+		sum, err := writeFile(ctx, tw, zw, dir, file)
+		if err != nil {
 			return fmt.Errorf("stream %s: %w", file.Path, err)
 		}
+		file.SHA256 = sum
+		manifest.Files = append(manifest.Files, file.File)
 		if file.Path == MetadataPath {
 			if err := tw.Flush(); err != nil {
 				return err
@@ -110,13 +107,23 @@ func Write(ctx context.Context, w io.Writer, dir string, manifest Manifest, begi
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: ManifestPath, Mode: 0600, Size: int64(len(data))}); err != nil {
+		return err
+	}
+	if _, err := tw.Write(data); err != nil {
+		return err
+	}
 	if err := tw.Close(); err != nil {
 		return err
 	}
 	return zw.Close()
 }
 
-func inspectFile(ctx context.Context, dir, name string) (sourceFile, error) {
+func inspectFile(dir, name string) (sourceFile, error) {
 	f, err := os.Open(filepath.Join(dir, name))
 	if err != nil {
 		return sourceFile{}, err
@@ -130,52 +137,67 @@ func inspectFile(ctx context.Context, dir, name string) (sourceFile, error) {
 		return sourceFile{}, fmt.Errorf("not a regular file")
 	}
 	e := sourceFile{File: File{Path: name, Size: info.Size(), AllocatedBytes: info.Size()}}
-	if name == MemoryPath || name == OverlayPath {
-		e.extents, err = sparseExtents(f, info)
-		if err != nil {
-			return sourceFile{}, err
-		}
-		var allocated int64
-		for _, x := range e.extents {
-			allocated += x.size
-		}
-		if allocated < info.Size() {
-			e.Sparse, e.AllocatedBytes = true, allocated
-		}
+	if name != MemoryPath && name != OverlayPath {
+		return e, nil
 	}
-	h := sha256.New()
-	if _, err := io.Copy(h, contextReader{ctx, io.NewSectionReader(f, 0, info.Size())}); err != nil {
+	e.extents, err = sparseExtents(f, info.Size())
+	if err != nil {
 		return sourceFile{}, err
 	}
-	e.SHA256 = hex.EncodeToString(h.Sum(nil))
+	var allocated int64
+	for _, x := range e.extents {
+		allocated += x.size
+	}
+	if allocated < info.Size() {
+		e.Sparse, e.AllocatedBytes = true, allocated
+	}
 	return e, nil
 }
 
-func writeFile(ctx context.Context, tw *tar.Writer, raw io.Writer, dir string, file sourceFile) error {
+// writeFile streams one file and returns the SHA-256 of its logical contents.
+func writeFile(ctx context.Context, tw *tar.Writer, raw io.Writer, dir string, file sourceFile) (string, error) {
 	f, err := os.Open(filepath.Join(dir, file.Path))
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer f.Close()
+	h := sha256.New()
 	if !file.Sparse {
 		if err := tw.WriteHeader(&tar.Header{Name: file.Path, Mode: 0600, Size: file.Size}); err != nil {
-			return err
+			return "", err
 		}
-		_, err := io.CopyN(tw, contextReader{ctx, f}, file.Size)
-		return err
+		if _, err := io.CopyN(io.MultiWriter(tw, h), contextReader{ctx, f}, file.Size); err != nil {
+			return "", err
+		}
+		return hex.EncodeToString(h.Sum(nil)), nil
 	}
 	if err := tw.Flush(); err != nil {
-		return err
+		return "", err
 	}
 	if err := writeSparseHeader(tw, raw, file); err != nil {
-		return err
+		return "", err
 	}
+	var pos int64
 	for _, x := range file.extents {
-		if _, err := io.CopyN(tw, contextReader{ctx, io.NewSectionReader(f, x.offset, x.size)}, x.size); err != nil {
-			return err
+		hashZeros(h, x.offset-pos)
+		if _, err := io.CopyN(io.MultiWriter(tw, h), contextReader{ctx, io.NewSectionReader(f, x.offset, x.size)}, x.size); err != nil {
+			return "", err
 		}
+		pos = x.offset + x.size
 	}
-	return nil
+	hashZeros(h, file.Size-pos)
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+var zeros [64 << 10]byte
+
+// hashZeros feeds n zero bytes to h, covering a sparse hole without reading it.
+func hashZeros(h hash.Hash, n int64) {
+	for n > 0 {
+		k := min(n, int64(len(zeros)))
+		h.Write(zeros[:k])
+		n -= k
+	}
 }
 
 type contextReader struct {

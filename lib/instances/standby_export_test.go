@@ -42,7 +42,7 @@ func TestStandbyExportWakePreemptsTransfer(t *testing.T) {
 		if err != nil {
 			return
 		}
-		unlock := m.lockForWake(inst.Id)
+		unlock := m.lockPreemptingExports(inst.Id)
 		unlock()
 		close(woke)
 	}()

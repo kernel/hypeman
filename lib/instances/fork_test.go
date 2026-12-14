@@ -416,7 +416,7 @@ func TestApplyForkTargetStateWithSourceLockRequiresStandbySource(t *testing.T) {
 		SkipGuestAgent:    true,
 	}}))
 
-	_, err := manager.applyForkTargetStateWithSourceLock(ctx, manager.getInstanceLock(sourceID), sourceID, forkID, StateRunning)
+	_, err := manager.applyForkTargetStateWithSourceLock(ctx, sourceID, forkID, StateRunning)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrInvalidState)
 	assert.Contains(t, err.Error(), "source fork-alias-running-source is now")

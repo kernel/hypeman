@@ -3,32 +3,27 @@ package standbyarchive
 import (
 	"errors"
 	"os"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
-func sparseExtents(f *os.File, info os.FileInfo) ([]extent, error) {
-	size := info.Size()
-	dense := []extent{{0, size}}
-	stat := info.Sys().(*syscall.Stat_t)
-	// Forked memory may share an inode with a standby template. Send it as an
-	// ordinary file, never as a link or a delta against the template.
-	if stat.Nlink > 1 || stat.Blocks*512 >= size {
-		return dense, nil
-	}
+// sparseExtents returns the data ranges of f. A filesystem without hole reporting
+// yields one dense extent. Hardlinked files take the same path: a tar sparse entry
+// is always an independent file.
+func sparseExtents(f *os.File, size int64) ([]extent, error) {
+	fd := int(f.Fd())
 	var extents []extent
 	for offset := int64(0); offset < size; {
-		data, err := unix.Seek(int(f.Fd()), offset, unix.SEEK_DATA)
+		data, err := unix.Seek(fd, offset, unix.SEEK_DATA)
 		switch {
 		case errors.Is(err, unix.ENXIO):
 			return extents, nil
 		case errors.Is(err, unix.EINVAL), errors.Is(err, unix.EOPNOTSUPP):
-			return dense, nil
+			return []extent{{0, size}}, nil
 		case err != nil:
 			return nil, err
 		}
-		hole, err := unix.Seek(int(f.Fd()), data, unix.SEEK_HOLE)
+		hole, err := unix.Seek(fd, data, unix.SEEK_HOLE)
 		if err != nil {
 			return nil, err
 		}
