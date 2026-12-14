@@ -3,6 +3,7 @@ package middleware
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -13,46 +14,33 @@ import (
 // The routes are registered inside r.Group, as in cmd/api/main.go, which is the
 // wiring that makes chi set the route pattern before ResolveResource runs.
 func TestResolveResourceUsesInstanceIdentityForIDOnlyRoutes(t *testing.T) {
-	full := &mockResolver{}
-	identity := &mockResolver{}
+	routes := map[string]bool{
+		"DELETE /instances/{id}":                              true,
+		"GET /instances/{id}/export":                          true,
+		"POST /instances/{id}/restore":                        true,
+		"POST /instances/{id}/fork":                           true,
+		"POST /instances/{id}/snapshots/{snapshotId}/restore": true,
+		"GET /instances/{id}":                                 false,
+		"GET /instances/{id}/logs":                            false,
+		"POST /instances/{id}/stop":                           false,
+	}
+	full, identity := &mockResolver{}, &mockResolver{}
 	r := chi.NewRouter()
-	ok := func(w http.ResponseWriter, _ *http.Request) {}
 	r.Group(func(r chi.Router) {
 		r.Use(ResolveResource(Resolvers{Instance: full, InstanceIdentity: identity}, func(w http.ResponseWriter, err error, lookup string) {
 			w.WriteHeader(http.StatusNotFound)
 		}))
-		r.Get("/instances/{id}", ok)
-		r.Delete("/instances/{id}", ok)
-		r.Get("/instances/{id}/export", ok)
-		r.Get("/instances/{id}/logs", ok)
-		r.Post("/instances/{id}/restore", ok)
-		r.Post("/instances/{id}/fork", ok)
-		r.Post("/instances/{id}/stop", ok)
-		r.Post("/instances/{id}/snapshots/{snapshotId}/restore", ok)
-	})
-
-	cases := []struct {
-		method, path string
-		identity     bool
-	}{
-		{http.MethodDelete, "/instances/abc", true},
-		{http.MethodGet, "/instances/abc/export", true},
-		{http.MethodPost, "/instances/abc/restore", true},
-		{http.MethodPost, "/instances/abc/fork", true},
-		{http.MethodPost, "/instances/abc/snapshots/snap1/restore", true},
-		{http.MethodGet, "/instances/abc", false},
-		{http.MethodGet, "/instances/abc/logs", false},
-		{http.MethodPost, "/instances/abc/stop", false},
-	}
-	for _, tc := range cases {
-		full.receivedName, identity.receivedName = "", ""
-		r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(tc.method, tc.path, nil))
-		if tc.identity {
-			require.Equal(t, "abc", identity.receivedName, "%s %s", tc.method, tc.path)
-			require.Empty(t, full.receivedName, "%s %s", tc.method, tc.path)
-		} else {
-			require.Equal(t, "abc", full.receivedName, "%s %s", tc.method, tc.path)
-			require.Empty(t, identity.receivedName, "%s %s", tc.method, tc.path)
+		for route := range routes {
+			method, pattern, _ := strings.Cut(route, " ")
+			r.MethodFunc(method, pattern, func(http.ResponseWriter, *http.Request) {})
 		}
+	})
+	for route, wantIdentity := range routes {
+		method, pattern, _ := strings.Cut(route, " ")
+		full.receivedName, identity.receivedName = "", ""
+		path := strings.NewReplacer("{id}", "abc", "{snapshotId}", "s1").Replace(pattern)
+		r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(method, path, nil))
+		require.Equal(t, wantIdentity, identity.receivedName == "abc", route)
+		require.Equal(t, !wantIdentity, full.receivedName == "abc", route)
 	}
 }

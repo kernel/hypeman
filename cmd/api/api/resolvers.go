@@ -26,14 +26,10 @@ func (r InstanceResolver) Resolve(ctx context.Context, idOrName string) (string,
 	return inst.Id, inst, nil
 }
 
-// instanceIdentityManager is implemented by the instance manager. Wake and export
-// resolve identity through it so they never wait behind a queued writer.
-type instanceIdentityManager interface {
-	ResolveInstanceIdentity(context.Context, string) (*instances.Instance, error)
-}
-
+// instanceIdentityResolver resolves without the instance lock, so wake, delete,
+// fork, and export never wait behind a queued writer.
 type instanceIdentityResolver struct {
-	manager instanceIdentityManager
+	manager instances.Manager
 }
 
 func (r instanceIdentityResolver) Resolve(ctx context.Context, lookup string) (string, any, error) {
@@ -104,17 +100,14 @@ func (r BuilderResolver) Resolve(ctx context.Context, idOrName string) (string, 
 
 // NewResolvers creates Resolvers from the ApiService managers.
 func (s *ApiService) NewResolvers() middleware.Resolvers {
-	resolvers := middleware.Resolvers{
-		Instance: InstanceResolver{Manager: s.InstanceManager},
-		Volume:   VolumeResolver{Manager: s.VolumeManager},
-		Ingress:  IngressResolver{Manager: s.IngressManager},
-		Image:    ImageResolver{Manager: s.ImageManager},
-		Builder:  BuilderResolver{Manager: s.BuilderManager},
+	return middleware.Resolvers{
+		Instance:         InstanceResolver{Manager: s.InstanceManager},
+		InstanceIdentity: instanceIdentityResolver{manager: s.InstanceManager},
+		Volume:           VolumeResolver{Manager: s.VolumeManager},
+		Ingress:          IngressResolver{Manager: s.IngressManager},
+		Image:            ImageResolver{Manager: s.ImageManager},
+		Builder:          BuilderResolver{Manager: s.BuilderManager},
 	}
-	if manager, ok := s.InstanceManager.(instanceIdentityManager); ok {
-		resolvers.InstanceIdentity = instanceIdentityResolver{manager: manager}
-	}
-	return resolvers
 }
 
 // ResolverErrorResponder handles resolver errors by writing appropriate HTTP responses.

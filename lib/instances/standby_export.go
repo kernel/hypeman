@@ -15,13 +15,6 @@ import (
 
 type StandbyStream func(w io.Writer, begin func() error) error
 
-// StandbyExporter streams a consistent snapshot without deleting the source VM.
-type StandbyExporter interface {
-	ExportStandby(ctx context.Context, id string, stream func(context.Context, StandbyStream) error) error
-}
-
-var errExportBusy = fmt.Errorf("%w: instance has an operation in progress", ErrInvalidState)
-
 // ExportStandby prepares the snapshot under the exclusive instance lock, then
 // streams it under the shared lock. The export registers before it waits for the
 // lock, so a wake that arrives while it waits can cancel it.
@@ -32,7 +25,11 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 	if err := m.registerExport(id, cancel); err != nil {
 		return err
 	}
-	defer m.unregisterExport(id)
+	defer func() {
+		m.exportMu.Lock()
+		delete(m.activeExports, id)
+		m.exportMu.Unlock()
+	}()
 
 	// Making the memory raw rewrites metadata and snapshot files, so it runs under
 	// the exclusive lock.
@@ -55,7 +52,9 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 	defer lock.RUnlock()
 	// Fork restore can rename this directory and symlink it to a fork. Open the
 	// archived files under the alias reader lock, then stream from the descriptors.
-	sources, err := openStandbySources(m.paths.InstanceDir(id))
+	unlockAlias := hypervisor.LockSnapshotSourceAliasReaders()
+	sources, err := standbyarchive.Open(m.paths.InstanceDir(id))
+	unlockAlias()
 	if err != nil {
 		return err
 	}
@@ -69,14 +68,6 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 	})
 }
 
-// openStandbySources opens the archive inputs in dir while no fork restore can
-// swap the directory out from under them.
-func openStandbySources(dir string) (standbyarchive.Sources, error) {
-	unlock := hypervisor.LockSnapshotSourceAliasReaders()
-	defer unlock()
-	return standbyarchive.Open(dir)
-}
-
 // registerExport records cancel as the active export for id. It refuses when
 // another export is active or a wake is waiting, so exports never queue behind
 // one another or delay a wake.
@@ -84,19 +75,13 @@ func (m *manager) registerExport(id string, cancel context.CancelFunc) error {
 	m.exportMu.Lock()
 	defer m.exportMu.Unlock()
 	if m.pendingWakes[id] != 0 || m.activeExports[id] != nil {
-		return errExportBusy
+		return fmt.Errorf("%w: instance has an operation in progress", ErrInvalidState)
 	}
 	if m.activeExports == nil {
 		m.activeExports = make(map[string]context.CancelFunc)
 	}
 	m.activeExports[id] = cancel
 	return nil
-}
-
-func (m *manager) unregisterExport(id string) {
-	m.exportMu.Lock()
-	defer m.exportMu.Unlock()
-	delete(m.activeExports, id)
 }
 
 // exportActive reports whether a standby export is registered for id.

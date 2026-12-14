@@ -166,7 +166,10 @@ func inspectFile(dir, name string) (sourceFile, error) {
 		f.Close()
 		return sourceFile{}, err
 	}
-	e.extents = limitExtents(extents, maxSparseExtents)
+	if len(extents) > maxSparseExtents {
+		extents = []extent{{0, info.Size()}}
+	}
+	e.extents = extents
 	var allocated int64
 	for _, x := range e.extents {
 		allocated += x.size
@@ -203,10 +206,4 @@ func (r contextReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	return r.r.Read(p)
-}
-
-// ArchivedPaths returns the source files relative to the instance directory, in
-// archive order.
-func ArchivedPaths() []string {
-	return append([]string(nil), filePaths[:]...)
 }

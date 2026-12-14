@@ -45,6 +45,10 @@ type Manager interface {
 	StandbyInstance(ctx context.Context, id string, req StandbyInstanceRequest) (*Instance, error)
 	RestoreInstance(ctx context.Context, id string) (*Instance, error)
 	RestoreSnapshot(ctx context.Context, id string, snapshotID string, req RestoreSnapshotRequest) (*Instance, error)
+	// ExportStandby streams a Firecracker standby snapshot without deleting the source.
+	ExportStandby(ctx context.Context, id string, stream func(context.Context, StandbyStream) error) error
+	// ResolveInstanceIdentity looks up an instance without taking its lock.
+	ResolveInstanceIdentity(ctx context.Context, lookup string) (*Instance, error)
 	StopInstance(ctx context.Context, id string, req StopInstanceRequest) (*Instance, error)
 	StartInstance(ctx context.Context, id string, req StartInstanceRequest) (*Instance, error)
 	UpdateInstance(ctx context.Context, id string, req UpdateInstanceRequest) (*Instance, error)

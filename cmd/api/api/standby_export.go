@@ -28,12 +28,8 @@ type standbyExportResponse struct {
 }
 
 func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter) error {
-	exporter, ok := r.manager.(instances.StandbyExporter)
-	if !ok {
-		return (oapi.ExportInstance500JSONResponse{Code: "internal_error", Message: "standby export unavailable"}).VisitExportInstanceResponse(w)
-	}
 	started := false
-	err := exporter.ExportStandby(r.ctx, r.id, func(ctx context.Context, write instances.StandbyStream) error {
+	err := r.manager.ExportStandby(r.ctx, r.id, func(ctx context.Context, write instances.StandbyStream) error {
 		controller := http.NewResponseController(w)
 		var stop func() bool
 		done := make(chan struct{})
@@ -62,15 +58,10 @@ func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter
 		if err == nil {
 			err = controller.Flush()
 		}
-		if started {
-			// Only a completed stream carries "complete". A failed stream sends
-			// "failed". A canceled stream breaks the connection, so the body ends
-			// without its terminating chunk.
-			if err == nil {
-				w.Header().Set(standbyarchive.StatusTrailer, "complete")
-			} else {
-				w.Header().Set(standbyarchive.StatusTrailer, "failed")
-			}
+		// Only a completed stream carries the trailer. A canceled stream breaks the
+		// connection, so its body also ends without the terminating chunk.
+		if started && err == nil {
+			w.Header().Set(standbyarchive.StatusTrailer, "complete")
 		}
 		return err
 	})
