@@ -85,7 +85,7 @@ func TestWakeCancelsExportQueuedBehindWriter(t *testing.T) {
 	require.Eventually(t, func() bool {
 		m.exportMu.Lock()
 		defer m.exportMu.Unlock()
-		return m.pendingWakes[id] == 1
+		return m.pendingLocks[id] == 1
 	}, 3*time.Second, time.Millisecond)
 
 	lock.Unlock()
@@ -95,4 +95,44 @@ func TestWakeCancelsExportQueuedBehindWriter(t *testing.T) {
 		t.Fatal("wake blocked behind an export queued for the lock")
 	}
 	require.ErrorIs(t, <-exported, context.Canceled)
+}
+
+// Ordinary writes cannot wake the instance, so they fail with 409 instead of
+// waiting behind an export or canceling it.
+func TestWritesFailFastDuringExport(t *testing.T) {
+	m, id := newExportFixture(t)
+	streaming := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan error, 1)
+	go func() {
+		finished <- m.ExportStandby(context.Background(), id, func(ctx context.Context, _ StandbyStream) error {
+			close(streaming)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	<-streaming
+
+	ctx := context.Background()
+	writes := map[string]func() error{
+		"update":   func() error { _, err := m.UpdateInstance(ctx, id, UpdateInstanceRequest{}); return err },
+		"stop":     func() error { _, err := m.StopInstance(ctx, id, StopInstanceRequest{}); return err },
+		"snapshot": func() error { _, err := m.CreateSnapshot(ctx, id, CreateSnapshotRequest{}); return err },
+	}
+	for name, write := range writes {
+		done := make(chan error, 1)
+		go func() { done <- write() }()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, ErrInvalidState, name)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s waited behind the export", name)
+		}
+	}
+	close(release)
+	require.NoError(t, <-finished, "writes must not cancel the export")
 }

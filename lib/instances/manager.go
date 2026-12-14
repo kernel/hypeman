@@ -175,7 +175,7 @@ type manager struct {
 	instanceLocks             sync.Map          // map[string]*sync.RWMutex - per-instance locks
 	exportMu                  sync.Mutex
 	activeExports             map[string]context.CancelFunc
-	pendingWakes              map[string]int
+	pendingLocks              map[string]int
 	forkMetadataMu            sync.Mutex
 	macOSBootMu               sync.Mutex // Serialize admission for preserved Mac identities.
 	macOSGuestSubnet          netip.Prefix
@@ -507,9 +507,11 @@ func (m *manager) GetSnapshot(ctx context.Context, snapshotID string) (*Snapshot
 }
 
 func (m *manager) CreateSnapshot(ctx context.Context, id string, req CreateSnapshotRequest) (*Snapshot, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	return m.createSnapshot(ctx, id, req)
 }
 
@@ -698,9 +700,11 @@ func (m *manager) RestoreSnapshot(ctx context.Context, id string, snapshotID str
 
 // StopInstance stops a running instance, gracefully unless req.Force is set
 func (m *manager) StopInstance(ctx context.Context, id string, req StopInstanceRequest) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	current, err := m.currentInstanceWithoutHydration(ctx, id)
 	if err != nil {
 		return nil, err
@@ -776,9 +780,11 @@ func standbyRequestHasOptions(req StandbyInstanceRequest) bool {
 
 // UpdateInstance updates mutable properties of a running instance
 func (m *manager) UpdateInstance(ctx context.Context, id string, req UpdateInstanceRequest) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	inst, err := m.updateInstance(ctx, id, req)
 	if err == nil {
 		m.notifyLifecycleEvent(ctx, LifecycleEventUpdate, inst)
