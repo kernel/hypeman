@@ -25,7 +25,7 @@ func (m *manager) preflightStandbyImport(ctx context.Context, req StandbyImportR
 	if validateInstanceName(stored.Name) != nil || !filepath.IsAbs(a.SourceDataDir) || a.SourceDataDir != filepath.Clean(a.SourceDataDir) ||
 		stored.DataDir != paths.New(a.SourceDataDir).InstanceDir(req.ID) || a.InstanceID != req.ID || stored.Id != req.ID ||
 		stored.HypervisorType != hypervisor.TypeFirecracker || stored.HypervisorVersion != a.FirecrackerVersion ||
-		stored.KernelVersion != a.KernelVersion || stored.Platform != a.Platform || stored.ResolvedImage != a.ResolvedImage ||
+		stored.KernelVersion != a.KernelVersion || stored.Platform != a.Platform || bootImageRef(stored) != a.ResolvedImage ||
 		stored.Vcpus != a.VCPUs || stored.Size != a.MemoryBytes || stored.OverlaySize != a.OverlayBytes ||
 		stored.MacOS != nil || stored.StoppedAt == nil || len(stored.Devices) != 0 || stored.GPUProfile != "" || stored.VsockCID <= 0 {
 		return cfg, fmt.Errorf("%w: inconsistent Firecracker standby metadata", ErrNotSupported)

@@ -83,13 +83,18 @@ func TestStandbyImportAtomicPublish(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", standbyarchive.MediaType)
 		w.Header().Set("Trailer", standbyarchive.StatusTrailer)
-		if err := standbyarchive.Write(r.Context(), w, src.InstanceDir(id), manifest, func() error { return nil }); err != nil {
+		sources, err := standbyarchive.Open(src.InstanceDir(id))
+		if err != nil {
+			t.Errorf("open archive sources: %v", err)
+			return
+		}
+		defer sources.Close()
+		if err := standbyarchive.Write(r.Context(), w, sources, manifest, func() error { return nil }); err != nil {
 			t.Errorf("write archive: %v", err)
 			return
 		}
-		if interrupt.Load() {
-			w.Header().Set(standbyarchive.StatusTrailer, "canceled")
-		} else {
+		// An interrupted export sends the whole body but no completion trailer.
+		if !interrupt.Load() {
 			w.Header().Set(standbyarchive.StatusTrailer, "complete")
 		}
 	})

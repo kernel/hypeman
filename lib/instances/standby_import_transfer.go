@@ -75,14 +75,11 @@ func (m *manager) pullStandbyExport(ctx context.Context, req StandbyImportReques
 
 // importStreamError reports transport failures and truncation as a canceled transfer,
 // passes context and disk errors through, and treats the rest as archive content errors.
-func importStreamError(resp *http.Response, wire *byteCounter, err error) error {
-	trailer := resp.Trailer.Get(standbyarchive.StatusTrailer)
+// The source sends a trailer only on success, so a failed or canceled export both
+// arrive as truncation.
+func importStreamError(wire *byteCounter, err error) error {
 	var pathErr *os.PathError
 	switch {
-	case trailer == "failed":
-		return ErrImportSource
-	case trailer == "canceled":
-		return ErrImportSourceCanceled
 	case errors.Is(wire.err, context.Canceled), errors.Is(wire.err, context.DeadlineExceeded):
 		return wire.err
 	case wire.err != nil, errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):

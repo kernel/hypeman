@@ -114,14 +114,14 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	}
 	defer resp.Body.Close()
 	wire := &byteCounter{Reader: resp.Body}
-	archive, err := standbyarchive.Open(wire)
+	archive, err := standbyarchive.NewReader(wire)
 	if err != nil {
-		return nil, importStreamError(resp, wire, err)
+		return nil, importStreamError(wire, err)
 	}
 	defer archive.Close()
 	data, err := archive.Metadata()
 	if err != nil {
-		return nil, importStreamError(resp, wire, err)
+		return nil, importStreamError(wire, err)
 	}
 	var meta metadata
 	if err := json.Unmarshal(data, &meta); err != nil {
@@ -154,10 +154,10 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 		}
 	}()
 	if err := archive.Extract(ctx, stage); err != nil {
-		return nil, importStreamError(resp, wire, err)
+		return nil, importStreamError(wire, err)
 	}
 	if resp.Trailer.Get(standbyarchive.StatusTrailer) != "complete" {
-		return nil, importStreamError(resp, wire, io.ErrUnexpectedEOF)
+		return nil, importStreamError(wire, io.ErrUnexpectedEOF)
 	}
 
 	stored := &meta.StoredMetadata

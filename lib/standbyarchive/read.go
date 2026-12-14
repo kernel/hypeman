@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -24,14 +25,16 @@ type Reader struct {
 	Manifest Manifest
 	decoder  *zstd.Decoder
 	tar      *tar.Reader
+	sums     map[string]string // SHA-256 of each file read, checked against checksums.json
 }
 
-func Open(r io.Reader) (*Reader, error) {
+// NewReader reads the manifest from r. The caller reads Metadata, then Extract.
+func NewReader(r io.Reader) (*Reader, error) {
 	z, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
 	if err != nil {
 		return nil, err
 	}
-	a := &Reader{decoder: z, tar: tar.NewReader(z)}
+	a := &Reader{decoder: z, tar: tar.NewReader(z), sums: make(map[string]string, len(filePaths))}
 	if err := a.readManifest(); err != nil {
 		a.Close()
 		return nil, err
@@ -56,7 +59,6 @@ func (a *Reader) readManifest() error {
 		return fmt.Errorf("%w: unexpected manifest", ErrInvalidArchive)
 	}
 	for i, f := range m.Files {
-		digest, err := hex.DecodeString(f.SHA256)
 		large := f.Path == OverlayPath || f.Path == MemoryPath
 		limit := int64(maxSmallFile)
 		if f.Path == ConfigDiskPath {
@@ -64,7 +66,7 @@ func (a *Reader) readManifest() error {
 		}
 		if f.Path != filePaths[i] || f.Size <= 0 || (!large && f.Size > limit) ||
 			f.AllocatedBytes < 0 || f.AllocatedBytes > f.Size || f.Sparse != (f.AllocatedBytes < f.Size) ||
-			(f.Sparse && !large) || err != nil || len(digest) != sha256.Size {
+			(f.Sparse && !large) {
 			return fmt.Errorf("%w: invalid file record for %s", ErrInvalidArchive, filePaths[i])
 		}
 	}
@@ -80,8 +82,9 @@ func (a *Reader) Metadata() ([]byte, error) {
 	return b.Bytes(), nil
 }
 
-// Extract writes the remaining files under dir. It never accepts archive names
-// outside the manifest's fixed allowlist, links, or caller-supplied file modes.
+// Extract writes the remaining files under dir and verifies every file, metadata
+// included, against checksums.json. It never accepts archive names outside the
+// manifest's fixed allowlist, links, or caller-supplied file modes.
 func (a *Reader) Extract(ctx context.Context, dir string) error {
 	for _, f := range a.Manifest.Files[1:] {
 		name := filepath.Join(dir, f.Path)
@@ -91,6 +94,9 @@ func (a *Reader) Extract(ctx context.Context, dir string) error {
 		if err := a.extractFile(ctx, name, f); err != nil {
 			return fmt.Errorf("extract %s: %w", f.Path, err)
 		}
+	}
+	if err := a.verifyChecksums(); err != nil {
+		return err
 	}
 	if _, err := a.tar.Next(); err != io.EOF {
 		if err != nil {
@@ -144,8 +150,29 @@ func (a *Reader) copyFile(ctx context.Context, w io.Writer, f File) error {
 	if _, err := io.CopyN(io.MultiWriter(w, digest), contextReader{ctx, a.tar}, f.Size); err != nil {
 		return err
 	}
-	if !bytes.EqualFold([]byte(hex.EncodeToString(digest.Sum(nil))), []byte(f.SHA256)) {
-		return fmt.Errorf("%w: SHA-256 mismatch for %s", ErrInvalidArchive, f.Path)
+	a.sums[f.Path] = hex.EncodeToString(digest.Sum(nil))
+	return nil
+}
+
+func (a *Reader) verifyChecksums() error {
+	h, err := a.tar.Next()
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		return err
+	}
+	if h.Name != ChecksumsPath || h.Typeflag != tar.TypeReg || h.Size > maxSmallFile || h.Size <= 0 {
+		return fmt.Errorf("%w: expected bounded checksums.json last", ErrInvalidArchive)
+	}
+	var want map[string]string
+	if err := json.NewDecoder(a.tar).Decode(&want); err != nil || len(want) != len(filePaths) {
+		return fmt.Errorf("%w: unexpected checksums", ErrInvalidArchive)
+	}
+	for path, got := range a.sums {
+		if !strings.EqualFold(want[path], got) {
+			return fmt.Errorf("%w: SHA-256 mismatch for %s", ErrInvalidArchive, path)
+		}
 	}
 	return nil
 }
