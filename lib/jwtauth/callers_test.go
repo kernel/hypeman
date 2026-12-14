@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/stretchr/testify/assert"
@@ -168,12 +169,15 @@ func TestCallersSubjectLabel(t *testing.T) {
 	assert.Equal(t, "user-0", c.subjectLabel("user-0"), "a subject already labeled keeps its label")
 }
 
-func newTestCallers(t *testing.T) (*Callers, *sdkmetric.ManualReader, *bytes.Buffer, *time.Time) {
+func newTestCallers(t *testing.T, details bool) (*Callers, *sdkmetric.ManualReader, *bytes.Buffer, *time.Time) {
 	t.Helper()
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
-	c, err := NewCallers(provider.Meter("test"), []netip.Prefix{netip.MustParsePrefix("10.100.0.0/16")}, nil)
+	c, err := NewCallers(provider.Meter("test"), CallersConfig{
+		GuestNetworks: []netip.Prefix{netip.MustParsePrefix("10.100.0.0/16")},
+		Details:       details,
+	})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return !c.sources.refreshing.Load() }, time.Second, time.Millisecond)
 	now := time.Now()
@@ -181,6 +185,8 @@ func newTestCallers(t *testing.T) (*Callers, *sdkmetric.ManualReader, *bytes.Buf
 	return c, reader, &bytes.Buffer{}, &now
 }
 
+// collectCallers returns the counter's points keyed by their attribute values
+// joined with "/", in the order kind, source and, if present, subject.
 func collectCallers(t *testing.T, reader *sdkmetric.ManualReader) map[string]int64 {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
@@ -192,19 +198,43 @@ func collectCallers(t *testing.T, reader *sdkmetric.ManualReader) map[string]int
 				continue
 			}
 			for _, point := range m.Data.(metricdata.Sum[int64]).DataPoints {
-				require.Equal(t, 3, point.Attributes.Len())
 				kind, _ := point.Attributes.Value("kind")
 				source, _ := point.Attributes.Value("source")
-				subject, _ := point.Attributes.Value("subject")
-				counts[kind.AsString()+"/"+source.AsString()+"/"+subject.AsString()] = point.Value
+				key := kind.AsString() + "/" + source.AsString()
+				if subject, ok := point.Attributes.Value("subject"); ok {
+					key += "/" + subject.AsString()
+				}
+				counts[key] = point.Value
 			}
 		}
 	}
 	return counts
 }
 
-func TestCallersRecord(t *testing.T) {
-	c, reader, logs, now := newTestCallers(t)
+func TestCallersRecordDefault(t *testing.T) {
+	c, reader, logs, _ := newTestCallers(t, false)
+	log := slog.New(slog.NewJSONHandler(logs, nil))
+	for _, tc := range []struct{ peer, kind, subject string }{
+		{"127.0.0.1:5000", KindAPI, "someone@example.com"},
+		{"127.0.0.1:5000", KindAPI, "metro"},
+		{"10.100.0.5:5000", KindBuilder, "builder-one"},
+		{"198.51.100.1:5000", KindRegistry, "ci"},
+	} {
+		r := requestFrom(tc.peer)
+		c.record(r.WithContext(logger.AddToContext(r.Context(), log)), tc.kind, tc.subject, false)
+	}
+	assert.Equal(t, map[string]int64{
+		"api/loopback":    2,
+		"builder/guest":   1,
+		"registry/remote": 1,
+	}, collectCallers(t, reader), "no subject attribute without details")
+	assert.Empty(t, logs.String(), "no caller log without details")
+	assert.Empty(t, c.subjects)
+	assert.Empty(t, c.logged)
+}
+
+func TestCallersRecordDetails(t *testing.T) {
+	c, reader, logs, now := newTestCallers(t, true)
 	log := slog.New(slog.NewJSONHandler(logs, nil))
 	record := func(peer, kind, subject string, hasPermissions bool) {
 		r := requestFrom(peer)
@@ -227,7 +257,8 @@ func TestCallersRecord(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
 	require.Len(t, lines, 4, "the repeat of a caller within the interval is not logged")
 	assert.Contains(t, lines[0], `"msg":"secret-signed token accepted"`)
-	assert.Contains(t, lines[0], `"kind":"api","source":"loopback","subject":"metro","has_permissions":false,"client_ip":"127.0.0.1","method":"GET","path":"/instances","suppressed_since_last":0`)
+	assert.Contains(t, lines[0], `"kind":"api","source":"loopback","subject":"metro","has_permissions":false,"client_ip":"127.0.0.1","method":"GET","suppressed_since_last":0`)
+	assert.NotContains(t, logs.String(), "/instances", "the request path is not logged")
 	assert.Contains(t, lines[1], `"subject":"builder-one"`)
 	assert.Contains(t, lines[2], `"subject":"builder-two"`)
 	assert.Contains(t, lines[3], `"has_permissions":true`)
@@ -239,7 +270,7 @@ func TestCallersRecord(t *testing.T) {
 }
 
 func TestCallersLogBound(t *testing.T) {
-	c, _, logs, now := newTestCallers(t)
+	c, _, logs, now := newTestCallers(t, true)
 	log := slog.New(slog.NewJSONHandler(logs, nil))
 	record := func(subject string) bool {
 		logs.Reset()
@@ -249,21 +280,39 @@ func TestCallersLogBound(t *testing.T) {
 	}
 	for i := range maxCallerLogKeys {
 		require.True(t, record(fmt.Sprint(i)))
+		*now = now.Add(time.Millisecond)
 	}
 	assert.False(t, record("full"), "no new caller is logged while the table is full")
-	*now = now.Add(callerLogInterval)
+	assert.False(t, c.fullUntil.IsZero())
+	c.logged[callerLogKey{kind: KindAPI, source: SourceRemote, subject: "0"}].last = now.Add(-callerLogInterval)
+	assert.False(t, record("full-again"), "a full table is not rescanned before its earliest entry expired")
+	*now = c.fullUntil
 	assert.True(t, record("full"), "expired entries make room")
 	assert.LessOrEqual(t, len(c.logged), maxCallerLogKeys)
+}
 
-	long := strings.Repeat("x", 300)
-	*now = now.Add(callerLogInterval)
-	require.True(t, record(long))
-	assert.Contains(t, logs.String(), strings.Repeat("x", maxLoggedSubject)+`..."`)
-	assert.NotContains(t, logs.String(), strings.Repeat("x", maxLoggedSubject+1))
+func TestCleanSubject(t *testing.T) {
+	assert.Equal(t, "user", cleanSubject("user"))
+	assert.Equal(t, "a\uFFFDb", cleanSubject("a\xffb"))
+	exact := strings.Repeat("x", maxLoggedSubject)
+	assert.Equal(t, exact, cleanSubject(exact))
+	for _, s := range []string{
+		strings.Repeat("x", 300),
+		strings.Repeat("x", 124) + "\u00e9" + strings.Repeat("x", 10),
+		strings.Repeat("x", 123) + "\u20ac" + strings.Repeat("x", 10),
+		strings.Repeat("\U0001F600", 50),
+		strings.Repeat("x", 127) + "\u00e9",
+		strings.Repeat("a\xff", 100),
+	} {
+		got := cleanSubject(s)
+		assert.True(t, utf8.ValidString(got), "%q", got)
+		assert.LessOrEqual(t, len(got), maxLoggedSubject)
+		assert.True(t, strings.HasSuffix(got, "..."))
+	}
 }
 
 func TestNilCallersRecordsNothing(t *testing.T) {
 	verifier, err := NewVerifier("a-unique-random-primary", nil, sdkmetric.NewMeterProvider().Meter("test"))
 	require.NoError(t, err)
-	verifier.RecordAccepted(requestFrom("127.0.0.1:5000"), "token", KindAPI, "user", false)
+	verifier.RecordSecretSigned(requestFrom("127.0.0.1:5000"), KindAPI, "user", false)
 }

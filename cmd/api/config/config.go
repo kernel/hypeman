@@ -305,6 +305,10 @@ type Config struct {
 	// even though they are signed with JwtSecret and not yet expired.
 	RevokedTokenHashes []string `koanf:"revoked_token_hashes"`
 
+	// JwtCallerDetails records the subject of secret-signed tokens and logs
+	// each caller's subject and address. See docs/jwt-rotation.md.
+	JwtCallerDetails bool `koanf:"jwt_caller_details"`
+
 	// OAuth names the authorization servers whose access tokens are accepted
 	// as API tokens, and the audiences those tokens must be issued for.
 	OAuth accesstoken.Config `koanf:"oauth"`

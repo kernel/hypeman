@@ -25,6 +25,12 @@ jwt_secret: dev-secret-change-me
 # jwt_verification_secrets:
 #   - "<previous-or-next-secret>"
 
+# Optional - label hypeman_secret_token_requests_total with token subjects and
+# log each caller of a secret-signed token with its subject and address, to find
+# who still uses them. Off by default: it discloses user IDs and client
+# addresses to metrics and logs. See docs/jwt-rotation.md.
+# jwt_caller_details: true
+
 # Data directory - use macOS conventions
 # Stop guests and the API before moving the directory or repointing a symlink in its path.
 # Note: ~ is NOT expanded; use full path or let the install script fill this in

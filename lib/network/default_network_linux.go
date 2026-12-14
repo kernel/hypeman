@@ -2,7 +2,11 @@
 
 package network
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/kernel/hypeman/cmd/api/config"
+)
 
 // platformDefaultNetwork returns the network requested by the Linux bridge
 // configuration. Initialize verifies and creates this network before caching the
@@ -22,4 +26,9 @@ func (m *manager) platformDefaultNetwork() (*Network, error) {
 		m.config.Network.SubnetCIDR,
 		gateway,
 	), nil
+}
+
+// GuestSubnets returns the subnets guests get addresses from: the bridge subnet.
+func GuestSubnets(cfg *config.Config) []string {
+	return []string{cfg.Network.SubnetCIDR}
 }

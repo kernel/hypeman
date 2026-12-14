@@ -35,6 +35,7 @@ import (
 	"github.com/kernel/hypeman/lib/jwtauth"
 	loglib "github.com/kernel/hypeman/lib/logger"
 	mw "github.com/kernel/hypeman/lib/middleware"
+	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/oapi"
 	"github.com/kernel/hypeman/lib/ocicachegc"
 	"github.com/kernel/hypeman/lib/otel"
@@ -75,17 +76,15 @@ func metricsServerAddress(cfg *config.Config) string {
 	return net.JoinHostPort(cfg.Metrics.ListenAddress, strconv.Itoa(cfg.Metrics.Port))
 }
 
-// guestNetworks returns the network guests get addresses from on this platform.
-func guestNetworks(cfg config.NetworkConfig) []netip.Prefix {
-	subnet := cfg.SubnetCIDR
-	if runtime.GOOS == "darwin" {
-		subnet = cfg.MacOSSubnetCIDR
+// guestNetworks returns the networks guests get addresses from.
+func guestNetworks(cfg *config.Config) []netip.Prefix {
+	var prefixes []netip.Prefix
+	for _, subnet := range network.GuestSubnets(cfg) {
+		if prefix, err := netip.ParsePrefix(subnet); err == nil {
+			prefixes = append(prefixes, prefix.Masked())
+		}
 	}
-	prefix, err := netip.ParsePrefix(subnet)
-	if err != nil {
-		return nil
-	}
-	return []netip.Prefix{prefix.Masked()}
+	return prefixes
 }
 
 // apiHostnames returns the public hostname of the API, if it has one.
@@ -320,7 +319,11 @@ func run() error {
 		logger.Info("accepting access tokens from authorization servers", "authorization_servers", len(app.Config.OAuth.AuthorizationServers), "audiences", app.Config.OAuth.Audiences)
 		jwtVerifier = jwtVerifier.WithAccessTokens(accessTokens)
 	}
-	callers, err := jwtauth.NewCallers(otelProvider.Meter, guestNetworks(app.Config.Network), apiHostnames(app.Config.API))
+	callers, err := jwtauth.NewCallers(otelProvider.Meter, jwtauth.CallersConfig{
+		GuestNetworks: guestNetworks(app.Config),
+		Hostnames:     apiHostnames(app.Config.API),
+		Details:       app.Config.JwtCallerDetails,
+	})
 	if err != nil {
 		return fmt.Errorf("initialize secret-signed token metrics: %w", err)
 	}

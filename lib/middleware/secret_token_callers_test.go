@@ -57,7 +57,10 @@ func TestSecretSignedTokenCallers(t *testing.T) {
 	server := accesstokentest.NewServer(t)
 	verifier, err := jwtauth.NewVerifier(testJWTSecret, nil, provider.Meter("test"))
 	require.NoError(t, err)
-	callers, err := jwtauth.NewCallers(provider.Meter("test"), []netip.Prefix{netip.MustParsePrefix("10.100.0.0/16")}, nil)
+	callers, err := jwtauth.NewCallers(provider.Meter("test"), jwtauth.CallersConfig{
+		GuestNetworks: []netip.Prefix{netip.MustParsePrefix("10.100.0.0/16")},
+		Details:       true,
+	})
 	require.NoError(t, err)
 	verifier = verifier.WithAccessTokens(server.Verifier(t)).WithCallers(callers)
 
@@ -80,6 +83,7 @@ func TestSecretSignedTokenCallers(t *testing.T) {
 	require.Equal(t, http.StatusOK, serve("127.0.0.1:5000", "/instances", user))
 	require.Equal(t, http.StatusOK, serve("198.51.100.1:5000", "/instances", scoped))
 	require.Equal(t, http.StatusOK, serve("198.51.100.1:5000", "/v2/", user), "a user token on the registry is counted once")
+	require.Equal(t, http.StatusOK, serve("198.51.100.3:5000", "/v2", user), "bare /v2 is the registry root")
 	require.Equal(t, http.StatusOK, serve("10.100.0.5:5000", "/v2/builds/build1/manifests/latest", builder))
 	require.Equal(t, http.StatusOK, serve("127.0.0.1:5000", "/instances", access))
 	require.Equal(t, http.StatusUnauthorized, serve("127.0.0.1:5000", "/instances", builder), "a rejected token is not counted")
@@ -104,7 +108,7 @@ func TestSecretSignedTokenCallers(t *testing.T) {
 		"api/guest/metro":         1,
 		"api/loopback/metro":      1,
 		"api/remote/ci":           1,
-		"registry/remote/metro":   1,
+		"registry/remote/metro":   2,
 		"builder/guest/builder-*": 1,
 		"api/remote/metro":        1,
 	}, secretTokenRequests(t, reader))

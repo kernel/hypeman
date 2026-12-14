@@ -617,7 +617,7 @@ func TestValidateTokens_RejectEmptySecret(t *testing.T) {
 	}).SignedString([]byte(""))
 	require.NoError(t, err)
 
-	_, err = validateUserToken(context.Background(), forged, &jwtauth.Verifier{}, nil)
+	_, _, err = validateUserToken(context.Background(), forged, &jwtauth.Verifier{}, nil)
 	assert.Error(t, err)
 
 	_, err = validateRegistryToken(context.Background(), forged, &jwtauth.Verifier{}, nil, "/v2/", http.MethodGet)

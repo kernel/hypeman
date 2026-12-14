@@ -9,7 +9,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/kernel/hypeman/lib/logger"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -52,16 +54,22 @@ func ConnContext(ctx context.Context, c net.Conn) context.Context {
 	return context.WithValue(ctx, peerAddrKey{}, c.RemoteAddr())
 }
 
-// Callers records who presents tokens signed with this server's secret: a
-// counter with bounded attributes and a sampled log line with the full subject.
-// It never records the token. A nil *Callers records nothing.
+// Callers records who presents tokens signed with this server's secret. By
+// default it counts requests by kind and source only. With Details it also
+// labels the count with a bounded subject and logs a sampled line per caller
+// with the full subject and client address. It never records the token. A nil
+// *Callers records nothing.
 type Callers struct {
 	requests metric.Int64Counter
 	sources  *callerSources
+	details  bool
 
 	mu       sync.Mutex
 	subjects map[string]struct{}
 	logged   map[callerLogKey]*callerLogEntry
+	// fullUntil is when the earliest entry of a full log table expires; until
+	// then a new caller is not logged without scanning the table.
+	fullUntil time.Time
 
 	now func() time.Time
 }
@@ -76,23 +84,34 @@ type callerLogEntry struct {
 	suppressed int64
 }
 
-// NewCallers returns a Callers that classifies addresses in guestNetworks as
-// guests, and this host's interface addresses and the addresses hostnames
-// resolve to as the host's own. Name the host's public hostnames so a caller
-// on the host is recognised when its traffic reaches the server through a
-// public address that is translated rather than assigned to an interface.
-func NewCallers(meter metric.Meter, guestNetworks []netip.Prefix, hostnames []string) (*Callers, error) {
+// CallersConfig configures NewCallers.
+type CallersConfig struct {
+	// GuestNetworks are classified as guests.
+	GuestNetworks []netip.Prefix
+	// Hostnames resolve to addresses classified as the host's own, besides its
+	// interface addresses. Name the host's public hostnames so a caller on the
+	// host is recognised when its traffic reaches the server through a public
+	// address that is translated rather than assigned to an interface.
+	Hostnames []string
+	// Details adds the subject attribute and the per-caller log line, which
+	// disclose token subjects and client addresses.
+	Details bool
+}
+
+// NewCallers returns a Callers configured by cfg.
+func NewCallers(meter metric.Meter, cfg CallersConfig) (*Callers, error) {
 	requests, err := meter.Int64Counter("hypeman_secret_token_requests_total",
-		metric.WithDescription("Requests accepted with a token signed with the server's secret, by request kind, caller source and token subject"))
+		metric.WithDescription("Requests authenticated with a token signed with the server's secret, by request kind and caller source, and token subject when caller details are enabled"))
 	if err != nil {
 		return nil, err
 	}
-	sources := newCallerSources(guestNetworks, hostnames)
+	sources := newCallerSources(cfg.GuestNetworks, cfg.Hostnames)
 	sources.refreshing.Store(true)
 	go sources.refresh()
 	return &Callers{
 		requests: requests,
 		sources:  sources,
+		details:  cfg.Details,
 		subjects: make(map[string]struct{}),
 		logged:   make(map[callerLogKey]*callerLogEntry),
 		now:      time.Now,
@@ -106,10 +125,18 @@ func (v *Verifier) WithCallers(callers *Callers) *Verifier {
 	return &out
 }
 
-// RecordAccepted records that r was accepted with token, a token v verified,
-// for kind. Access tokens are not recorded.
-func (v *Verifier) RecordAccepted(r *http.Request, token, kind, subject string, hasPermissions bool) {
-	if v.callers == nil || v.IsAccessToken(token) {
+// SecretSigned reports whether token, as returned by ParseWithClaims, was
+// verified with one of the server's secrets rather than as an access token.
+func SecretSigned(token *jwt.Token) bool {
+	_, ok := token.Method.(*jwt.SigningMethodHMAC)
+	return ok
+}
+
+// RecordSecretSigned records that r was authenticated, for kind, with a token
+// verified with one of the server's secrets. Callers check that with
+// SecretSigned or by having rejected access tokens.
+func (v *Verifier) RecordSecretSigned(r *http.Request, kind, subject string, hasPermissions bool) {
+	if v.callers == nil {
 		return
 	}
 	v.callers.record(r, kind, subject, hasPermissions)
@@ -118,8 +145,15 @@ func (v *Verifier) RecordAccepted(r *http.Request, token, kind, subject string, 
 func (c *Callers) record(r *http.Request, kind, subject string, hasPermissions bool) {
 	ctx := r.Context()
 	source, addr := c.sources.classify(r)
+	if !c.details {
+		c.requests.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("kind", kind),
+			attribute.String("source", source),
+		))
+		return
+	}
 
-	subject = truncate(subject, maxLoggedSubject)
+	subject = cleanSubject(subject)
 	c.mu.Lock()
 	label := c.subjectLabel(subject)
 	logIt, suppressed := c.sample(callerLogKey{kind, source, subject, hasPermissions})
@@ -143,8 +177,7 @@ func (c *Callers) record(r *http.Request, kind, subject string, hasPermissions b
 		"subject", subject,
 		"has_permissions", hasPermissions,
 		"client_ip", clientIP,
-		"method", r.Method,
-		"path", r.URL.Path,
+		"method", strings.ToValidUTF8(r.Method, "\uFFFD"),
 		"suppressed_since_last", suppressed)
 }
 
@@ -184,12 +217,19 @@ func (c *Callers) sample(key callerLogKey) (bool, int64) {
 		return true, suppressed
 	}
 	if len(c.logged) >= maxCallerLogKeys {
+		if now.Before(c.fullUntil) {
+			return false, 0
+		}
+		earliest := time.Time{}
 		for k, e := range c.logged {
 			if now.Sub(e.last) >= callerLogInterval {
 				delete(c.logged, k)
+			} else if earliest.IsZero() || e.last.Before(earliest) {
+				earliest = e.last
 			}
 		}
 		if len(c.logged) >= maxCallerLogKeys {
+			c.fullUntil = earliest.Add(callerLogInterval)
 			return false, 0
 		}
 	}
@@ -206,11 +246,19 @@ func printableASCII(s string) bool {
 	return true
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
+// cleanSubject returns subject as valid UTF-8, with invalid bytes replaced,
+// cut on a character boundary to at most maxLoggedSubject bytes including
+// the "..." that marks a cut.
+func cleanSubject(subject string) string {
+	subject = strings.ToValidUTF8(subject, "\uFFFD")
+	if len(subject) <= maxLoggedSubject {
+		return subject
 	}
-	return s[:n] + "..."
+	cut := maxLoggedSubject - len("...")
+	for cut > 0 && !utf8.RuneStart(subject[cut]) {
+		cut--
+	}
+	return subject[:cut] + "..."
 }
 
 // callerSources classifies a request's caller from its TCP peer.
@@ -301,7 +349,12 @@ func (s *callerSources) isHost(addr netip.Addr) bool {
 		return true
 	}
 	if s.now().Sub(host.loaded) >= hostAddrRefresh && s.refreshing.CompareAndSwap(false, true) {
-		go s.refresh()
+		// Another refresh may have published since this snapshot was loaded.
+		if s.now().Sub(s.host.Load().loaded) < hostAddrRefresh {
+			s.refreshing.Store(false)
+		} else {
+			go s.refresh()
+		}
 	}
 	return false
 }

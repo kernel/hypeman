@@ -256,7 +256,7 @@ func TestTokenHandler_RejectsEmptySecret(t *testing.T) {
 	require.NoError(t, err)
 
 	handler := NewTokenHandler(&jwtauth.Verifier{}, nil)
-	_, err = handler.validateJWT(context.Background(), forged)
+	_, _, err = handler.validateJWT(context.Background(), forged)
 	assert.Error(t, err)
 }
 
@@ -266,7 +266,7 @@ func TestTokenHandler_RecordsSecretSignedCallers(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
 	verifier, err := jwtauth.NewVerifier(testJWTSecret, nil, provider.Meter("test"))
 	require.NoError(t, err)
-	callers, err := jwtauth.NewCallers(provider.Meter("test"), nil, nil)
+	callers, err := jwtauth.NewCallers(provider.Meter("test"), jwtauth.CallersConfig{Details: true})
 	require.NoError(t, err)
 	handler := NewTokenHandler(verifier.WithCallers(callers), nil)
 
@@ -277,6 +277,8 @@ func TestTokenHandler_RecordsSecretSignedCallers(t *testing.T) {
 	for _, token := range []string{
 		generateRegistryToken(t, "build-123", []string{"builds/build-123"}, "push", time.Hour),
 		user,
+		// A build_id with no repository list is not a registry-scoped token.
+		generateRegistryToken(t, "build-456", nil, "", time.Hour),
 		"not-a-token",
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/v2/token", nil)
@@ -299,5 +301,5 @@ func TestTokenHandler_RecordsSecretSignedCallers(t *testing.T) {
 			}
 		}
 	}
-	assert.Equal(t, map[string]int64{"builder/builder-*": 1, "registry/ci": 1}, counts)
+	assert.Equal(t, map[string]int64{"builder/builder-*": 1, "registry/ci": 1, "registry/builder-*": 1}, counts)
 }

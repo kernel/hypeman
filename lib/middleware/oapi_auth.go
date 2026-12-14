@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -57,6 +58,10 @@ type RegistryTokenClaims struct {
 	// Legacy format fields (kept for backward compat)
 	Repositories []string `json:"repos,omitempty"`
 	Scope        string   `json:"scope,omitempty"`
+
+	// Permissions is only read to report whether the claim is present;
+	// repository access decides what a registry token may do.
+	Permissions json.RawMessage `json:"permissions,omitempty"`
 }
 
 // OapiAuthenticationFunc creates an AuthenticationFunc compatible with nethttp-middleware
@@ -136,7 +141,7 @@ func authenticateRequest(ctx context.Context, r *http.Request, verifier *jwtauth
 		return nil, fmt.Errorf("invalid authorization header format")
 	}
 
-	claims, err := validateUserToken(ctx, token, verifier, revoked)
+	claims, secretSigned, err := validateUserToken(ctx, token, verifier, revoked)
 	if err != nil {
 		logTokenValidationFailure(ctx, log, err, r)
 		if errors.Is(err, errInvalidTokenType) {
@@ -147,16 +152,23 @@ func authenticateRequest(ctx context.Context, r *http.Request, verifier *jwtauth
 		}
 		return nil, fmt.Errorf("invalid token")
 	}
-	recordUserToken(verifier, r, token, jwtauth.KindAPI, claims)
+	if secretSigned {
+		// Bare /v2 is the registry root, like /v2/, but takes this path.
+		kind := jwtauth.KindAPI
+		if r.URL.Path == "/v2" {
+			kind = jwtauth.KindRegistry
+		}
+		recordUserToken(verifier, r, kind, claims)
+	}
 
 	return claims, nil
 }
 
-// recordUserToken records a request accepted with a user token.
-func recordUserToken(verifier *jwtauth.Verifier, r *http.Request, token, kind string, claims jwt.MapClaims) {
+// recordUserToken records a request authenticated with a secret-signed user token.
+func recordUserToken(verifier *jwtauth.Verifier, r *http.Request, kind string, claims jwt.MapClaims) {
 	sub, _ := claims["sub"].(string)
 	_, hasPermissions := claims["permissions"]
-	verifier.RecordAccepted(r, token, kind, sub, hasPermissions)
+	verifier.RecordSecretSigned(r, kind, sub, hasPermissions)
 }
 
 // OapiErrorHandler creates a custom error handler for nethttp-middleware
@@ -412,39 +424,40 @@ func validateRegistryToken(ctx context.Context, tokenString string, verifier *jw
 	return claims, nil
 }
 
-// validateUserToken validates a regular user JWT and rejects builder/registry tokens.
-func validateUserToken(ctx context.Context, tokenString string, verifier *jwtauth.Verifier, revoked *tokenrevocation.List) (jwt.MapClaims, error) {
+// validateUserToken validates a regular user JWT and rejects builder/registry
+// tokens. It also reports whether the token was signed with the server's secret.
+func validateUserToken(ctx context.Context, tokenString string, verifier *jwtauth.Verifier, revoked *tokenrevocation.List) (jwt.MapClaims, bool, error) {
 	if revoked.IsRevoked(tokenString) {
-		return nil, errTokenRevoked
+		return nil, false, errTokenRevoked
 	}
 	claims := jwt.MapClaims{}
 	parsedToken, err := verifier.ParseWithClaims(ctx, tokenString, claims)
 
 	if err != nil {
-		return nil, fmt.Errorf("parse token: %w", err)
+		return nil, false, fmt.Errorf("parse token: %w", err)
 	}
 
 	if !parsedToken.Valid {
-		return nil, fmt.Errorf("invalid token")
+		return nil, false, fmt.Errorf("invalid token")
 	}
 
 	// Reject registry tokens - they should not be used for API authentication.
 	// Registry tokens have specific claims that user tokens don't have.
 	if _, hasRepos := claims["repos"]; hasRepos {
-		return nil, errInvalidTokenType
+		return nil, false, errInvalidTokenType
 	}
 	if _, hasScope := claims["scope"]; hasScope {
-		return nil, errInvalidTokenType
+		return nil, false, errInvalidTokenType
 	}
 	if _, hasBuildID := claims["build_id"]; hasBuildID {
-		return nil, errInvalidTokenType
+		return nil, false, errInvalidTokenType
 	}
 	// Also reject tokens with "builder-" prefix in subject as an extra safeguard.
 	if sub, ok := claims["sub"].(string); ok && strings.HasPrefix(sub, "builder-") {
-		return nil, errInvalidTokenType
+		return nil, false, errInvalidTokenType
 	}
 
-	return claims, nil
+	return claims, jwtauth.SecretSigned(parsedToken), nil
 }
 
 // logTokenValidationFailure logs revoked tokens at warn level so continued use
@@ -509,7 +522,7 @@ func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(htt
 								"build_id", registryClaims.BuildID,
 								"repos", registryClaims.Repositories,
 								"scope", registryClaims.Scope)
-							verifier.RecordAccepted(r, token, jwtauth.KindBuilder, registryClaims.Subject, false)
+							verifier.RecordSecretSigned(r, jwtauth.KindBuilder, registryClaims.Subject, len(registryClaims.Permissions) > 0)
 							ctx := context.WithValue(r.Context(), userIDKey, "builder-"+registryClaims.BuildID)
 							next.ServeHTTP(w, requestWithoutAuthorization(r, ctx))
 							return
@@ -536,7 +549,7 @@ func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(htt
 						}
 
 						// Fall back to regular user JWTs for direct registry access.
-						userClaims, err := validateUserToken(r.Context(), token, verifier, revoked)
+						userClaims, secretSigned, err := validateUserToken(r.Context(), token, verifier, revoked)
 						if err == nil {
 							log.DebugContext(r.Context(), "user token validated for registry request",
 								"auth_type", authType,
@@ -557,7 +570,9 @@ func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(htt
 								fmt.Fprintf(w, `{"errors":[{"code":"DENIED","message":"missing required scope: %s"}]}`, required)
 								return
 							}
-							recordUserToken(verifier, r, token, jwtauth.KindRegistry, userClaims)
+							if secretSigned {
+								recordUserToken(verifier, r, jwtauth.KindRegistry, userClaims)
+							}
 							next.ServeHTTP(w, requestWithoutAuthorization(r, ctx))
 							return
 						}
