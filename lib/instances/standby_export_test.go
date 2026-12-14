@@ -51,12 +51,7 @@ func TestStandbyExportWakePreemptsTransfer(t *testing.T) {
 	}
 	woke := make(chan struct{})
 	go func() {
-		inst, err := m.ResolveInstanceIdentity(ctx, "exported")
-		if err != nil {
-			return
-		}
-		unlock := m.lockPreemptingExports(inst.Id)
-		unlock()
+		m.lockPreemptingExports(id)()
 		close(woke)
 	}()
 	select {

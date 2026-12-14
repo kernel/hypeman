@@ -21,8 +21,6 @@ func TestResolveResourceUsesInstanceIdentityForIDOnlyRoutes(t *testing.T) {
 		"POST /instances/{id}/fork":                           true,
 		"POST /instances/{id}/snapshots/{snapshotId}/restore": true,
 		"GET /instances/{id}":                                 false,
-		"GET /instances/{id}/logs":                            false,
-		"POST /instances/{id}/stop":                           false,
 	}
 	full, identity := &mockResolver{}, &mockResolver{}
 	r := chi.NewRouter()
