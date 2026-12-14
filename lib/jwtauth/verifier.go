@@ -22,6 +22,7 @@ type Verifier struct {
 	keys         [][]byte
 	validations  metric.Int64Counter
 	accessTokens *accesstoken.Verifier
+	callers      *Callers
 }
 
 // WithAccessTokens returns a Verifier that also accepts the access tokens

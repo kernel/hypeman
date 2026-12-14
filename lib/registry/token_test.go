@@ -14,6 +14,8 @@ import (
 	"github.com/kernel/hypeman/lib/tokenrevocation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 const testJWTSecret = "test-secret-key"
@@ -256,4 +258,46 @@ func TestTokenHandler_RejectsEmptySecret(t *testing.T) {
 	handler := NewTokenHandler(&jwtauth.Verifier{}, nil)
 	_, err = handler.validateJWT(context.Background(), forged)
 	assert.Error(t, err)
+}
+
+func TestTokenHandler_RecordsSecretSignedCallers(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+	verifier, err := jwtauth.NewVerifier(testJWTSecret, nil, provider.Meter("test"))
+	require.NoError(t, err)
+	callers, err := jwtauth.NewCallers(provider.Meter("test"), nil, nil)
+	require.NoError(t, err)
+	handler := NewTokenHandler(verifier.WithCallers(callers), nil)
+
+	user, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": "ci", "exp": time.Now().Add(time.Hour).Unix(),
+	}).SignedString([]byte(testJWTSecret))
+	require.NoError(t, err)
+	for _, token := range []string{
+		generateRegistryToken(t, "build-123", []string{"builds/build-123"}, "push", time.Hour),
+		user,
+		"not-a-token",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/v2/token", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	counts := map[string]int64{}
+	for _, scope := range rm.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name != "hypeman_secret_token_requests_total" {
+				continue
+			}
+			for _, point := range m.Data.(metricdata.Sum[int64]).DataPoints {
+				kind, _ := point.Attributes.Value("kind")
+				subject, _ := point.Attributes.Value("subject")
+				counts[kind.AsString()+"/"+subject.AsString()] = point.Value
+			}
+		}
+	}
+	assert.Equal(t, map[string]int64{"builder/builder-*": 1, "registry/ci": 1}, counts)
 }

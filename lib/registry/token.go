@@ -107,6 +107,14 @@ func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		kind := jwtauth.KindRegistry
+		if isRegistryScoped(claims) {
+			kind = jwtauth.KindBuilder
+		}
+		sub, _ := claims["sub"].(string)
+		_, hasPermissions := claims["permissions"]
+		h.verifier.RecordAccepted(r, token, kind, sub, hasPermissions)
+
 		// Return the same token as a bearer token
 		// This is valid because our tokens are already bearer tokens
 		log.DebugContext(r.Context(), "token authenticated successfully",
@@ -186,6 +194,17 @@ func (h *TokenHandler) validateJWT(ctx context.Context, tokenString string) (jwt
 	}
 
 	return claims, nil
+}
+
+// isRegistryScoped reports whether claims are those of a registry-scoped
+// token, which grant access to listed repositories only.
+func isRegistryScoped(claims jwt.MapClaims) bool {
+	for _, claim := range []string{"build_id", "repo_access", "repos"} {
+		if _, ok := claims[claim]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // isScopeAllowed checks if the requested scope is allowed by the token claims.

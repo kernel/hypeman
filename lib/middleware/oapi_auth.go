@@ -147,8 +147,16 @@ func authenticateRequest(ctx context.Context, r *http.Request, verifier *jwtauth
 		}
 		return nil, fmt.Errorf("invalid token")
 	}
+	recordUserToken(verifier, r, token, jwtauth.KindAPI, claims)
 
 	return claims, nil
+}
+
+// recordUserToken records a request accepted with a user token.
+func recordUserToken(verifier *jwtauth.Verifier, r *http.Request, token, kind string, claims jwt.MapClaims) {
+	sub, _ := claims["sub"].(string)
+	_, hasPermissions := claims["permissions"]
+	verifier.RecordAccepted(r, token, kind, sub, hasPermissions)
 }
 
 // OapiErrorHandler creates a custom error handler for nethttp-middleware
@@ -501,6 +509,7 @@ func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(htt
 								"build_id", registryClaims.BuildID,
 								"repos", registryClaims.Repositories,
 								"scope", registryClaims.Scope)
+							verifier.RecordAccepted(r, token, jwtauth.KindBuilder, registryClaims.Subject, false)
 							ctx := context.WithValue(r.Context(), userIDKey, "builder-"+registryClaims.BuildID)
 							next.ServeHTTP(w, requestWithoutAuthorization(r, ctx))
 							return
@@ -548,6 +557,7 @@ func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(htt
 								fmt.Fprintf(w, `{"errors":[{"code":"DENIED","message":"missing required scope: %s"}]}`, required)
 								return
 							}
+							recordUserToken(verifier, r, token, jwtauth.KindRegistry, userClaims)
 							next.ServeHTTP(w, requestWithoutAuthorization(r, ctx))
 							return
 						}

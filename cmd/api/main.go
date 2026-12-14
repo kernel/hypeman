@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"runtime"
@@ -72,6 +73,27 @@ func main() {
 
 func metricsServerAddress(cfg *config.Config) string {
 	return net.JoinHostPort(cfg.Metrics.ListenAddress, strconv.Itoa(cfg.Metrics.Port))
+}
+
+// guestNetworks returns the network guests get addresses from on this platform.
+func guestNetworks(cfg config.NetworkConfig) []netip.Prefix {
+	subnet := cfg.SubnetCIDR
+	if runtime.GOOS == "darwin" {
+		subnet = cfg.MacOSSubnetCIDR
+	}
+	prefix, err := netip.ParsePrefix(subnet)
+	if err != nil {
+		return nil
+	}
+	return []netip.Prefix{prefix.Masked()}
+}
+
+// apiHostnames returns the public hostname of the API, if it has one.
+func apiHostnames(cfg config.APIConfig) []string {
+	if cfg.Hostname == "" {
+		return nil
+	}
+	return []string{cfg.Hostname}
 }
 
 func newMetricsServer(addr string, handler http.Handler) *http.Server {
@@ -298,6 +320,11 @@ func run() error {
 		logger.Info("accepting access tokens from authorization servers", "authorization_servers", len(app.Config.OAuth.AuthorizationServers), "audiences", app.Config.OAuth.Audiences)
 		jwtVerifier = jwtVerifier.WithAccessTokens(accessTokens)
 	}
+	callers, err := jwtauth.NewCallers(otelProvider.Meter, guestNetworks(app.Config.Network), apiHostnames(app.Config.API))
+	if err != nil {
+		return fmt.Errorf("initialize secret-signed token metrics: %w", err)
+	}
+	jwtVerifier = jwtVerifier.WithCallers(callers)
 	revokedTokens, err := tokenrevocation.New(app.Config.RevokedTokenHashes)
 	if err != nil {
 		return fmt.Errorf("invalid revoked_token_hashes: %w", err)
@@ -574,6 +601,7 @@ func run() error {
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(app.Config.ListenAddress, app.Config.Port),
 		Handler:           r,
+		ConnContext:       jwtauth.ConnContext,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
