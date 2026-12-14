@@ -112,6 +112,28 @@ func TestCallerSourcesKeepResolvedAddressesOnLookupFailure(t *testing.T) {
 	assert.Equal(t, SourceHost, s.classifyAddr(netip.MustParseAddr("203.0.113.7")))
 }
 
+func TestCallerSourcesKeepInterfaceAddressesOnListingFailure(t *testing.T) {
+	s := testSources(t, nil, nil)
+	s.interfaceAddrs = func() ([]net.Addr, error) { return nil, errors.New("listing failed") }
+	s.refresh()
+	assert.Equal(t, SourceHost, s.classifyAddr(netip.MustParseAddr("192.0.2.10")))
+}
+
+func TestCallerSourcesLinkLocalPeer(t *testing.T) {
+	s := testSources(t, nil, nil)
+	linkLocal := netip.MustParseAddr("fe80::1")
+	s.interfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: linkLocal.AsSlice(), Mask: net.CIDRMask(64, 128)}}, nil
+	}
+	s.refresh()
+	r := httptest.NewRequest(http.MethodGet, "/instances", nil)
+	peer := &net.TCPAddr{IP: linkLocal.AsSlice(), Port: 5000, Zone: "eth0"}
+	r = r.WithContext(ConnContext(r.Context(), peerConn{addr: peer}))
+	source, addr := s.classify(r)
+	assert.Equal(t, SourceHost, source)
+	assert.Equal(t, "fe80::1", addr.String())
+}
+
 func TestCallerSourcesRefreshOnMiss(t *testing.T) {
 	s := testSources(t, nil, nil)
 	now := time.Now()

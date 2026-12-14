@@ -226,9 +226,10 @@ type callerSources struct {
 }
 
 type hostAddrs struct {
-	addrs    map[netip.Addr]struct{}
-	resolved map[string][]netip.Addr
-	loaded   time.Time
+	addrs      map[netip.Addr]struct{}
+	interfaces []netip.Addr
+	resolved   map[string][]netip.Addr
+	loaded     time.Time
 }
 
 func newCallerSources(guests []netip.Prefix, hostnames []string) *callerSources {
@@ -257,7 +258,7 @@ func (s *callerSources) classify(r *http.Request) (string, netip.Addr) {
 	if !ok {
 		return SourceUnknown, netip.Addr{}
 	}
-	addr := tcp.AddrPort().Addr().Unmap()
+	addr := tcp.AddrPort().Addr().Unmap().WithZone("")
 	if addr.IsLoopback() {
 		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
 			last := xff[len(xff)-1]
@@ -268,7 +269,7 @@ func (s *callerSources) classify(r *http.Request) (string, netip.Addr) {
 			if err != nil {
 				return SourceUnknown, netip.Addr{}
 			}
-			addr = forwarded.Unmap()
+			addr = forwarded.Unmap().WithZone("")
 		}
 	}
 	return s.classifyAddr(addr), addr
@@ -306,7 +307,7 @@ func (s *callerSources) isHost(addr netip.Addr) bool {
 }
 
 // refresh loads the interface addresses and the addresses the hostnames
-// resolve to. A hostname that fails to resolve keeps its previous addresses.
+// resolve to. A failed listing or lookup keeps the previous addresses.
 func (s *callerSources) refresh() {
 	defer s.refreshing.Store(false)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -322,10 +323,15 @@ func (s *callerSources) refresh() {
 		for _, a := range ifaceAddrs {
 			if ipNet, ok := a.(*net.IPNet); ok {
 				if addr, ok := netip.AddrFromSlice(ipNet.IP); ok {
-					next.addrs[addr.Unmap()] = struct{}{}
+					next.interfaces = append(next.interfaces, addr.Unmap())
 				}
 			}
 		}
+	} else {
+		next.interfaces = previous.interfaces
+	}
+	for _, addr := range next.interfaces {
+		next.addrs[addr] = struct{}{}
 	}
 	for _, hostname := range s.hostnames {
 		addrs, err := s.lookup(ctx, hostname)
@@ -334,7 +340,7 @@ func (s *callerSources) refresh() {
 		}
 		next.resolved[hostname] = addrs
 		for _, addr := range addrs {
-			next.addrs[addr.Unmap()] = struct{}{}
+			next.addrs[addr.Unmap().WithZone("")] = struct{}{}
 		}
 	}
 	s.host.Store(next)
