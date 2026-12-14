@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -236,6 +237,7 @@ type manager struct {
 
 	standbyImportSources          []string
 	standbyImportAllowCPUMismatch bool
+	standbyPullClient             *http.Client
 
 	// Hypervisor support
 	vmStarters               map[hypervisor.Type]hypervisor.VMStarter
@@ -301,8 +303,9 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 		lifecycleEvents:          newLifecycleSubscribersWithBufferSize(managerConfig.LifecycleEventBufferSize),
 		guestAgentReadyProbe:     probeGuestAgentReady,
 
-		standbyImportSources:          managerConfig.StandbyImportSources,
+		standbyImportSources:          canonicalStandbyOrigins(managerConfig.StandbyImportSources),
 		standbyImportAllowCPUMismatch: managerConfig.StandbyImportAllowCPUMismatch,
+		standbyPullClient:             newStandbyPullClient(),
 	}
 	m.deleteSnapshotFn = m.deleteSnapshot
 

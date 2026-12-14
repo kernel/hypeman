@@ -807,5 +807,13 @@ func (m *manager) ReserveIdentity(ctx context.Context, req AllocateRequest) (*Ne
 	if err != nil {
 		return nil, nil, err
 	}
+	// The reserved address may have been held by a deleted guest. Drop the stale
+	// neighbor entry now, as CreateAllocation does, so the first packet after wake
+	// is not sent to the previous owner's MAC. Isolated networks pin it at TAP creation.
+	if !netConfig.Isolated {
+		if err := m.forgetNeighbor(netConfig.Bridge, identity.IP); err != nil {
+			logger.FromContext(ctx).WarnContext(ctx, "failed to forget neighbor entry for reserved address", "ip", identity.IP, "error", err)
+		}
+	}
 	return identity, func() { m.forgetPendingAllocation(req.InstanceID) }, nil
 }

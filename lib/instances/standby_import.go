@@ -6,25 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"time"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/hypervisor/firecracker"
-	"github.com/kernel/hypeman/lib/images"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/paths"
 	"github.com/kernel/hypeman/lib/standbyarchive"
-	"github.com/kernel/hypeman/lib/system"
 	"github.com/kernel/hypeman/lib/volumes"
-	"golang.org/x/sys/unix"
 )
 
 var (
@@ -122,12 +115,12 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	wire := &byteCounter{Reader: resp.Body}
 	archive, err := standbyarchive.Open(wire)
 	if err != nil {
-		return nil, importStreamError(resp, err)
+		return nil, importStreamError(resp, wire, err)
 	}
 	defer archive.Close()
 	data, err := archive.Metadata()
 	if err != nil {
-		return nil, importStreamError(resp, err)
+		return nil, importStreamError(resp, wire, err)
 	}
 	var meta metadata
 	if err := json.Unmarshal(data, &meta); err != nil {
@@ -153,10 +146,10 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 		}
 	}()
 	if err := archive.Extract(ctx, stage); err != nil {
-		return nil, importStreamError(resp, err)
+		return nil, importStreamError(resp, wire, err)
 	}
 	if resp.Trailer.Get(standbyarchive.StatusTrailer) != "complete" {
-		return nil, importStreamError(resp, io.ErrUnexpectedEOF)
+		return nil, importStreamError(resp, wire, io.ErrUnexpectedEOF)
 	}
 
 	stored := &meta.StoredMetadata
@@ -207,6 +200,10 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	if err := os.WriteFile(filepath.Join(stage, standbyarchive.MetadataPath), data, 0600); err != nil {
 		return nil, err
 	}
+	// An attachment under this ID with no published instance is left by an interrupted import.
+	if err := releaseImportVolumes(ctx, m.volumeManager, req.ID, stored.Volumes); err != nil {
+		return nil, fmt.Errorf("%w: release stale import attachments: %v", ErrImportDependency, err)
+	}
 	var attached []VolumeAttachment
 	published := false
 	defer func() {
@@ -236,83 +233,6 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	return &StandbyImportResult{Instance: &inst, Created: true, TransferBytes: wire.bytes, Duration: time.Since(start)}, nil
 }
 
-var standbyPullClient = func() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	return &http.Client{
-		Transport:     transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-}()
-
-func (m *manager) pullStandbyExport(ctx context.Context, req StandbyImportRequest) (*http.Response, error) {
-	u, err := url.Parse(req.SourceURL)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
-		u.EscapedPath() != "/instances/"+req.ID+"/export" || req.SourceBearerToken == "" {
-		return nil, fmt.Errorf("%w: source_url must be an HTTPS export URL for id, with a bearer token", ErrInvalidRequest)
-	}
-	if !slices.Contains(m.standbyImportSources, "https://"+u.Host) {
-		return nil, fmt.Errorf("%w: source origin is not a trusted standby peer", ErrInvalidRequest)
-	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, ErrInvalidRequest
-	}
-	r.Header.Set("Accept", standbyarchive.MediaType)
-	r.Header.Set("Authorization", "Bearer "+req.SourceBearerToken)
-	resp, err := standbyPullClient.Do(r)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, ErrImportSourceCanceled
-		}
-		return nil, ErrImportSource
-	}
-	if resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Type") == standbyarchive.MediaType {
-		return resp, nil
-	}
-	resp.Body.Close()
-	if resp.StatusCode == http.StatusConflict || resp.StatusCode == 499 {
-		return nil, ErrImportSourceCanceled
-	}
-	return nil, fmt.Errorf("%w: unexpected source response (%d)", ErrImportSource, resp.StatusCode)
-}
-
-func importStreamError(resp *http.Response, err error) error {
-	switch resp.Trailer.Get(standbyarchive.StatusTrailer) {
-	case "failed":
-		return ErrImportSource
-	case "canceled":
-		return ErrImportSourceCanceled
-	}
-	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
-		return ErrImportSourceCanceled
-	}
-	if errors.Is(err, standbyarchive.ErrInvalidArchive) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, unix.ENOSPC) {
-		return err
-	}
-	var pathErr *os.PathError
-	if errors.As(err, &pathErr) {
-		return err
-	}
-	// The HTTP stream can end with a reset instead of EOF (e.g. an HTTP/2
-	// stream whose blocked writer was interrupted by the wake).
-	return fmt.Errorf("%w: %v", ErrImportSourceCanceled, err)
-}
-
-type byteCounter struct {
-	io.Reader
-	bytes int64
-}
-
-func (r *byteCounter) Read(b []byte) (int, error) {
-	n, err := r.Reader.Read(b)
-	r.bytes += int64(n)
-	return n, err
-}
-
 func releaseImportVolumes(ctx context.Context, m volumes.Manager, id string, vols []VolumeAttachment) error {
 	var err error
 	for _, v := range vols {
@@ -326,133 +246,4 @@ func releaseImportVolumes(ctx context.Context, m volumes.Manager, id string, vol
 		err = errors.Join(err, e)
 	}
 	return err
-}
-
-func (m *manager) preflightStandbyImport(ctx context.Context, req StandbyImportRequest, a standbyarchive.Manifest, stored *StoredMetadata) (hypervisor.VMConfig, error) {
-	var cfg hypervisor.VMConfig
-	if err := validateInstanceName(stored.Name); err != nil {
-		return cfg, fmt.Errorf("%w: invalid instance name", ErrNotSupported)
-	}
-	if !filepath.IsAbs(a.SourceDataDir) || a.SourceDataDir != filepath.Clean(a.SourceDataDir) ||
-		stored.DataDir != paths.New(a.SourceDataDir).InstanceDir(req.ID) || a.InstanceID != req.ID || stored.Id != req.ID ||
-		stored.HypervisorType != hypervisor.TypeFirecracker || stored.HypervisorVersion != a.FirecrackerVersion ||
-		stored.KernelVersion != a.KernelVersion || stored.Platform != a.Platform || stored.ResolvedImage != a.ResolvedImage ||
-		stored.Vcpus != a.VCPUs || stored.Size != a.MemoryBytes || stored.OverlaySize != a.OverlayBytes ||
-		stored.MacOS != nil || stored.StoppedAt == nil || len(stored.Devices) != 0 || stored.GPUProfile != "" {
-		return cfg, fmt.Errorf("%w: inconsistent Firecracker standby metadata", ErrNotSupported)
-	}
-	if err := m.ensureInstanceNameAvailableForSnapshotFork(ctx, stored.Name, stored.NetworkEnabled); err != nil {
-		return cfg, err
-	}
-	starter, err := m.getVMStarter(hypervisor.TypeFirecracker)
-	if err != nil {
-		return cfg, fmt.Errorf("%w: Firecracker unavailable", ErrNotSupported)
-	}
-	if err := firecracker.ValidateStandbyImport(m.paths, starter, a.FirecrackerVersion, a.Jailed); err != nil {
-		return cfg, fmt.Errorf("%w: %v", ErrNotSupported, err)
-	}
-	platform, err := images.ParsePlatform(a.Platform)
-	if err != nil || runtime.GOOS != "linux" || platform.OS != "linux" || platform.Architecture != runtime.GOARCH {
-		return cfg, fmt.Errorf("%w: incompatible target platform", ErrNotSupported)
-	}
-	vendor, model := HostCPUIdentity()
-	if !m.standbyImportAllowCPUMismatch && (model == "" || model != a.CPUModel || vendor != a.CPUVendor) {
-		return cfg, fmt.Errorf("%w: exact CPU model match required", ErrNotSupported)
-	}
-	if !a.Jailed && len(a.SourceDataDir) != len(filepath.Clean(m.paths.DataDir())) {
-		return cfg, fmt.Errorf("%w: unjailed data directory paths must have equal lengths", ErrNotSupported)
-	}
-	if stored.NetworkEnabled && (!req.AllocateNetwork || stored.SkipGuestAgent) {
-		return cfg, fmt.Errorf("%w: networked imports require allocate_network and a guest agent", ErrNotSupported)
-	}
-	if err := validateForkVolumeSafety(stored.Volumes); err != nil {
-		return cfg, err
-	}
-	for _, vol := range stored.Volumes {
-		if vol.Overlay {
-			return cfg, fmt.Errorf("%w: standby import does not transfer writable volume overlays", ErrNotSupported)
-		}
-		v, err := m.volumeManager.GetVolume(ctx, vol.VolumeID)
-		if err != nil {
-			return cfg, fmt.Errorf("%w: target volume %s not available", ErrImportDependency, vol.VolumeID)
-		}
-		for _, att := range v.Attachments {
-			if !att.Readonly || att.InstanceID == req.ID {
-				return cfg, fmt.Errorf("%w: target volume %s has a conflicting attachment", ErrNotSupported, vol.VolumeID)
-			}
-		}
-	}
-	if err := m.validateStoredVMConfig(starter, SnapshotKindStandby, *stored, hypervisor.TypeFirecracker); err != nil {
-		return cfg, fmt.Errorf("%w: %v", ErrNotSupported, err)
-	}
-	if _, ok := system.ParseKernelVersion(a.KernelVersion); !ok {
-		return cfg, fmt.Errorf("%w: unknown kernel version", ErrImportDependency)
-	}
-	if a.VCPUs <= 0 || a.MemoryBytes <= 0 || a.MemoryBytes > math.MaxInt64-(1<<20) || a.OverlayBytes <= 0 ||
-		(m.limits.MaxVcpusPerInstance > 0 && a.VCPUs > m.limits.MaxVcpusPerInstance) ||
-		(m.limits.MaxMemoryPerInstance > 0 && a.MemoryBytes > m.limits.MaxMemoryPerInstance) ||
-		(m.limits.MaxOverlaySize > 0 && a.OverlayBytes > m.limits.MaxOverlaySize) {
-		return cfg, fmt.Errorf("%w: snapshot exceeds target instance limits", ErrNotSupported)
-	}
-	ref, err := images.ParseNormalizedRef(a.ResolvedImage)
-	if err != nil || !ref.IsDigest() {
-		return cfg, fmt.Errorf("%w: source image must be digest-pinned", ErrImportDependency)
-	}
-	img, err := m.imageManager.GetImage(ctx, a.ResolvedImage)
-	if errors.Is(err, images.ErrNotFound) {
-		img, err = m.imageManager.CreateImage(ctx, images.CreateImageRequest{Name: a.ResolvedImage, Platform: a.Platform})
-	}
-	if err == nil {
-		if img.Status != images.StatusReady {
-			err = m.imageManager.WaitForReady(ctx, a.ResolvedImage)
-			if err == nil {
-				img, err = m.imageManager.GetImage(ctx, a.ResolvedImage)
-			}
-		}
-		if err == nil {
-			err = validateResolvedImagePlatform(img, a.Platform)
-		}
-	}
-	if err != nil {
-		return cfg, fmt.Errorf("%w: resolve source image: %w", ErrImportDependency, err)
-	}
-	inst := &Instance{StoredMetadata: *stored}
-	inst.VsockSocket = m.paths.InstanceSocket(req.ID, hypervisor.VsockSocketNameForType(hypervisor.TypeFirecracker))
-	cfg, err = m.buildHypervisorConfig(ctx, inst, img, nil)
-	if err != nil {
-		return cfg, fmt.Errorf("%w: %v", ErrImportDependency, err)
-	}
-	for _, path := range []string{cfg.KernelPath, cfg.InitrdPath, cfg.Disks[0].Path} {
-		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-			return cfg, fmt.Errorf("%w: target kernel, initrd or root disk unavailable", ErrImportDependency)
-		}
-	}
-	for _, disk := range cfg.Disks[3:] {
-		if info, err := os.Stat(disk.Path); err != nil || !info.Mode().IsRegular() {
-			return cfg, fmt.Errorf("%w: target volume disk unavailable", ErrImportDependency)
-		}
-	}
-	return cfg, m.checkStandbyImportDisk(a)
-}
-
-func (m *manager) checkStandbyImportDisk(a standbyarchive.Manifest) error {
-	needed := int64(2 << 30)
-	for _, f := range a.Files {
-		if (f.Path == standbyarchive.OverlayPath && f.Size != a.OverlayBytes) ||
-			(f.Path == standbyarchive.MemoryPath && f.Size != ((a.MemoryBytes+(1<<20)-1)/(1<<20))*(1<<20)) {
-			return fmt.Errorf("%w: file size does not match instance resources", ErrNotSupported)
-		}
-		if f.AllocatedBytes > math.MaxInt64-needed {
-			return ErrImportDisk
-		}
-		needed += f.AllocatedBytes
-	}
-	var stat unix.Statfs_t
-	if err := unix.Statfs(m.paths.DataDir(), &stat); err != nil {
-		return err
-	}
-	if uint64(needed) > uint64(stat.Bavail)*uint64(stat.Bsize) {
-		return ErrImportDisk
-	}
-	return nil
 }

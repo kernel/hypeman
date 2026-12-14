@@ -796,6 +796,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("hypervisor.firecracker_jailer.uid and gid must be > 0 when the jailer is enabled, got uid=%d gid=%d", jc.UID, jc.GID)
 		}
 	}
+	for i, source := range c.Instances.StandbyImportSources {
+		if _, err := CanonicalStandbyOrigin(source); err != nil {
+			return fmt.Errorf("instances.standby_import_sources[%d]: %w", i, err)
+		}
+	}
 	if c.Instances.LifecycleEventBufferSize <= 0 {
 		return fmt.Errorf("instances.lifecycle_event_buffer_size must be positive, got %d", c.Instances.LifecycleEventBufferSize)
 	}

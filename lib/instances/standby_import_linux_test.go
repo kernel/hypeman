@@ -3,6 +3,7 @@ package instances
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -28,10 +29,11 @@ func standbyTestPeer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	peer := httptest.NewTLSServer(handler)
 	t.Cleanup(peer.Close)
-	client := standbyPullClient
-	standbyPullClient = &http.Client{Transport: peer.Client().Transport, CheckRedirect: client.CheckRedirect}
-	t.Cleanup(func() { standbyPullClient = client })
 	return peer
+}
+
+func standbyTestClient(peer *httptest.Server) *http.Client {
+	return &http.Client{Transport: peer.Client().Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func writeStandbyTestFile(t *testing.T, name string, data []byte) {
@@ -96,6 +98,7 @@ func TestStandbyImportAtomicPublish(t *testing.T) {
 		}
 	})
 	m.standbyImportSources = []string{peer.URL}
+	m.standbyPullClient = standbyTestClient(peer)
 	req := StandbyImportRequest{ID: id, ImportID: "move-1", SourceURL: peer.URL + "/instances/" + id + "/export", SourceBearerToken: "test-token", AllocateNetwork: true}
 	_, err = m.ImportStandby(ctx, req)
 	require.ErrorIs(t, err, ErrNotSupported, "missing source CPU model must fail closed")
@@ -196,6 +199,7 @@ func TestCrossHostStandbyMove(t *testing.T) {
 		}
 	})
 	dst.standbyImportSources = []string{peer.URL}
+	dst.standbyPullClient = standbyTestClient(peer)
 	result, err := dst.ImportStandby(ctx, StandbyImportRequest{
 		ID: id, ImportID: "move-1", SourceURL: peer.URL + "/instances/" + id + "/export",
 		SourceBearerToken: "test-token", AllocateNetwork: true,
@@ -219,4 +223,24 @@ func TestCrossHostStandbyMove(t *testing.T) {
 		n, _ := strconv.Atoi(strings.TrimSpace(out))
 		return err == nil && code == 0 && n > counter
 	}, 5*time.Second, 100*time.Millisecond, fmt.Sprintf("counter did not continue past %d", counter))
+}
+
+func TestStandbyImportRejectsCorruptArchive(t *testing.T) {
+	ctx := context.Background()
+	const id = "corrupt-archive"
+	peer := standbyTestPeer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", standbyarchive.MediaType)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(strings.Repeat("not a zstd standby archive\n", 16)))
+	})
+	cfg := &config.Config{Network: config.NetworkConfig{BridgeName: "testbr", SubnetCIDR: "172.31.254.0/24", SubnetGateway: "172.31.254.1"}}
+	dst := paths.New(filepath.Join(t.TempDir(), "dst"))
+	m := NewManager(dst, importReadyImage{}, system.NewManager(dst), network.NewManager(dst, cfg, nil), nil, nil, ResourceLimits{}, hypervisor.TypeFirecracker, SnapshotPolicy{}, nil, nil).(*manager)
+	// A configured peer with a trailing slash must still be trusted.
+	m.standbyImportSources = canonicalStandbyOrigins([]string{peer.URL + "/"})
+	m.standbyPullClient = standbyTestClient(peer)
+
+	_, err := m.ImportStandby(ctx, StandbyImportRequest{ID: id, ImportID: "corrupt-1", SourceURL: peer.URL + "/instances/" + id + "/export", SourceBearerToken: "test-token"})
+	require.ErrorIs(t, err, standbyarchive.ErrInvalidArchive)
+	require.False(t, errors.Is(err, ErrImportSourceCanceled), "content errors must not be reported as a canceled transfer")
 }

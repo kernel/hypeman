@@ -25,7 +25,8 @@ func (s *ApiService) ImportInstance(ctx context.Context, req oapi.ImportInstance
 	})
 	if err != nil {
 		switch {
-		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, instances.ErrImportSourceCanceled):
+		// DeadlineExceeded is the server's own import timeout, so it is reported as a failure, not a client cancel.
+		case errors.Is(err, context.Canceled), errors.Is(err, instances.ErrImportSourceCanceled):
 			return oapi.ImportInstance499JSONResponse{Code: "transfer_canceled", Message: "standby transfer canceled or interrupted"}, nil
 		case errors.Is(err, instances.ErrAlreadyExists):
 			return oapi.ImportInstance409JSONResponse{Code: "conflict", Message: err.Error()}, nil
