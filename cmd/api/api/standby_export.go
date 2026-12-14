@@ -63,8 +63,9 @@ func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter
 			err = controller.Flush()
 		}
 		if started {
-			// Only a completed stream carries "complete". Any other end leaves the
-			// body without the terminating chunk, and clients treat that as incomplete.
+			// Only a completed stream carries "complete". A failed stream sends
+			// "failed". A canceled stream breaks the connection, so the body ends
+			// without its terminating chunk.
 			if err == nil {
 				w.Header().Set(standbyarchive.StatusTrailer, "complete")
 			} else {

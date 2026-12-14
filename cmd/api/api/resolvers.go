@@ -26,18 +26,18 @@ func (r InstanceResolver) Resolve(ctx context.Context, idOrName string) (string,
 	return inst.Id, inst, nil
 }
 
-// standbyTransferManager is implemented by the instance manager. Wake and export
+// instanceIdentityManager is implemented by the instance manager. Wake and export
 // resolve identity through it so they never wait behind a queued writer.
-type standbyTransferManager interface {
-	ResolveStandbyTransfer(context.Context, string) (*instances.Instance, error)
+type instanceIdentityManager interface {
+	ResolveInstanceIdentity(context.Context, string) (*instances.Instance, error)
 }
 
-type standbyTransferResolver struct {
-	manager standbyTransferManager
+type instanceIdentityResolver struct {
+	manager instanceIdentityManager
 }
 
-func (r standbyTransferResolver) Resolve(ctx context.Context, lookup string) (string, any, error) {
-	inst, err := r.manager.ResolveStandbyTransfer(ctx, lookup)
+func (r instanceIdentityResolver) Resolve(ctx context.Context, lookup string) (string, any, error) {
+	inst, err := r.manager.ResolveInstanceIdentity(ctx, lookup)
 	if err != nil {
 		return "", nil, err
 	}
@@ -111,8 +111,8 @@ func (s *ApiService) NewResolvers() middleware.Resolvers {
 		Image:    ImageResolver{Manager: s.ImageManager},
 		Builder:  BuilderResolver{Manager: s.BuilderManager},
 	}
-	if manager, ok := s.InstanceManager.(standbyTransferManager); ok {
-		resolvers.StandbyTransfer = standbyTransferResolver{manager: manager}
+	if manager, ok := s.InstanceManager.(instanceIdentityManager); ok {
+		resolvers.InstanceIdentity = instanceIdentityResolver{manager: manager}
 	}
 	return resolvers
 }

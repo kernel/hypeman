@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -61,21 +60,48 @@ type File struct {
 type sourceFile struct {
 	File
 	extents []extent
+	f       *os.File
+}
+
+// Sources holds open descriptors for the archived files. Streaming reads these
+// descriptors rather than reopening paths, so a directory rename or symlink swap
+// after Open cannot change what is archived.
+type Sources struct {
+	files []sourceFile
+}
+
+// Open inspects and opens each archived file in dir. The caller must Close the
+// result. Open must run where the source directory cannot be swapped, such as
+// under the snapshot source alias reader lock.
+func Open(dir string) (*Sources, error) {
+	s := &Sources{files: make([]sourceFile, 0, len(filePaths))}
+	for _, name := range filePaths {
+		file, err := inspectFile(dir, name)
+		if err != nil {
+			s.Close()
+			return nil, fmt.Errorf("inspect %s: %w", name, err)
+		}
+		s.files = append(s.files, file)
+	}
+	return s, nil
+}
+
+// Close releases the descriptors held by s.
+func (s *Sources) Close() {
+	for _, file := range s.files {
+		if file.f != nil {
+			file.f.Close()
+		}
+	}
+	s.files = nil
 }
 
 // Write sends a zstd frame containing a GNU sparse tar archive. Hashes cover the
 // logical file contents, holes included, and are computed while each file
 // streams, so begin runs before any file is read. The source files must not
 // change during Write.
-func Write(ctx context.Context, w io.Writer, dir string, manifest Manifest, begin func() error) error {
-	files := make([]sourceFile, 0, len(filePaths))
-	for _, name := range filePaths {
-		file, err := inspectFile(dir, name)
-		if err != nil {
-			return fmt.Errorf("inspect %s: %w", name, err)
-		}
-		files = append(files, file)
-	}
+func Write(ctx context.Context, w io.Writer, src *Sources, manifest Manifest, begin func() error) error {
+	files := src.files
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -89,7 +115,7 @@ func Write(ctx context.Context, w io.Writer, dir string, manifest Manifest, begi
 	tw := tar.NewWriter(zw)
 	manifest.Files = make([]File, 0, len(files))
 	for _, file := range files {
-		sum, err := writeFile(ctx, tw, zw, dir, file)
+		sum, err := writeFile(ctx, tw, zw, file)
 		if err != nil {
 			return fmt.Errorf("stream %s: %w", file.Path, err)
 		}
@@ -128,22 +154,25 @@ func inspectFile(dir, name string) (sourceFile, error) {
 	if err != nil {
 		return sourceFile{}, err
 	}
-	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
+		f.Close()
 		return sourceFile{}, err
 	}
 	if !info.Mode().IsRegular() {
+		f.Close()
 		return sourceFile{}, fmt.Errorf("not a regular file")
 	}
-	e := sourceFile{File: File{Path: name, Size: info.Size(), AllocatedBytes: info.Size()}}
+	e := sourceFile{File: File{Path: name, Size: info.Size(), AllocatedBytes: info.Size()}, f: f}
 	if name != MemoryPath && name != OverlayPath {
 		return e, nil
 	}
-	e.extents, err = sparseExtents(f, info.Size())
+	extents, err := sparseExtents(f, info.Size())
 	if err != nil {
+		f.Close()
 		return sourceFile{}, err
 	}
+	e.extents = limitExtents(extents, maxSparseExtents)
 	var allocated int64
 	for _, x := range e.extents {
 		allocated += x.size
@@ -155,18 +184,15 @@ func inspectFile(dir, name string) (sourceFile, error) {
 }
 
 // writeFile streams one file and returns the SHA-256 of its logical contents.
-func writeFile(ctx context.Context, tw *tar.Writer, raw io.Writer, dir string, file sourceFile) (string, error) {
-	f, err := os.Open(filepath.Join(dir, file.Path))
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
+func writeFile(ctx context.Context, tw *tar.Writer, raw io.Writer, file sourceFile) (string, error) {
+	f := file.f
 	h := sha256.New()
 	if !file.Sparse {
 		if err := tw.WriteHeader(&tar.Header{Name: file.Path, Mode: 0600, Size: file.Size}); err != nil {
 			return "", err
 		}
-		if _, err := io.CopyN(io.MultiWriter(tw, h), contextReader{ctx, f}, file.Size); err != nil {
+		// The descriptor's offset is not zero after extent inspection, so read by offset.
+		if _, err := io.CopyN(io.MultiWriter(tw, h), contextReader{ctx, io.NewSectionReader(f, 0, file.Size)}, file.Size); err != nil {
 			return "", err
 		}
 		return hex.EncodeToString(h.Sum(nil)), nil
@@ -174,30 +200,10 @@ func writeFile(ctx context.Context, tw *tar.Writer, raw io.Writer, dir string, f
 	if err := tw.Flush(); err != nil {
 		return "", err
 	}
-	if err := writeSparseHeader(tw, raw, file); err != nil {
+	if err := writeSparseEntry(ctx, raw, h, f, file); err != nil {
 		return "", err
 	}
-	var pos int64
-	for _, x := range file.extents {
-		hashZeros(h, x.offset-pos)
-		if _, err := io.CopyN(io.MultiWriter(tw, h), contextReader{ctx, io.NewSectionReader(f, x.offset, x.size)}, x.size); err != nil {
-			return "", err
-		}
-		pos = x.offset + x.size
-	}
-	hashZeros(h, file.Size-pos)
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-var zeros [64 << 10]byte
-
-// hashZeros feeds n zero bytes to h, covering a sparse hole without reading it.
-func hashZeros(h hash.Hash, n int64) {
-	for n > 0 {
-		k := min(n, int64(len(zeros)))
-		h.Write(zeros[:k])
-		n -= k
-	}
 }
 
 type contextReader struct {
@@ -210,4 +216,10 @@ func (r contextReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	return r.r.Read(p)
+}
+
+// ArchivedPaths returns the source files relative to the instance directory, in
+// archive order.
+func ArchivedPaths() []string {
+	return append([]string(nil), filePaths[:]...)
 }

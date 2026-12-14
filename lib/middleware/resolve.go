@@ -38,12 +38,15 @@ type ResolvedResource struct {
 
 // Resolvers holds resolvers for different resource types.
 type Resolvers struct {
-	Instance        ResourceResolver
-	StandbyTransfer ResourceResolver
-	Volume          ResourceResolver
-	Ingress         ResourceResolver
-	Image           ResourceResolver
-	Builder         ResourceResolver
+	Instance ResourceResolver
+	// InstanceIdentity resolves an instance by ID or name without taking its lock.
+	// Routes that read only the ID use it, so they can cancel a standby export
+	// that holds the lock.
+	InstanceIdentity ResourceResolver
+	Volume           ResourceResolver
+	Ingress          ResourceResolver
+	Image            ResourceResolver
+	Builder          ResourceResolver
 }
 
 // ErrorResponder handles resolver errors by writing HTTP responses.
@@ -73,10 +76,17 @@ func ResolveResource(resolvers Resolvers, errResponder ErrorResponder) func(http
 			switch {
 			case strings.HasPrefix(path, "/instances/"):
 				resolver = resolvers.Instance
-				if route := chi.RouteContext(ctx); resolvers.StandbyTransfer != nil && route != nil {
+				if route := chi.RouteContext(ctx); resolvers.InstanceIdentity != nil && route != nil {
+					// Handlers for these patterns read only the instance ID. GET on
+					// /instances/{id} reads full state, so it keeps the locking resolver.
 					switch route.RoutePattern() {
-					case "/instances/{id}/restore", "/instances/{id}/export":
-						resolver = resolvers.StandbyTransfer
+					case "/instances/{id}/restore", "/instances/{id}/export", "/instances/{id}/fork",
+						"/instances/{id}/snapshots/{snapshotId}/restore":
+						resolver = resolvers.InstanceIdentity
+					case "/instances/{id}":
+						if r.Method == http.MethodDelete {
+							resolver = resolvers.InstanceIdentity
+						}
 					}
 				}
 				resourceType = "instance"
