@@ -71,9 +71,21 @@ type Sources []sourceFile
 // result. Open must run where the source directory cannot be swapped, such as
 // under the snapshot source alias reader lock.
 func Open(dir string) (Sources, error) {
+	return OpenWithMemory(dir, nil)
+}
+
+// OpenWithMemory is Open, but archives memory as the snapshot's memory file when
+// it is non-nil. Sources takes ownership of memory and closes it.
+func OpenWithMemory(dir string, memory *os.File) (Sources, error) {
 	s := make(Sources, 0, len(filePaths))
 	for _, name := range filePaths {
-		file, err := inspectFile(dir, name)
+		var file sourceFile
+		var err error
+		if name == MemoryPath && memory != nil {
+			file, err = inspectOpenFile(memory, name)
+		} else {
+			file, err = inspectFile(dir, name)
+		}
 		if err != nil {
 			s.Close()
 			return nil, fmt.Errorf("inspect %s: %w", name, err)
@@ -161,6 +173,10 @@ func inspectFile(dir, name string) (sourceFile, error) {
 	if err != nil {
 		return sourceFile{}, err
 	}
+	return inspectOpenFile(f, name)
+}
+
+func inspectOpenFile(f *os.File, name string) (sourceFile, error) {
 	info, err := f.Stat()
 	if err != nil {
 		f.Close()

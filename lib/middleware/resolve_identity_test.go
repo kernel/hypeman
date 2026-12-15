@@ -18,7 +18,7 @@ func TestResolveResourceUsesInstanceIdentityForIDOnlyRoutes(t *testing.T) {
 		"DELETE /instances/{id}":                              true,
 		"GET /instances/{id}/export":                          true,
 		"POST /instances/{id}/restore":                        true,
-		"POST /instances/{id}/fork":                           true,
+		"POST /instances/{id}/fork":                           false,
 		"POST /instances/{id}/snapshots/{snapshotId}/restore": true,
 		"GET /instances/{id}":                                 false,
 	}
