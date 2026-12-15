@@ -2,6 +2,7 @@ package instances
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -25,9 +26,10 @@ func canonicalStandbyOrigins(sources []string) []string {
 	return origins
 }
 
-func newStandbyPullClient() *http.Client {
+func newStandbyPullClient(tlsConfig *tls.Config) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	transport.TLSClientConfig = tlsConfig
 	return &http.Client{
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

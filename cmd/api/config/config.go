@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -177,6 +178,18 @@ type BuildersConfig struct {
 	IdleTTLDuration   time.Duration `koanf:"-"`        // parsed by Validate
 }
 
+// StandbyTransferConfig configures host-to-host standby transfers. Hypeman serves
+// GET /instances/{id}/export only on ListenAddress, with TLS terminated in
+// hypeman, and requires each client to present a certificate issued by CAFile.
+// The same certificate authenticates this host when it pulls an import, so it
+// needs both server and client authentication extended key usages.
+type StandbyTransferConfig struct {
+	ListenAddress string `koanf:"listen_address"`
+	CertFile      string `koanf:"cert_file"`
+	KeyFile       string `koanf:"key_file"`
+	CAFile        string `koanf:"ca_file"`
+}
+
 // InstancesConfig holds instance-manager internal settings.
 type InstancesConfig struct {
 	StandbyImportSources          []string `koanf:"standby_import_sources"`
@@ -323,6 +336,7 @@ type Config struct {
 	Build            BuildConfig            `koanf:"build"`
 	Builders         BuildersConfig         `koanf:"builders"`
 	Instances        InstancesConfig        `koanf:"instances"`
+	StandbyTransfer  StandbyTransferConfig  `koanf:"standby_transfer"`
 	AutoStandby      AutoStandbyConfig      `koanf:"auto_standby"`
 	Registry         RegistryConfig         `koanf:"registry"`
 	Limits           LimitsConfig           `koanf:"limits"`
@@ -800,6 +814,17 @@ func (c *Config) Validate() error {
 	for i, source := range c.Instances.StandbyImportSources {
 		if _, err := standbyarchive.CanonicalOrigin(source); err != nil {
 			return fmt.Errorf("instances.standby_import_sources[%d]: %w", i, err)
+		}
+	}
+	transfer := c.StandbyTransfer
+	if transfer.ListenAddress != "" || len(c.Instances.StandbyImportSources) > 0 {
+		if transfer.CertFile == "" || transfer.KeyFile == "" || transfer.CAFile == "" {
+			return fmt.Errorf("standby_transfer.cert_file, key_file and ca_file are required to serve standby exports or import from peers")
+		}
+	}
+	if transfer.ListenAddress != "" {
+		if _, _, err := net.SplitHostPort(transfer.ListenAddress); err != nil {
+			return fmt.Errorf("standby_transfer.listen_address: %w", err)
 		}
 	}
 	if c.Instances.LifecycleEventBufferSize <= 0 {

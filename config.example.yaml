@@ -222,8 +222,20 @@ data_dir: /var/lib/hypeman
 #   push_timeout: 30m
 #   max_overlay_size: 100GB
 
-# Standby imports are disabled until trusted HTTPS source origins are configured.
-# Only add peers trusted to supply VM snapshots, including memory and disks.
+# Standby transfers between hosts. Exports are served only on listen_address, with
+# TLS terminated by hypeman, and every client must present a certificate issued by
+# ca_file. Bind it to a private address. The same certificate authenticates this
+# host when it imports, so issue it with both serverAuth and clientAuth usages.
+# Certificate and key changes are picked up without a restart.
+# standby_transfer:
+#   listen_address: "10.0.0.5:4974"
+#   cert_file: /etc/hypeman/transfer/host.crt
+#   key_file: /etc/hypeman/transfer/host.key
+#   ca_file: /etc/hypeman/transfer/peers-ca.pem
+
+# Standby imports are disabled until trusted source origins are configured. Point
+# them at peers' standby transfer listeners. Only add peers trusted to supply VM
+# snapshots, including memory and disks. Requires the standby_transfer credentials.
 # instances:
-#   standby_import_sources: ["https://peer.example.com:4973"]
+#   standby_import_sources: ["https://peer.example.com:4974"]
 #   standby_import_allow_cpu_mismatch: false

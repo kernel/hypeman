@@ -20,25 +20,38 @@ import (
 type standbyExportAuditKey struct{}
 
 type standbyExportAudit struct {
-	logger   *slog.Logger
-	peerAddr string
+	logger     *slog.Logger
+	peerAddr   string
+	clientCert string
 }
 
-// StandbyExportAuditContext captures the socket peer before RealIP rewrites the
-// address. The access logger keeps audit records out of guest instance logs.
-func StandbyExportAuditContext(log *slog.Logger) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodGet && chi.RouteContext(r.Context()).RoutePattern() == "/instances/{id}/export" {
-				ctx := context.WithValue(r.Context(), standbyExportAuditKey{}, standbyExportAudit{log, r.RemoteAddr})
-				r = r.WithContext(ctx)
-			}
-			next.ServeHTTP(w, r)
-		})
+// StandbyTransferHandler serves GET /instances/{id}/export on the standby transfer
+// listener, where TLS terminates in hypeman and the client certificate has been
+// verified. It records one audit line per export on log, the access logger, so
+// audit records stay out of guest instance logs.
+func (s *ApiService) StandbyTransferHandler(log *slog.Logger) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		audit := standbyExportAudit{logger: log, peerAddr: r.RemoteAddr}
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			audit.clientCert = r.TLS.PeerCertificates[0].Subject.String()
+		}
+		ctx := context.WithValue(r.Context(), standbyExportAuditKey{}, audit)
+		resp, err := s.ExportInstance(ctx, oapi.ExportInstanceRequestObject{Id: chi.URLParam(r, "id")})
+		if err == nil {
+			err = resp.VisitExportInstanceResponse(w)
+		}
+		if err != nil {
+			logger.FromContext(ctx).ErrorContext(ctx, "standby export response failed", "error", err)
+		}
 	}
 }
 
+// ExportInstance answers 404 on the main API listener. Exports are served only by
+// StandbyTransferHandler, which requires a peer client certificate.
 func (s *ApiService) ExportInstance(ctx context.Context, req oapi.ExportInstanceRequestObject) (oapi.ExportInstanceResponseObject, error) {
+	if _, ok := ctx.Value(standbyExportAuditKey{}).(standbyExportAudit); !ok {
+		return oapi.ExportInstance404JSONResponse{Code: "not_found", Message: "standby export is served only on the standby transfer listener"}, nil
+	}
 	id := req.Id
 	if instance := mw.GetResolvedInstance[instances.Instance](ctx); instance != nil {
 		id = instance.Id
@@ -57,13 +70,12 @@ func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter
 	start := time.Now()
 	body := &exportBodyWriter{Writer: w}
 	outcome := "failed"
-	if audit, ok := r.ctx.Value(standbyExportAuditKey{}).(standbyExportAudit); ok {
-		defer func() {
-			audit.logger.InfoContext(r.ctx, "standby export audit",
-				"token_subject", mw.GetUserIDFromContext(r.ctx), "peer_addr", audit.peerAddr,
-				"instance_id", r.id, "bytes", body.bytes, "duration_ms", time.Since(start).Milliseconds(), "outcome", outcome)
-		}()
-	}
+	audit := r.ctx.Value(standbyExportAuditKey{}).(standbyExportAudit)
+	defer func() {
+		audit.logger.InfoContext(r.ctx, "standby export audit",
+			"token_subject", mw.GetUserIDFromContext(r.ctx), "client_cert", audit.clientCert, "peer_addr", audit.peerAddr,
+			"instance_id", r.id, "bytes", body.bytes, "duration_ms", time.Since(start).Milliseconds(), "outcome", outcome)
+	}()
 	err := r.manager.ExportStandby(r.ctx, r.id, func(ctx context.Context, write instances.StandbyStream) error {
 		controller := http.NewResponseController(w)
 		var stop func() bool

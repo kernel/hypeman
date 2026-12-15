@@ -3,6 +3,9 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -12,7 +15,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	chimw "github.com/go-chi/chi/v5/middleware"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/kernel/hypeman/lib/instances"
 	"github.com/kernel/hypeman/lib/jwtauth"
@@ -49,12 +51,10 @@ func TestStandbyExportCancellationUnblocksResponse(t *testing.T) {
 	defer cancel()
 	service := &ApiService{InstanceManager: blockedStandbyExporter{ctx: ctx}}
 	done := make(chan struct{})
+	handler := service.StandbyTransferHandler(slog.New(slog.DiscardHandler))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(done)
-		resp, _ := service.ExportInstance(r.Context(), oapi.ExportInstanceRequestObject{Id: "test"})
-		if err := resp.VisitExportInstanceResponse(w); err != nil {
-			t.Errorf("export response: %v", err)
-		}
+		handler(w, r)
 	}))
 	defer server.Close()
 	client := server.Client()
@@ -90,12 +90,8 @@ func TestStandbyExportRequiresExplicitScopeAndAudits(t *testing.T) {
 	var logs bytes.Buffer
 	service := &ApiService{InstanceManager: completeStandbyExporter{}}
 	router := chi.NewRouter()
-	router.With(StandbyExportAuditContext(slog.New(slog.NewJSONHandler(&logs, nil))), chimw.RealIP,
-		mw.JwtAuth(verifier, nil), scopes.Middleware()).Get("/instances/{id}/export", func(w http.ResponseWriter, r *http.Request) {
-		response, err := service.ExportInstance(r.Context(), oapi.ExportInstanceRequestObject{Id: chi.URLParam(r, "id")})
-		require.NoError(t, err)
-		require.NoError(t, response.VisitExportInstanceResponse(w))
-	})
+	router.With(mw.JwtAuth(verifier, nil), scopes.RequireScope(scopes.InstanceExport)).
+		Get("/instances/{id}/export", service.StandbyTransferHandler(slog.New(slog.NewJSONHandler(&logs, nil))))
 
 	for _, tc := range []struct {
 		name        string
@@ -117,7 +113,7 @@ func TestStandbyExportRequiresExplicitScopeAndAudits(t *testing.T) {
 			require.NoError(t, err)
 			req := httptest.NewRequest(http.MethodGet, "/instances/test/export", nil)
 			req.RemoteAddr = "192.0.2.1:1234"
-			req.Header.Set("X-Forwarded-For", "192.0.2.2")
+			req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: "target-host"}}}}
 			req.Header.Set("Authorization", "Bearer "+token)
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, req)
@@ -130,10 +126,19 @@ func TestStandbyExportRequiresExplicitScopeAndAudits(t *testing.T) {
 			require.NoError(t, json.Unmarshal(logs.Bytes(), &record))
 			require.Equal(t, "192.0.2.1:1234", record["peer_addr"])
 			require.Equal(t, "destination-peer", record["token_subject"])
+			require.Equal(t, "CN=target-host", record["client_cert"])
 			require.Equal(t, "test", record["instance_id"])
 			require.Equal(t, float64(len("archive")), record["bytes"])
 			require.Equal(t, "completed", record["outcome"])
 			require.NotContains(t, logs.String(), token)
 		})
 	}
+}
+
+// The generated route still exists on the main API listener, which answers 404.
+func TestStandbyExportNotServedOnMainAPI(t *testing.T) {
+	service := &ApiService{InstanceManager: completeStandbyExporter{}}
+	resp, err := service.ExportInstance(context.Background(), oapi.ExportInstanceRequestObject{Id: "test"})
+	require.NoError(t, err)
+	require.IsType(t, oapi.ExportInstance404JSONResponse{}, resp)
 }

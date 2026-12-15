@@ -900,7 +900,7 @@ components:
           maxLength: 128
         source_url:
           type: string
-          description: Trusted peer's HTTPS /instances/{id}/export URL
+          description: HTTPS export URL on a trusted peer's standby transfer listener
         source_bearer_token:
           type: string
           minLength: 1
@@ -3158,7 +3158,7 @@ paths:
   /instances/{id}/export:
     get:
       summary: Export a Firecracker standby instance
-      description: Requires the explicit instance:export permission. Returns a zstd-compressed sparse tar with manifest.json first, then the instance files, then checksums.json with each file's SHA-256. Waking the source cancels the stream. A completed export has X-Hypeman-Export-Status complete as a response trailer; other endings have no complete trailer.
+      description: Served only on the standby transfer listener (standby_transfer.listen_address), where hypeman terminates TLS and requires a client certificate issued by the peer CA; the main API answers 404. Requires the explicit instance:export permission. Returns a zstd-compressed sparse tar with manifest.json first, then the instance files, then checksums.json with each file's SHA-256. Waking the source cancels the stream. A completed export has X-Hypeman-Export-Status complete as a response trailer; other endings have no complete trailer.
       tags: [instances]
       operationId: exportInstance
       security:
@@ -3184,7 +3184,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         404:
-          description: Instance not found
+          description: Instance not found, or requested on the main API listener
           content:
             application/json:
               schema:
