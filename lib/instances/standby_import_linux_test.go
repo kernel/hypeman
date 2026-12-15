@@ -290,39 +290,32 @@ func TestStandbyImportStreamErrors(t *testing.T) {
 	}
 }
 
-type shutdownResult struct {
+type shutdownRecorder struct {
 	lifecycleNoopHypervisor
-	err    error
 	called *bool
 }
 
-func (h shutdownResult) Shutdown(context.Context) error {
+func (h shutdownRecorder) Shutdown(context.Context) error {
 	*h.called = true
-	return h.err
+	return nil
 }
 
-// A failed restore shuts the VMM down when it can. Otherwise (Firecracker) the
-// process is killed and its runtime sockets are dropped.
+// A failed Firecracker restore is killed and its runtime sockets dropped; other
+// hypervisors keep the graceful shutdown request.
 func TestStopFailedRestore(t *testing.T) {
 	m := &manager{paths: paths.New(t.TempDir())}
-	for _, tc := range []struct {
-		name    string
-		err     error
-		dropped bool
-	}{
-		{"graceful shutdown", nil, false},
-		{"no shutdown API", hypervisor.ErrNotSupported, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, hv := range []hypervisor.Type{hypervisor.TypeFirecracker, hypervisor.TypeCloudHypervisor} {
+		t.Run(string(hv), func(t *testing.T) {
 			dir := t.TempDir()
-			stored := &StoredMetadata{Id: "abc", HypervisorType: hypervisor.TypeFirecracker,
-				SocketPath: filepath.Join(dir, "fc.sock"), VsockSocket: filepath.Join(dir, "vsock.sock")}
+			stored := &StoredMetadata{Id: "abc", HypervisorType: hv,
+				SocketPath: filepath.Join(dir, "api.sock"), VsockSocket: filepath.Join(dir, "vsock.sock")}
 			writeStandbyTestFile(t, stored.VsockSocket, nil)
 			called := false
-			require.NoError(t, m.stopFailedRestore(context.Background(), shutdownResult{err: tc.err, called: &called}, stored))
-			require.True(t, called)
+			require.NoError(t, m.stopFailedRestore(context.Background(), shutdownRecorder{called: &called}, stored))
+			firecracker := hv == hypervisor.TypeFirecracker
+			require.Equal(t, !firecracker, called)
 			_, err := os.Stat(stored.VsockSocket)
-			require.Equal(t, tc.dropped, os.IsNotExist(err))
+			require.Equal(t, firecracker, os.IsNotExist(err))
 		})
 	}
 }

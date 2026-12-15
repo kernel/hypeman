@@ -649,12 +649,12 @@ func netmaskToPrefix(mask string) (int, error) {
 	return ones, nil
 }
 
-// stopFailedRestore stops a VMM whose restore failed after it started. It asks the
-// VMM to shut down first, which lets a vz-shim release its guest network. A VMM
-// without a shutdown API, such as Firecracker, is killed instead and its runtime
-// state dropped as stop does.
+// stopFailedRestore stops a VMM whose restore failed after it started. Firecracker
+// has no shutdown API, so its process is killed and its runtime state dropped as
+// stop does. Other hypervisors keep the graceful shutdown request.
 func (m *manager) stopFailedRestore(ctx context.Context, hv hypervisor.Hypervisor, stored *StoredMetadata) error {
-	if err := hv.Shutdown(ctx); err == nil {
+	if stored.HypervisorType != hypervisor.TypeFirecracker {
+		_ = hv.Shutdown(ctx)
 		return nil
 	}
 	if err := m.killHypervisor(context.WithoutCancel(ctx), &Instance{StoredMetadata: *stored}); err != nil {
