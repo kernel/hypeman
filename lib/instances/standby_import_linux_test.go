@@ -290,34 +290,16 @@ func TestStandbyImportStreamErrors(t *testing.T) {
 	}
 }
 
-type shutdownRecorder struct {
-	lifecycleNoopHypervisor
-	called *bool
-}
-
-func (h shutdownRecorder) Shutdown(context.Context) error {
-	*h.called = true
-	return hypervisor.ErrNotSupported
-}
-
-// A failed first wake of an import kills the VMM, networked or not, because
-// Firecracker cannot shut one down.
-func TestStopFailedRestoreKillsImportedVMM(t *testing.T) {
+// A failed restore drops the VMM's runtime sockets even when no process is left.
+func TestStopFailedRestoreDropsRuntimeState(t *testing.T) {
 	m := &manager{paths: paths.New(t.TempDir())}
-	for _, tc := range []struct {
-		name     string
-		importID string
-		shutdown bool
-	}{
-		{"import without networking", "move-1", false},
-		{"local instance", "", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			called := false
-			stored := &StoredMetadata{Id: "abc", HypervisorType: hypervisor.TypeFirecracker, ImportID: tc.importID,
-				SocketPath: filepath.Join(t.TempDir(), "fc.sock"), VsockSocket: filepath.Join(t.TempDir(), "vsock.sock")}
-			require.NoError(t, m.stopFailedRestore(context.Background(), shutdownRecorder{called: &called}, stored))
-			require.Equal(t, tc.shutdown, called)
-		})
+	dir := t.TempDir()
+	stored := &StoredMetadata{Id: "abc", HypervisorType: hypervisor.TypeFirecracker,
+		SocketPath: filepath.Join(dir, "fc.sock"), VsockSocket: filepath.Join(dir, "vsock.sock")}
+	for _, name := range []string{stored.VsockSocket, stored.VsockSocket + "_52"} {
+		writeStandbyTestFile(t, name, nil)
 	}
+	require.NoError(t, m.stopFailedRestore(context.Background(), stored))
+	require.NoFileExists(t, stored.VsockSocket)
+	require.NoFileExists(t, stored.VsockSocket+"_52")
 }

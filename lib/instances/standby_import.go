@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/kernel/hypeman/lib/guest"
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/hypervisor/firecracker"
 	"github.com/kernel/hypeman/lib/instances/phasetracking"
@@ -236,31 +235,6 @@ func (m *manager) ensureImportNameAvailable(ctx context.Context, name string) er
 	}
 	if exists {
 		return fmt.Errorf("%w: instance name '%s' already exists", ErrAlreadyExists, name)
-	}
-	return nil
-}
-
-// stopFailedRestore stops a VMM whose restore failed after it started. Firecracker
-// has no VMM shutdown API, so an instance still on its first wake after import
-// (with or without networking) is killed and its runtime state dropped as stop
-// does; other instances keep the existing Shutdown call.
-func (m *manager) stopFailedRestore(ctx context.Context, hv hypervisor.Hypervisor, stored *StoredMetadata) error {
-	if stored.ImportID == "" {
-		_ = hv.Shutdown(ctx)
-		return nil
-	}
-	if err := m.killHypervisor(context.WithoutCancel(ctx), &Instance{StoredMetadata: *stored}); err != nil {
-		return err
-	}
-	if dialer, err := hypervisor.NewVsockDialer(stored.HypervisorType, stored.VsockSocket, stored.VsockCID); err == nil {
-		guest.CloseConn(dialer.Key())
-	}
-	hypervisor.ReleaseVMMState(stored.HypervisorType, stored.SocketPath)
-	_ = os.Remove(stored.VsockSocket)
-	if matches, err := filepath.Glob(stored.VsockSocket + "_*"); err == nil {
-		for _, match := range matches {
-			_ = os.Remove(match)
-		}
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -360,7 +361,7 @@ func (m *manager) restoreInstance(
 		resumeSpanEnd(err)
 		log.ErrorContext(ctx, "failed to resume VM", "instance_id", id, "error", err)
 		// Cleanup on failure
-		if killErr := m.stopFailedRestore(ctx, hv, stored); killErr != nil {
+		if killErr := m.stopFailedRestore(ctx, stored); killErr != nil {
 			return nil, errors.Join(fmt.Errorf("resume vm failed: %w", err), killErr)
 		}
 		releaseNetwork()
@@ -389,7 +390,7 @@ func (m *manager) restoreInstance(
 		if err := reconfigureGuestNetwork(reconfigureCtx, stored, allocatedNet); err != nil {
 			reconfigureSpanEnd(err)
 			log.ErrorContext(ctx, "failed to configure guest network after restore", "instance_id", id, "error", err)
-			if killErr := m.stopFailedRestore(ctx, hv, stored); killErr != nil {
+			if killErr := m.stopFailedRestore(ctx, stored); killErr != nil {
 				return nil, errors.Join(err, killErr)
 			}
 			m.rollbackAdmissionAllocationActive(stored)
@@ -646,4 +647,24 @@ func netmaskToPrefix(mask string) (int, error) {
 		return 0, fmt.Errorf("invalid netmask bits: %q", mask)
 	}
 	return ones, nil
+}
+
+// stopFailedRestore kills a VMM whose restore failed after it started and drops
+// its runtime state as stop does. Firecracker has no VMM shutdown API, so a
+// graceful shutdown would leave its process running.
+func (m *manager) stopFailedRestore(ctx context.Context, stored *StoredMetadata) error {
+	if err := m.killHypervisor(context.WithoutCancel(ctx), &Instance{StoredMetadata: *stored}); err != nil {
+		return err
+	}
+	if dialer, err := hypervisor.NewVsockDialer(stored.HypervisorType, stored.VsockSocket, stored.VsockCID); err == nil {
+		guest.CloseConn(dialer.Key())
+	}
+	hypervisor.ReleaseVMMState(stored.HypervisorType, stored.SocketPath)
+	_ = os.Remove(stored.VsockSocket)
+	if matches, err := filepath.Glob(stored.VsockSocket + "_*"); err == nil {
+		for _, match := range matches {
+			_ = os.Remove(match)
+		}
+	}
+	return nil
 }
