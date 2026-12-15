@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -190,8 +191,11 @@ func TestStandbyExportLeavesCompressionState(t *testing.T) {
 			require.NoError(t, json.NewDecoder(tr).Decode(&manifest))
 			memory := manifest.Files[len(manifest.Files)-1]
 			require.Equal(t, standbyarchive.MemoryPath, memory.Path)
-			require.True(t, memory.Sparse, "the decompressed copy keeps holes")
-			require.Equal(t, int64(standbyarchive.BlockSize), memory.AllocatedBytes)
+			// Only Linux reports holes; other platforms archive every file dense.
+			if runtime.GOOS == "linux" {
+				require.True(t, memory.Sparse, "the decompressed copy keeps holes")
+				require.Equal(t, int64(standbyarchive.BlockSize), memory.AllocatedBytes)
+			}
 		case standbyarchive.MemoryPath:
 			got, err = io.ReadAll(tr)
 			require.NoError(t, err)
