@@ -62,39 +62,16 @@ func TestStandbyExportWakePreemptsTransfer(t *testing.T) {
 	require.ErrorIs(t, <-finished, context.Canceled)
 }
 
-// A wake must not wait behind an export that is queued for the instance lock.
-// The export registers before it waits, so the wake can cancel it while it waits.
-func TestWakeCancelsExportQueuedBehindWriter(t *testing.T) {
+func TestStandbyExportDoesNotQueueBehindMutation(t *testing.T) {
 	m, id := newExportFixture(t)
-	lock := m.getInstanceLock(id)
-	lock.Lock() // a writer holds the instance
-	exported := make(chan error, 1)
-	go func() {
-		exported <- m.ExportStandby(context.Background(), id, func(ctx context.Context, _ StandbyStream) error {
-			return nil
-		})
-	}()
-	require.Eventually(t, func() bool { return m.exportActive(id) }, 3*time.Second, time.Millisecond)
-
-	woke := make(chan struct{})
-	go func() {
-		unlock := m.lockPreemptingExports(id)
-		unlock()
-		close(woke)
-	}()
-	require.Eventually(t, func() bool {
-		m.exportMu.Lock()
-		defer m.exportMu.Unlock()
-		return m.pendingLocks[id] == 1
-	}, 3*time.Second, time.Millisecond)
-
-	lock.Unlock()
-	select {
-	case <-woke:
-	case <-time.After(3 * time.Second):
-		t.Fatal("wake blocked behind an export queued for the lock")
-	}
-	require.ErrorIs(t, <-exported, context.Canceled)
+	finish, err := m.admitInstanceMutation(id, false)
+	require.NoError(t, err)
+	defer finish()
+	err = m.ExportStandby(context.Background(), id, func(context.Context, StandbyStream) error {
+		t.Fatal("export started despite a pending mutation")
+		return nil
+	})
+	require.ErrorIs(t, err, ErrInvalidState)
 }
 
 // Ordinary writes cannot wake the instance, so they fail with 409 instead of
@@ -103,9 +80,11 @@ func TestWritesFailFastDuringExport(t *testing.T) {
 	m, id := newExportFixture(t)
 	streaming := make(chan struct{})
 	release := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	finished := make(chan error, 1)
 	go func() {
-		finished <- m.ExportStandby(context.Background(), id, func(ctx context.Context, _ StandbyStream) error {
+		finished <- m.ExportStandby(ctx, id, func(ctx context.Context, _ StandbyStream) error {
 			close(streaming)
 			select {
 			case <-release:
@@ -115,13 +94,22 @@ func TestWritesFailFastDuringExport(t *testing.T) {
 			}
 		})
 	}()
-	<-streaming
+	select {
+	case <-streaming:
+	case err := <-finished:
+		t.Fatalf("export did not start: %v", err)
+	}
 
-	ctx := context.Background()
 	writes := map[string]func() error{
-		"update":   func() error { _, err := m.UpdateInstance(ctx, id, UpdateInstanceRequest{}); return err },
-		"stop":     func() error { _, err := m.StopInstance(ctx, id, StopInstanceRequest{}); return err },
-		"snapshot": func() error { _, err := m.CreateSnapshot(ctx, id, CreateSnapshotRequest{}); return err },
+		"update":               func() error { _, err := m.UpdateInstance(ctx, id, UpdateInstanceRequest{}); return err },
+		"stop":                 func() error { _, err := m.StopInstance(ctx, id, StopInstanceRequest{}); return err },
+		"snapshot":             func() error { _, err := m.CreateSnapshot(ctx, id, CreateSnapshotRequest{}); return err },
+		"start":                func() error { _, err := m.StartInstance(ctx, id, StartInstanceRequest{}); return err },
+		"standby":              func() error { _, err := m.StandbyInstance(ctx, id, StandbyInstanceRequest{}); return err },
+		"fork":                 func() error { _, err := m.ForkInstance(ctx, id, ForkInstanceRequest{}); return err },
+		"restart":              func() error { _, err := m.RestartInstance(ctx, id); return err },
+		"schedule":             func() error { return m.DeleteSnapshotSchedule(ctx, id) },
+		"auto-standby runtime": func() error { return m.SetAutoStandbyRuntime(ctx, id, nil) },
 	}
 	for name, write := range writes {
 		done := make(chan error, 1)
@@ -132,6 +120,25 @@ func TestWritesFailFastDuringExport(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatalf("%s waited behind the export", name)
 		}
+	}
+	reads := make(chan error, 1)
+	go func() {
+		if _, err := m.GetAutoStandbyRuntime(ctx, id); err != nil {
+			reads <- err
+			return
+		}
+		if _, err := m.GetInstance(ctx, id); err != nil {
+			reads <- err
+			return
+		}
+		_, err := m.ListInstances(ctx, nil)
+		reads <- err
+	}()
+	select {
+	case err := <-reads:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("instance reads waited behind the export")
 	}
 	close(release)
 	require.NoError(t, <-finished, "writes must not cancel the export")

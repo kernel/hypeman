@@ -16,11 +16,15 @@ import (
 
 type StandbyStream func(w io.Writer, begin func() error) error
 
-// ExportStandby prepares the snapshot under the exclusive instance lock, then
-// streams it under the shared lock. The export registers before it waits for the
-// lock, so a wake that arrives while it waits can cancel it.
+// ExportStandby holds a shared lock so readers can continue through preparation
+// and streaming. The export gate excludes mutations, including forks that use
+// a shared lock. The snapshot preparer serializes with background compression.
 func (m *manager) ExportStandby(ctx context.Context, id string, stream func(context.Context, StandbyStream) error) error {
 	lock := m.getInstanceLock(id)
+	if !lock.TryRLock() {
+		return fmt.Errorf("%w: instance has an operation in progress", ErrInvalidState)
+	}
+	defer lock.RUnlock()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	if err := m.registerExport(id, cancel); err != nil {
@@ -32,25 +36,13 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 		m.exportMu.Unlock()
 	}()
 
-	// Making the memory raw rewrites metadata and snapshot files, so it runs under
-	// the exclusive lock.
-	lock.Lock()
 	inst, err := m.exportableInstance(ctx, id)
-	if err == nil {
-		err = ctx.Err()
-	}
-	if err == nil {
-		err = m.ensureSnapshotMemoryReady(ctx, m.paths.InstanceSnapshotLatest(id), m.snapshotJobKeyForInstance(id), inst.HypervisorType)
-	}
-	lock.Unlock()
 	if err != nil {
 		return err
 	}
-
-	// A writer can take the lock between the two holds. The instance is validated
-	// again here, so the manifest describes the state that is streamed.
-	lock.RLock()
-	defer lock.RUnlock()
+	if err := m.ensureSnapshotMemoryReady(ctx, m.paths.InstanceSnapshotLatest(id), m.snapshotJobKeyForInstance(id), inst.HypervisorType); err != nil {
+		return err
+	}
 	// Fork restore can rename this directory and symlink it to a fork. Open the
 	// archived files under the alias reader lock, then stream from the descriptors.
 	unlockAlias := hypervisor.LockSnapshotSourceAliasReaders()
@@ -60,7 +52,7 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 		return err
 	}
 	defer sources.Close()
-	manifest, err := m.standbyExportManifest(ctx, id)
+	manifest, err := m.standbyExportManifest(inst)
 	if err != nil {
 		return err
 	}
@@ -70,12 +62,11 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 }
 
 // registerExport records cancel as the active export for id. It refuses when
-// another export is active or a write is waiting for the lock, so exports never
-// queue behind one another or delay a wake or write.
+// another export or mutation is active or queued.
 func (m *manager) registerExport(id string, cancel context.CancelFunc) error {
 	m.exportMu.Lock()
 	defer m.exportMu.Unlock()
-	if m.pendingLocks[id] != 0 || m.activeExports[id] != nil {
+	if m.instanceMutations[id] != 0 || m.activeExports[id] != nil {
 		return fmt.Errorf("%w: instance has an operation in progress", ErrInvalidState)
 	}
 	if m.activeExports == nil {
@@ -85,20 +76,8 @@ func (m *manager) registerExport(id string, cancel context.CancelFunc) error {
 	return nil
 }
 
-// exportActive reports whether a standby export is registered for id.
-func (m *manager) exportActive(id string) bool {
-	m.exportMu.Lock()
-	defer m.exportMu.Unlock()
-	return m.activeExports[id] != nil
-}
-
-// standbyExportManifest builds the archive manifest for an instance that has
-// already been prepared. The caller must hold the shared instance lock.
-func (m *manager) standbyExportManifest(ctx context.Context, id string) (standbyarchive.Manifest, error) {
-	inst, err := m.exportableInstance(ctx, id)
-	if err != nil {
-		return standbyarchive.Manifest{}, err
-	}
+func (m *manager) standbyExportManifest(inst Instance) (standbyarchive.Manifest, error) {
+	id := inst.Id
 	jailed, err := firecracker.SnapshotUsesJailer(m.paths.InstanceDir(id))
 	if err != nil {
 		return standbyarchive.Manifest{}, err
@@ -149,29 +128,59 @@ func (m *manager) lockUnlessExporting(id string) (func(), error) {
 }
 
 func (m *manager) lockAroundExports(id string, preempt bool) (func(), error) {
+	finish, err := m.admitInstanceMutation(id, preempt)
+	if err != nil {
+		return nil, err
+	}
+	lock := m.getInstanceLock(id)
+	lock.Lock()
+	return func() {
+		lock.Unlock()
+		finish()
+	}, nil
+}
+
+// tryLockUnlessExporting lets a background pass skip busy instances rather than
+// queue an exclusive lock and block later readers.
+func (m *manager) tryLockUnlessExporting(id string) (func(), bool) {
+	finish, err := m.admitInstanceMutation(id, false)
+	if err != nil {
+		return nil, false
+	}
+	lock := m.getInstanceLock(id)
+	if !lock.TryLock() {
+		finish()
+		return nil, false
+	}
+	return func() {
+		lock.Unlock()
+		finish()
+	}, true
+}
+
+// admitInstanceMutation excludes exports until the entire mutation is done,
+// including the time spent waiting for an instance lock.
+func (m *manager) admitInstanceMutation(id string, preempt bool) (func(), error) {
 	m.exportMu.Lock()
+	defer m.exportMu.Unlock()
 	if cancel := m.activeExports[id]; cancel != nil {
 		if !preempt {
-			m.exportMu.Unlock()
 			return nil, fmt.Errorf("%w: instance has an active standby export", ErrInvalidState)
 		}
 		cancel()
 	}
-	if m.pendingLocks == nil {
-		m.pendingLocks = make(map[string]int)
+	if m.instanceMutations == nil {
+		m.instanceMutations = make(map[string]int)
 	}
-	m.pendingLocks[id]++
-	m.exportMu.Unlock()
-
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	m.exportMu.Lock()
-	m.pendingLocks[id]--
-	if m.pendingLocks[id] == 0 {
-		delete(m.pendingLocks, id)
-	}
-	m.exportMu.Unlock()
-	return lock.Unlock, nil
+	m.instanceMutations[id]++
+	return func() {
+		m.exportMu.Lock()
+		defer m.exportMu.Unlock()
+		m.instanceMutations[id]--
+		if m.instanceMutations[id] == 0 {
+			delete(m.instanceMutations, id)
+		}
+	}, nil
 }
 
 // ResolveInstanceIdentity resolves only identity, so a wake or export never waits

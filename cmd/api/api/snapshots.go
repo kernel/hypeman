@@ -289,6 +289,8 @@ func (s *ApiService) SetInstanceSnapshotSchedule(ctx context.Context, request oa
 			return oapi.SetInstanceSnapshotSchedule400JSONResponse{Code: "invalid_request", Message: err.Error()}, nil
 		case errors.Is(err, instances.ErrNotFound):
 			return oapi.SetInstanceSnapshotSchedule404JSONResponse{Code: "not_found", Message: "instance not found"}, nil
+		case errors.Is(err, instances.ErrInvalidState):
+			return oapi.SetInstanceSnapshotSchedule409JSONResponse{Code: "invalid_state", Message: err.Error()}, nil
 		default:
 			log.ErrorContext(ctx, "failed to set snapshot schedule", "error", err)
 			return oapi.SetInstanceSnapshotSchedule500JSONResponse{Code: "internal_error", Message: "failed to set snapshot schedule"}, nil
@@ -318,6 +320,8 @@ func (s *ApiService) DeleteInstanceSnapshotSchedule(ctx context.Context, request
 			return oapi.DeleteInstanceSnapshotSchedule404JSONResponse{Code: "not_found", Message: "snapshot schedule not found"}, nil
 		case errors.Is(err, instances.ErrNotFound):
 			return oapi.DeleteInstanceSnapshotSchedule404JSONResponse{Code: "not_found", Message: "instance not found"}, nil
+		case errors.Is(err, instances.ErrInvalidState):
+			return oapi.DeleteInstanceSnapshotSchedule409JSONResponse{Code: "invalid_state", Message: err.Error()}, nil
 		default:
 			log.ErrorContext(ctx, "failed to delete snapshot schedule", "error", err)
 			return oapi.DeleteInstanceSnapshotSchedule500JSONResponse{Code: "internal_error", Message: "failed to delete snapshot schedule"}, nil

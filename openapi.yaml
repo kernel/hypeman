@@ -3375,6 +3375,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        409:
+          description: The instance has an active standby export
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         500:
           description: Internal server error
           content:
@@ -3398,6 +3404,12 @@ paths:
           description: Snapshot schedule deleted
         404:
           description: Snapshot schedule not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        409:
+          description: The instance has an active standby export
           content:
             application/json:
               schema:

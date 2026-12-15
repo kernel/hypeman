@@ -9,8 +9,8 @@ import (
 // GetAutoStandbyRuntime returns the persisted auto-standby runtime metadata for an instance.
 func (m *manager) GetAutoStandbyRuntime(_ context.Context, id string) (*autostandby.Runtime, error) {
 	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	lock.RLock()
+	defer lock.RUnlock()
 
 	meta, err := m.loadMetadata(id)
 	if err != nil {
@@ -21,9 +21,11 @@ func (m *manager) GetAutoStandbyRuntime(_ context.Context, id string) (*autostan
 
 // SetAutoStandbyRuntime persists auto-standby runtime metadata for an instance.
 func (m *manager) SetAutoStandbyRuntime(_ context.Context, id string, runtime *autostandby.Runtime) error {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	meta, err := m.loadMetadata(id)
 	if err != nil {

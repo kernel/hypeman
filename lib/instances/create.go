@@ -183,6 +183,11 @@ func (m *manager) createInstance(
 	log.DebugContext(ctx, "generated instance ID", "instance_id", id)
 
 	// Keep the reaper from deleting metadata while creation is still in flight.
+	finish, err := m.admitInstanceMutation(id, false)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	instanceLock, ownsInstanceLock := m.loadOrStoreInstanceLock(id)
 	removeInstanceLockOnFailure := ownsInstanceLock
 	instanceLock.Lock()

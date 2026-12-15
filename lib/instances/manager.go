@@ -172,7 +172,7 @@ type manager struct {
 	instanceLocks             sync.Map          // map[string]*sync.RWMutex - per-instance locks
 	exportMu                  sync.Mutex
 	activeExports             map[string]context.CancelFunc
-	pendingLocks              map[string]int
+	instanceMutations         map[string]int
 	forkMetadataMu            sync.Mutex
 	macOSBootMu               sync.Mutex // Serialize admission for preserved Mac identities.
 	macOSGuestSubnet          netip.Prefix
@@ -390,7 +390,8 @@ func (m *manager) supportsConcurrentForkPrepare(hvType hypervisor.Type) bool {
 	return caps.SupportsConcurrentForkPrepare
 }
 
-// getInstanceLock returns or creates a lock for a specific instance
+// getInstanceLock returns the per-instance mutex. Writers must use the export
+// gate before taking it; see lockUnlessExporting and lockPreemptingExports.
 func (m *manager) getInstanceLock(id string) *sync.RWMutex {
 	lock, _ := m.loadOrStoreInstanceLock(id)
 	return lock
@@ -404,9 +405,11 @@ func (m *manager) loadOrStoreInstanceLock(id string) (*sync.RWMutex, bool) {
 // maybePersistExitInfo persists exit info to metadata under the instance write lock.
 // Called from read paths when in-memory exit info was parsed but not yet persisted.
 func (m *manager) maybePersistExitInfo(ctx context.Context, id string) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	m.persistExitInfo(ctx, id)
 }
 
@@ -416,9 +419,11 @@ func (m *manager) maybePersistBootMarkers(ctx context.Context, id string) {
 		traceWithInstanceID(id),
 	)
 	defer span.End()
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	m.persistBootMarkers(ctx, id)
 }
 
@@ -510,6 +515,11 @@ func (m *manager) DeleteSnapshot(ctx context.Context, snapshotID string) error {
 
 // ForkInstance creates a forked copy of an instance.
 func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceRequest) (*Instance, error) {
+	finish, err := m.admitInstanceMutation(id, false)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	lock := m.getInstanceLock(id)
 	useReadLock := false
 	var sourceState State
@@ -527,7 +537,6 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 	var forked *Instance
 	var targetState State
 	var targetRestoreNeedsSourceLock bool
-	var err error
 	if useReadLock {
 		// State may have changed after the first probe. Re-load while holding
 		// the lock used by forkInstance, and only proceed under RLock if the
@@ -599,9 +608,11 @@ func (m *manager) ForkSnapshot(ctx context.Context, snapshotID string, req ForkS
 
 // StandbyInstance puts an instance in standby (pause, snapshot, delete VMM)
 func (m *manager) StandbyInstance(ctx context.Context, id string, req StandbyInstanceRequest) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if !standbyRequestHasOptions(req) {
 		current, err := m.currentInstanceWithoutHydration(ctx, id)
 		if err != nil {
@@ -720,9 +731,11 @@ func (m *manager) StopInstance(ctx context.Context, id string, req StopInstanceR
 
 // StartInstance starts a stopped instance with optional command overrides
 func (m *manager) StartInstance(ctx context.Context, id string, req StartInstanceRequest) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := m.clearRestartStatusLocked(ctx, id); err != nil {
 		return nil, err
 	}
