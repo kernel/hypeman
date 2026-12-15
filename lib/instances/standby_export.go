@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"time"
@@ -18,7 +19,7 @@ type StandbyStream func(w io.Writer, begin func() error) error
 
 // ExportStandby holds a shared lock so readers can continue through preparation
 // and streaming. The export gate excludes mutations, including forks that use
-// a shared lock. The snapshot preparer serializes with background compression.
+// a shared lock. Export leaves the snapshot's compression state as it found it.
 func (m *manager) ExportStandby(ctx context.Context, id string, stream func(context.Context, StandbyStream) error) error {
 	lock := m.getInstanceLock(id)
 	if !lock.TryRLock() {
@@ -40,13 +41,14 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 	if err != nil {
 		return err
 	}
-	if err := m.ensureSnapshotMemoryReady(ctx, m.paths.InstanceSnapshotLatest(id), m.snapshotJobKeyForInstance(id), inst.HypervisorType); err != nil {
+	memory, err := m.openExportMemory(ctx, id)
+	if err != nil {
 		return err
 	}
 	// Fork restore can rename this directory and symlink it to a fork. Open the
 	// archived files under the alias reader lock, then stream from the descriptors.
 	unlockAlias := hypervisor.LockSnapshotSourceAliasReaders()
-	sources, err := standbyarchive.Open(m.paths.InstanceDir(id))
+	sources, err := standbyarchive.OpenWithMemory(m.paths.InstanceDir(id), memory)
 	unlockAlias()
 	if err != nil {
 		return err
@@ -59,6 +61,42 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 	return stream(ctx, func(w io.Writer, begin func() error) error {
 		return standbyarchive.Write(ctx, w, sources, manifest, begin)
 	})
+}
+
+// openExportMemory returns the snapshot's raw memory without changing the source.
+// It leaves a pending or running compression job alone: the job unlinks the raw
+// file only after the compressed file is in place, and an open descriptor keeps
+// the raw contents readable. A compressed snapshot is decompressed to a staging
+// file that is unlinked once open, so the copy disappears when the export ends.
+func (m *manager) openExportMemory(ctx context.Context, id string) (*os.File, error) {
+	snapshotDir := m.paths.InstanceSnapshotLatest(id)
+	memory, err := os.Open(filepath.Join(snapshotDir, "memory"))
+	if !errors.Is(err, os.ErrNotExist) {
+		return memory, err
+	}
+	compressed, algorithm, ok := findCompressedSnapshotMemoryFile(snapshotDir)
+	if !ok {
+		return nil, fmt.Errorf("standby snapshot memory not found")
+	}
+	staging := m.exportStagingDir()
+	if err := os.MkdirAll(staging, 0700); err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp(staging, id+"-*")
+	if err != nil {
+		return nil, err
+	}
+	path := tmp.Name()
+	tmp.Close()
+	defer os.Remove(path)
+	if err := runNativeDecompression(ctx, nativeCodecRuntime{manager: m}, compressed, path, algorithm); err != nil {
+		return nil, fmt.Errorf("decompress snapshot memory for export: %w", err)
+	}
+	return os.Open(path)
+}
+
+func (m *manager) exportStagingDir() string {
+	return filepath.Join(m.paths.DataDir(), "export-staging")
 }
 
 // registerExport records cancel as the active export for id. It refuses when

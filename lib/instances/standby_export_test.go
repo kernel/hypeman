@@ -1,7 +1,10 @@
 package instances
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,7 +12,9 @@ import (
 
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/paths"
+	"github.com/kernel/hypeman/lib/snapshot"
 	"github.com/kernel/hypeman/lib/standbyarchive"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
 
@@ -142,4 +147,52 @@ func TestWritesFailFastDuringExport(t *testing.T) {
 	}
 	close(release)
 	require.NoError(t, <-finished, "writes must not cancel the export")
+}
+
+// Export streams raw memory but leaves a compressed snapshot and its pending
+// compression plan as they were, since the instance stays in standby.
+func TestStandbyExportLeavesCompressionState(t *testing.T) {
+	m, id := newExportFixture(t)
+	memoryPath := filepath.Join(m.paths.InstanceDir(id), standbyarchive.MemoryPath)
+	want := bytes.Repeat([]byte("guest memory "), 4096)
+	enc, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(memoryPath+".zst", enc.EncodeAll(want, nil), 0600))
+	require.NoError(t, os.Remove(memoryPath))
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	plan := &PendingStandbyCompression{Policy: snapshot.SnapshotCompressionConfig{Enabled: true, Algorithm: snapshot.SnapshotCompressionAlgorithmZstd}}
+	meta.PendingStandbyCompression = plan
+	require.NoError(t, m.saveMetadata(meta))
+
+	var archive bytes.Buffer
+	require.NoError(t, m.ExportStandby(context.Background(), id, func(_ context.Context, write StandbyStream) error {
+		return write(&archive, func() error { return nil })
+	}))
+
+	dec, err := zstd.NewReader(&archive)
+	require.NoError(t, err)
+	defer dec.Close()
+	tr := tar.NewReader(dec)
+	var got []byte
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		if h.Name == standbyarchive.MemoryPath {
+			got, err = io.ReadAll(tr)
+			require.NoError(t, err)
+		}
+	}
+	require.Equal(t, want, got)
+	require.NoFileExists(t, memoryPath)
+	require.FileExists(t, memoryPath+".zst")
+	meta, err = m.loadMetadata(id)
+	require.NoError(t, err)
+	require.Equal(t, plan, meta.PendingStandbyCompression)
+	staged, err := os.ReadDir(m.exportStagingDir())
+	require.NoError(t, err)
+	require.Empty(t, staged)
 }

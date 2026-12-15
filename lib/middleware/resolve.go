@@ -80,7 +80,7 @@ func ResolveResource(resolvers Resolvers, errResponder ErrorResponder) func(http
 					// Handlers for these patterns read only the instance ID. GET on
 					// /instances/{id} reads full state, so it keeps the locking resolver.
 					switch route.RoutePattern() {
-					case "/instances/{id}/restore", "/instances/{id}/export", "/instances/{id}/fork",
+					case "/instances/{id}/restore", "/instances/{id}/export",
 						"/instances/{id}/snapshots/{snapshotId}/restore":
 						resolver = resolvers.InstanceIdentity
 					case "/instances/{id}":
