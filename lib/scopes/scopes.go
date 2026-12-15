@@ -1,9 +1,9 @@
 // Package scopes defines API permission scopes for hypeman API keys.
 //
 // Scopes follow the pattern "resource:action" where resource is one of the
-// API resource types and action is read, write, or delete. Tokens without
+// API resource types and action is read, write, delete, or export. Tokens without
 // a "permissions" claim are treated as having full access for backward
-// compatibility with existing tokens.
+// compatibility with existing tokens, except for explicit opt-in scopes.
 package scopes
 
 import (
@@ -22,6 +22,7 @@ const (
 	InstanceRead   Scope = "instance:read"
 	InstanceWrite  Scope = "instance:write" // create, start, stop, standby, restore, fork, exec, cp
 	InstanceDelete Scope = "instance:delete"
+	InstanceExport Scope = "instance:export" // explicit opt-in only
 
 	// Image scopes
 	ImageRead   Scope = "image:read"
@@ -62,13 +63,13 @@ const (
 	ResourceRead  Scope = "resource:read"
 	ResourceWrite Scope = "resource:write"
 
-	// Wildcard scope — grants all permissions
+	// Wildcard scope — grants regular permissions, not explicit opt-ins
 	All Scope = "*"
 )
 
 // allScopes is the complete list of valid scopes (excluding wildcard).
 var allScopes = []Scope{
-	InstanceRead, InstanceWrite, InstanceDelete,
+	InstanceRead, InstanceWrite, InstanceDelete, InstanceExport,
 	ImageRead, ImageWrite, ImageDelete,
 	VolumeRead, VolumeWrite, VolumeDelete,
 	SnapshotRead, SnapshotWrite, SnapshotDelete,
@@ -149,12 +150,13 @@ func GetPermissions(ctx context.Context) []Scope {
 }
 
 // HasScope checks whether the context has the required scope.
-// Returns true if:
-//   - No permissions claim was set (legacy full-access token)
-//   - The wildcard scope "*" is present
-//   - The specific scope is present
+// Export requires an explicit grant. For regular scopes, wildcard and legacy
+// tokens without a permissions claim retain full access.
 func HasScope(ctx context.Context, required Scope) bool {
 	perms := GetPermissions(ctx)
+	if required == InstanceExport {
+		return slices.Contains(perms, required)
+	}
 	if perms == nil {
 		return true // legacy token — full access
 	}
@@ -254,7 +256,7 @@ var RouteScopes = map[string]Scope{
 	"GET /instances/{id}":                                 InstanceRead,
 	"POST /instances/{id}/fork":                           InstanceWrite,
 	"GET /instances/{id}/logs":                            InstanceRead,
-	"GET /instances/{id}/export":                          InstanceWrite,
+	"GET /instances/{id}/export":                          InstanceExport,
 	"POST /instances/{id}/restore":                        InstanceWrite,
 	"DELETE /instances/{id}/snapshot-schedule":            SnapshotDelete,
 	"GET /instances/{id}/snapshot-schedule":               SnapshotRead,

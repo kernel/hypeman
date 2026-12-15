@@ -86,6 +86,11 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 
+	finish, err := m.admitInstanceMutation(req.ID, false)
+	if err != nil {
+		return nil, fmt.Errorf("%w: instance has an operation in progress", ErrAlreadyExists)
+	}
+	defer finish()
 	lock, ownsLock := m.loadOrStoreInstanceLock(req.ID)
 	if !lock.TryLock() {
 		return nil, fmt.Errorf("%w: instance has an operation in progress", ErrAlreadyExists)

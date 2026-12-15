@@ -905,7 +905,7 @@ components:
           type: string
           minLength: 1
           writeOnly: true
-          description: Short-lived token authorized to read the source instance
+          description: Short-lived source token with the explicit instance:export permission
 
     StandbyImportResult:
       type: object
@@ -3158,7 +3158,7 @@ paths:
   /instances/{id}/export:
     get:
       summary: Export a Firecracker standby instance
-      description: Returns a zstd-compressed sparse tar with manifest.json first, then the instance files, then checksums.json with each file's SHA-256. Waking the source cancels the stream. A completed export has X-Hypeman-Export-Status complete as a response trailer; other endings have no complete trailer.
+      description: Requires the explicit instance:export permission. Returns a zstd-compressed sparse tar with manifest.json first, then the instance files, then checksums.json with each file's SHA-256. Waking the source cancels the stream. A completed export has X-Hypeman-Export-Status complete as a response trailer; other endings have no complete trailer.
       tags: [instances]
       operationId: exportInstance
       security:
@@ -3177,6 +3177,12 @@ paths:
               schema:
                 type: string
                 format: binary
+        403:
+          description: Missing explicit instance export permission
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         404:
           description: Instance not found
           content:
@@ -3490,6 +3496,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        409:
+          description: The instance has an active standby export
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         500:
           description: Internal server error
           content:
@@ -3513,6 +3525,12 @@ paths:
           description: Snapshot schedule deleted
         404:
           description: Snapshot schedule not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        409:
+          description: The instance has an active standby export
           content:
             application/json:
               schema:

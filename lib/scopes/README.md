@@ -6,7 +6,7 @@ Hypeman API keys can be restricted to specific operations using scoped permissio
 
 Permissions are embedded in the JWT token as a `permissions` claim containing an array of scope strings. When a request hits an API endpoint, the middleware checks whether the token carries the required scope for that endpoint. If the scope is missing, the request is rejected with `403 Forbidden`.
 
-Tokens without a `permissions` claim are treated as having **full access**. This means all existing tokens continue to work without any changes.
+Tokens without a `permissions` claim are treated as having **full access**. This applies to regular scopes, not explicit opt-ins.
 
 ## Available Scopes
 
@@ -19,6 +19,9 @@ Scopes follow the pattern `resource:action`. Each resource type supports `read`,
 | `instance:read` | List instances, get instance details, view logs, get stats, stat paths |
 | `instance:write` | Create, start, stop, standby, restore, fork instances; exec and cp (WebSocket) |
 | `instance:delete` | Delete instances |
+| `instance:export` | Export Firecracker standby memory and disks |
+
+Standby export requires `instance:export` explicitly in `permissions`; neither `*` nor a legacy token grants it.
 
 ### Images
 
@@ -113,7 +116,7 @@ Multiple scopes are comma-separated. Whitespace around scope names is trimmed.
 
 ## Backward Compatibility
 
-Existing tokens that were generated before this feature was added do not have a `permissions` claim in the JWT. These tokens are treated as having **full access** to all endpoints — no action is required to keep them working.
+Existing tokens that were generated before this feature was added do not have a `permissions` claim in the JWT. These tokens are treated as having **full access** except for endpoints that require explicit opt-in, such as standby export.
 
 Only tokens generated with the `-scopes` flag carry a `permissions` claim and are subject to scope enforcement.
 

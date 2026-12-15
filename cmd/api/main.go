@@ -482,6 +482,7 @@ func run() error {
 	r.Group(func(r chi.Router) {
 		// Common middleware
 		r.Use(middleware.RequestID)
+		r.Use(api.StandbyExportAuditContext(accessLogger))
 		r.Use(middleware.RealIP)
 		r.Use(middleware.Recoverer)
 

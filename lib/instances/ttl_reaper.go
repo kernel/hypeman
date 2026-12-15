@@ -103,12 +103,12 @@ func (m *manager) reapExpiredInstanceWithTimeout(ctx context.Context, id string)
 }
 
 func (m *manager) reapExpiredInstance(ctx context.Context, id string) (bool, error) {
-	lock := m.getInstanceLock(id)
 	// Active lifecycle operations take precedence; retry on the next sweep.
-	if !lock.TryLock() {
+	unlock, ok := m.tryLockUnlessExporting(id)
+	if !ok {
 		return false, nil
 	}
-	defer lock.Unlock()
+	defer unlock()
 
 	meta, err := m.loadMetadata(id)
 	if err != nil {
