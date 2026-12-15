@@ -19,9 +19,6 @@ workflows:
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-go@v6.5.0'
         - 'aws-actions/configure-aws-credentials@v4.3.1'
-    '.github/workflows/macos-image.yml':
-        - 'actions/checkout@v4.4.0'
-        - 'actions/setup-go@v6.5.0'
     '.github/workflows/pr-risk.yml': []
     '.github/workflows/release.yml':
         - 'actions/checkout@v4.4.0'

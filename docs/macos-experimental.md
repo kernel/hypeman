@@ -75,8 +75,9 @@ on a macOS 27 host, as stacked Tart VMs, then publish the result with
 `overlay.asif`, so a build on a base already in the registry uploads only that
 overlay.
 
-1. Publish the base once from a standalone Tart VM whose `disk.img` is ASIF
-   (`diskFormat: asif`). Every layer is uploaded.
+1. If publishing directly to hypeman's registry with `--base`, publish the base
+   once from a standalone Tart VM whose `disk.img` is ASIF (`diskFormat: asif`).
+   Every layer is uploaded. (Skip this step when exporting with `--oci-layout`.)
 2. Get the base as a Tart image (`tart push` to any OCI registry) and create the
    build VM with `tart clone --stacked`. The Packer Tart plugin cannot clone
    stacked itself, so point its `vm_base_name` at that local clone.
@@ -96,46 +97,52 @@ overlay.
      -var ssh_username=admin -var ssh_password=... browser.pkr.hcl
    ```
 
-4. Publish the stopped VM over the base:
+4. Export or publish the stopped VM.
 
-```sh
-HYPEMAN_REGISTRY_TOKEN=... go run ./cmd/import-tart \
-  --vm ~/.tart/vms/my-build \
-  --registry https://hypeman.example \
-  --name my-build \
-  --base hypeman.example/builds/my-base@sha256:... \
-  --guest-agent
-```
+   To push to an external OCI registry with that registry's own tooling and
+   credentials (for example `crane push`), write a local OCI image layout with
+   `--oci-layout`. Every layer is written; a registry that already holds the
+   base disk skips uploading it on push, and hypeman hosts pull the image
+   through the normal image API:
 
-The `macOS image` workflow (`.github/workflows/macos-image.yml`, run by hand) does
-steps 2 to 4 on a self-hosted macOS 27 runner labelled `tart`. It needs the
-`HYPEMAN_REGISTRY_URL` and `MACOS_IMAGE_SSH_USERNAME` variables and the
-`HYPEMAN_REGISTRY_TOKEN`, `MACOS_IMAGE_SSH_PASSWORD`, `TART_REGISTRY_USERNAME` and
-`TART_REGISTRY_PASSWORD` secrets.
+   ```sh
+   go run ./cmd/import-tart \
+     --vm ~/.tart/vms/my-build \
+     --oci-layout ./my-build-oci \
+     --guest-agent
+   ```
 
-`HYPEMAN_REGISTRY_TOKEN` can push only `builds/<name>` and pull only the base.
-Someone with the registry's JWT secret mints it once, and mints a new one when the
-name, the base or its expiry changes:
+   To publish directly into a hypeman host's internal registry over a base
+   already stored there, pass `--registry`, `--name`, and `--base` with a bearer
+   token in `HYPEMAN_REGISTRY_TOKEN` (an
+   [OAuth access token](oauth-access-tokens.md) needs `image:read` and
+   `image:write` scopes):
 
-```sh
-HYPEMAN_JWT_SECRET=... go run ./cmd/import-tart --mint-token \
-  --registry https://hypeman.example --name my-build \
-  --base hypeman.example/builds/my-base@sha256:... --token-ttl 720h
-```
+   ```sh
+   HYPEMAN_REGISTRY_TOKEN=... go run ./cmd/import-tart \
+     --vm ~/.tart/vms/my-build \
+     --registry https://hypeman.example \
+     --name my-build \
+     --base hypeman.example/builds/my-base@sha256:... \
+     --guest-agent
+   ```
 
-`import-tart` also accepts `HYPEMAN_JWT_SECRET` in place of a token, minting one for
-each publication.
+   `import-tart` sends that one token for the whole upload and does not renew
+   it, so the token must stay valid until the upload finishes. An access token
+   from `hypeman-auth` lasts five minutes by default and ten at most, which is
+   too short for most images: publish those with `--oci-layout` instead.
 
-The image is published as `builds/<name>`. `import-tart` reads the VM's layers from
-Tart's content store (under `TART_HOME`, or `~/.tart`) in the order its
-`manifest.json` lists them, refuses a suspended or running VM, and checks that the
-overlay stacks on those layers. Each published image records its layers' disk
-digests. With `--base`, the VM's layer digests must equal the ones that image
-records, and only the config and overlay are uploaded; a base without them is
-refused. Each image gets a fresh machine identifier and MAC, since
-Tart keeps its source's; the SSH host keys are the template's job. The registry
-imports a pushed image on its host, as `builds/<name>@sha256:...`. Other hosts pull
-it by digest with registry credentials.
+`import-tart` reads the VM's layers from Tart's content store (under
+`TART_HOME`, or `~/.tart`) in the order its `manifest.json` lists them, refuses
+a suspended or running VM, and checks that the overlay stacks on those layers.
+Each image records its layers' disk digests and gets a fresh machine identifier
+and MAC, since Tart keeps its source's; the SSH host keys are the template's
+job. When publishing with `--registry`, the image is published as
+`builds/<name>`, `--base` requires the VM's layer digests to match those the
+base records so only the config and overlay are uploaded (a base without them is
+refused), and the registry imports the pushed image on its host as
+`builds/<name>@sha256:...`. Other hosts pull it by digest with registry
+credentials.
 
 Building on a build needs that build as a Tart image too: `tart clone --stacked`
 only stacks on images pulled from a registry, and a local clone copies the
