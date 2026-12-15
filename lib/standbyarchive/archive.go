@@ -75,12 +75,19 @@ func Open(dir string) (Sources, error) {
 }
 
 // OpenWithMemory is Open, but archives memory as the snapshot's memory file when
-// it is non-nil. Sources takes ownership of memory and closes it.
-func OpenWithMemory(dir string, memory *os.File) (Sources, error) {
-	s := make(Sources, 0, len(filePaths))
+// it is non-nil. OpenWithMemory takes ownership of memory: Sources closes it, or
+// OpenWithMemory does when it fails.
+func OpenWithMemory(dir string, memory *os.File) (s Sources, err error) {
+	if memory != nil {
+		defer func() {
+			if err != nil {
+				memory.Close()
+			}
+		}()
+	}
+	s = make(Sources, 0, len(filePaths))
 	for _, name := range filePaths {
 		var file sourceFile
-		var err error
 		if name == MemoryPath && memory != nil {
 			file, err = inspectOpenFile(memory, name)
 		} else {
@@ -195,6 +202,7 @@ func inspectOpenFile(f *os.File, name string) (sourceFile, error) {
 		f.Close()
 		return sourceFile{}, err
 	}
+	extents = alignExtents(extents, info.Size())
 	if len(extents) > maxSparseExtents {
 		extents = []extent{{0, info.Size()}}
 	}

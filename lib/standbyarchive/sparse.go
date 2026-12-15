@@ -12,6 +12,27 @@ import (
 
 type extent struct{ offset, size int64 }
 
+// BlockSize is the granularity of sparse extents. The writer widens each extent
+// to whole blocks, so a reader that skips all-zero blocks, aligned to the file,
+// never stores more than AllocatedBytes.
+const BlockSize = 4096
+
+// alignExtents widens each extent to whole BlockSize blocks, clamped to size, and
+// merges extents that then touch or overlap.
+func alignExtents(extents []extent, size int64) []extent {
+	out := make([]extent, 0, len(extents))
+	for _, x := range extents {
+		start := x.offset / BlockSize * BlockSize
+		end := min((x.offset+x.size+BlockSize-1)/BlockSize*BlockSize, size)
+		if n := len(out); n > 0 && start <= out[n-1].offset+out[n-1].size {
+			out[n-1].size = max(out[n-1].size, end-out[n-1].offset)
+			continue
+		}
+		out = append(out, extent{start, end - start})
+	}
+	return out
+}
+
 const tarBlockSize = 512
 
 // maxUSTARSize is the largest size a USTAR size field holds. Larger members put

@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
@@ -41,15 +40,7 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 	if err != nil {
 		return err
 	}
-	memory, err := m.openExportMemory(ctx, id)
-	if err != nil {
-		return err
-	}
-	// Fork restore can rename this directory and symlink it to a fork. Open the
-	// archived files under the alias reader lock, then stream from the descriptors.
-	unlockAlias := hypervisor.LockSnapshotSourceAliasReaders()
-	sources, err := standbyarchive.OpenWithMemory(m.paths.InstanceDir(id), memory)
-	unlockAlias()
+	sources, err := m.openExportSources(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -63,36 +54,71 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 	})
 }
 
-// openExportMemory returns the snapshot's raw memory without changing the source.
-// It leaves a pending or running compression job alone: the job unlinks the raw
-// file only after the compressed file is in place, and an open descriptor keeps
-// the raw contents readable. A compressed snapshot is decompressed to a staging
-// file that is unlinked once open, so the copy disappears when the export ends.
-func (m *manager) openExportMemory(ctx context.Context, id string) (*os.File, error) {
+// openExportSources opens every archived file without changing the source. Fork
+// restore can rename the instance directory and symlink a fork's in its place, so
+// the files are opened together under the alias reader lock and streamed from
+// those descriptors. A pending or running compression job is left alone: it
+// unlinks the raw memory only after the compressed file is in place, and an open
+// descriptor keeps the raw contents readable.
+func (m *manager) openExportSources(ctx context.Context, id string) (standbyarchive.Sources, error) {
+	dir := m.paths.InstanceDir(id)
 	snapshotDir := m.paths.InstanceSnapshotLatest(id)
-	memory, err := os.Open(filepath.Join(snapshotDir, "memory"))
-	if !errors.Is(err, os.ErrNotExist) {
-		return memory, err
+	var memory *os.File
+	var compressed *os.File
+	if _, err := os.Stat(filepath.Join(snapshotDir, "memory")); errors.Is(err, os.ErrNotExist) {
+		var err error
+		memory, compressed, err = m.decompressExportMemory(ctx, id, snapshotDir)
+		if err != nil {
+			return nil, err
+		}
+		defer compressed.Close()
 	}
-	compressed, algorithm, ok := findCompressedSnapshotMemoryFile(snapshotDir)
+
+	unlockAlias := hypervisor.LockSnapshotSourceAliasReaders()
+	defer unlockAlias()
+	if memory == nil {
+		return standbyarchive.Open(dir)
+	}
+	// The decompressed copy must come from the file that is still in place now,
+	// next to the other files opened below.
+	current, err := os.Stat(compressed.Name())
+	opened, statErr := compressed.Stat()
+	if err != nil || statErr != nil || !os.SameFile(current, opened) {
+		memory.Close()
+		return nil, fmt.Errorf("%w: snapshot memory changed during export", ErrInvalidState)
+	}
+	return standbyarchive.OpenWithMemory(dir, memory)
+}
+
+// decompressExportMemory decompresses the snapshot's compressed memory into an
+// unlinked staging file, so the copy disappears when the export ends. It returns
+// the copy and the compressed file it read.
+func (m *manager) decompressExportMemory(ctx context.Context, id, snapshotDir string) (memory, compressed *os.File, err error) {
+	path, algorithm, ok := findCompressedSnapshotMemoryFile(snapshotDir)
 	if !ok {
-		return nil, fmt.Errorf("standby snapshot memory not found")
+		return nil, nil, fmt.Errorf("standby snapshot memory not found")
+	}
+	if compressed, err = os.Open(path); err != nil {
+		return nil, nil, err
 	}
 	staging := m.exportStagingDir()
-	if err := os.MkdirAll(staging, 0700); err != nil {
-		return nil, err
+	if err = os.MkdirAll(staging, 0700); err == nil {
+		memory, err = os.CreateTemp(staging, id+"-*")
 	}
-	tmp, err := os.CreateTemp(staging, id+"-*")
+	if err == nil {
+		err = os.Remove(memory.Name())
+		if err == nil {
+			err = decodeSnapshotMemory(ctx, memory, compressed, algorithm)
+		}
+		if err != nil {
+			memory.Close()
+		}
+	}
 	if err != nil {
-		return nil, err
+		compressed.Close()
+		return nil, nil, fmt.Errorf("decompress snapshot memory for export: %w", err)
 	}
-	path := tmp.Name()
-	tmp.Close()
-	defer os.Remove(path)
-	if err := runNativeDecompression(ctx, nativeCodecRuntime{manager: m}, compressed, path, algorithm); err != nil {
-		return nil, fmt.Errorf("decompress snapshot memory for export: %w", err)
-	}
-	return os.Open(path)
+	return memory, compressed, nil
 }
 
 func (m *manager) exportStagingDir() string {
@@ -130,9 +156,8 @@ func (m *manager) standbyExportManifest(inst Instance) (standbyarchive.Manifest,
 }
 
 // exportableInstance loads id and checks that it can be exported. The archive has
-// no entries for volume overlays, devices, or vGPUs, and a restored state would
-// point at host-local paths for them. Read-only volumes are reattached by the
-// importer from its own host.
+// no entries for volumes, devices, or vGPUs, and a restored state would point at
+// host-local paths for them.
 func (m *manager) exportableInstance(ctx context.Context, id string) (Instance, error) {
 	meta, err := m.loadMetadata(id)
 	if err != nil {
@@ -142,9 +167,10 @@ func (m *manager) exportableInstance(ctx context.Context, id string) (Instance, 
 	if inst.State != StateStandby || inst.HypervisorType != hypervisor.TypeFirecracker {
 		return Instance{}, fmt.Errorf("%w: export requires a Firecracker instance in standby", ErrInvalidState)
 	}
-	if slices.ContainsFunc(inst.Volumes, func(v VolumeAttachment) bool { return !v.Readonly || v.Overlay }) ||
-		len(inst.Devices) > 0 || inst.GPUProfile != "" {
-		return Instance{}, fmt.Errorf("%w: export supports only read-only volumes without overlays, and no devices or GPUs", ErrInvalidState)
+	// The archive carries no volume data, and nothing proves that a volume with the
+	// same ID on another host holds the same bytes.
+	if len(inst.Volumes) > 0 || len(inst.Devices) > 0 || inst.GPUProfile != "" {
+		return Instance{}, fmt.Errorf("%w: export does not support volumes, devices or GPUs", ErrInvalidState)
 	}
 	return inst, nil
 }
