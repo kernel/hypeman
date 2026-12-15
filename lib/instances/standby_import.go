@@ -240,11 +240,12 @@ func (m *manager) ensureImportNameAvailable(ctx context.Context, name string) er
 	return nil
 }
 
-// stopFailedRestore stops a VMM whose restore failed after it started. Imported
-// Firecracker VMs have no VMM shutdown API, so they are killed and their runtime
-// state is dropped as stop does; other instances keep the existing Shutdown call.
+// stopFailedRestore stops a VMM whose restore failed after it started. Firecracker
+// has no VMM shutdown API, so an instance still on its first wake after import
+// (with or without networking) is killed and its runtime state dropped as stop
+// does; other instances keep the existing Shutdown call.
 func (m *manager) stopFailedRestore(ctx context.Context, hv hypervisor.Hypervisor, stored *StoredMetadata) error {
-	if !stored.PendingNetworkReconfigure {
+	if stored.ImportID == "" {
 		_ = hv.Shutdown(ctx)
 		return nil
 	}
