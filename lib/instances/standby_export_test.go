@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -154,7 +155,9 @@ func TestWritesFailFastDuringExport(t *testing.T) {
 func TestStandbyExportLeavesCompressionState(t *testing.T) {
 	m, id := newExportFixture(t)
 	memoryPath := filepath.Join(m.paths.InstanceDir(id), standbyarchive.MemoryPath)
-	want := bytes.Repeat([]byte("guest memory "), 4096)
+	// Mostly zero, like guest RAM: the staging copy must keep the zeros as holes.
+	want := make([]byte, 64*standbyarchive.BlockSize)
+	copy(want[5*standbyarchive.BlockSize+7:], "guest memory")
 	enc, err := zstd.NewWriter(nil)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(memoryPath+".zst", enc.EncodeAll(want, nil), 0600))
@@ -181,7 +184,15 @@ func TestStandbyExportLeavesCompressionState(t *testing.T) {
 			break
 		}
 		require.NoError(t, err)
-		if h.Name == standbyarchive.MemoryPath {
+		switch h.Name {
+		case standbyarchive.ManifestPath:
+			var manifest standbyarchive.Manifest
+			require.NoError(t, json.NewDecoder(tr).Decode(&manifest))
+			memory := manifest.Files[len(manifest.Files)-1]
+			require.Equal(t, standbyarchive.MemoryPath, memory.Path)
+			require.True(t, memory.Sparse, "the decompressed copy keeps holes")
+			require.Equal(t, int64(standbyarchive.BlockSize), memory.AllocatedBytes)
+		case standbyarchive.MemoryPath:
 			got, err = io.ReadAll(tr)
 			require.NoError(t, err)
 		}
@@ -208,4 +219,21 @@ func TestStandbyExportRejectsVolumes(t *testing.T) {
 		return nil
 	})
 	require.ErrorIs(t, err, ErrInvalidState)
+}
+
+// An export that cannot take the read lock must not stay registered, or later
+// writes would be refused as if it were running.
+func TestStandbyExportDeregistersWhenLocked(t *testing.T) {
+	m, id := newExportFixture(t)
+	lock := m.getInstanceLock(id)
+	lock.Lock()
+	err := m.ExportStandby(context.Background(), id, func(context.Context, StandbyStream) error {
+		t.Fatal("export started while the instance was locked")
+		return nil
+	})
+	lock.Unlock()
+	require.ErrorIs(t, err, ErrInvalidState)
+	finish, err := m.admitInstanceMutation(id, false)
+	require.NoError(t, err)
+	finish()
 }

@@ -1,6 +1,7 @@
 package instances
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -20,13 +21,11 @@ type StandbyStream func(w io.Writer, begin func() error) error
 // and streaming. The export gate excludes mutations, including forks that use
 // a shared lock. Export leaves the snapshot's compression state as it found it.
 func (m *manager) ExportStandby(ctx context.Context, id string, stream func(context.Context, StandbyStream) error) error {
-	lock := m.getInstanceLock(id)
-	if !lock.TryRLock() {
-		return fmt.Errorf("%w: instance has an operation in progress", ErrInvalidState)
-	}
-	defer lock.RUnlock()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+	// Register before taking the lock: a write admitted after this point is refused
+	// or cancels the export, so no writer can queue behind the export's read lock
+	// and stall later readers.
 	if err := m.registerExport(id, cancel); err != nil {
 		return err
 	}
@@ -35,6 +34,11 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 		delete(m.activeExports, id)
 		m.exportMu.Unlock()
 	}()
+	lock := m.getInstanceLock(id)
+	if !lock.TryRLock() {
+		return fmt.Errorf("%w: instance has an operation in progress", ErrInvalidState)
+	}
+	defer lock.RUnlock()
 
 	inst, err := m.exportableInstance(ctx, id)
 	if err != nil {
@@ -108,7 +112,14 @@ func (m *manager) decompressExportMemory(ctx context.Context, id, snapshotDir st
 	if err == nil {
 		err = os.Remove(memory.Name())
 		if err == nil {
-			err = decodeSnapshotMemory(ctx, memory, compressed, algorithm)
+			err = decodeSnapshotMemory(ctx, &holeWriter{f: memory}, compressed, algorithm)
+		}
+		if err == nil {
+			// Skipped zero blocks at the end leave the file short until truncated.
+			var size int64
+			if size, err = memory.Seek(0, io.SeekCurrent); err == nil {
+				err = memory.Truncate(size)
+			}
 		}
 		if err != nil {
 			memory.Close()
@@ -119,6 +130,33 @@ func (m *manager) decompressExportMemory(ctx context.Context, id, snapshotDir st
 		return nil, nil, fmt.Errorf("decompress snapshot memory for export: %w", err)
 	}
 	return memory, compressed, nil
+}
+
+// holeWriter writes to f but seeks over all-zero blocks, so the decompressed copy
+// stays as sparse as the snapshot and is archived as sparse.
+type holeWriter struct {
+	f   *os.File
+	pos int64
+}
+
+func (w *holeWriter) Write(data []byte) (int, error) {
+	var zeros [standbyarchive.BlockSize]byte
+	for offset := 0; offset < len(data); {
+		n := min(len(data)-offset, int(standbyarchive.BlockSize-w.pos%standbyarchive.BlockSize))
+		block := data[offset : offset+n]
+		var err error
+		if bytes.Equal(block, zeros[:n]) {
+			_, err = w.f.Seek(int64(n), io.SeekCurrent)
+		} else {
+			_, err = w.f.Write(block)
+		}
+		if err != nil {
+			return offset, err
+		}
+		w.pos += int64(n)
+		offset += n
+	}
+	return len(data), nil
 }
 
 func (m *manager) exportStagingDir() string {
