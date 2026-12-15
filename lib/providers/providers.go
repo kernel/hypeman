@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -27,6 +28,7 @@ import (
 	"github.com/kernel/hypeman/lib/network"
 	hypemanotel "github.com/kernel/hypeman/lib/otel"
 	"github.com/kernel/hypeman/lib/paths"
+	"github.com/kernel/hypeman/lib/peertls"
 	"github.com/kernel/hypeman/lib/registry"
 	"github.com/kernel/hypeman/lib/resources"
 	"github.com/kernel/hypeman/lib/snapshot"
@@ -134,7 +136,17 @@ func ProvideInstanceManager(p *paths.Paths, cfg *config.Config, imageManager ima
 	if err := instances.CleanStandbyImportStaging(context.Background(), p, volumeManager); err != nil {
 		return nil, fmt.Errorf("clean interrupted standby imports: %w", err)
 	}
+	var standbyPullTLS *tls.Config
+	if len(cfg.Instances.StandbyImportSources) > 0 {
+		transfer := cfg.StandbyTransfer
+		creds, err := peertls.Load(transfer.CertFile, transfer.KeyFile, transfer.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("load standby transfer credentials: %w", err)
+		}
+		standbyPullTLS = creds.ClientConfig()
+	}
 	managerConfig := instances.ManagerConfig{
+		StandbyPullTLS:                standbyPullTLS,
 		StandbyImportSources:          cfg.Instances.StandbyImportSources,
 		StandbyImportAllowCPUMismatch: cfg.Instances.StandbyImportAllowCPUMismatch,
 		MacOSOnly:                     cfg.MacOSOnly,

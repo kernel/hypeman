@@ -38,6 +38,7 @@ import (
 	"github.com/kernel/hypeman/lib/ocicachegc"
 	"github.com/kernel/hypeman/lib/otel"
 	"github.com/kernel/hypeman/lib/paths"
+	"github.com/kernel/hypeman/lib/peertls"
 	"github.com/kernel/hypeman/lib/registry"
 	"github.com/kernel/hypeman/lib/scopes"
 	"github.com/kernel/hypeman/lib/tokenrevocation"
@@ -53,13 +54,34 @@ func timeoutNonStreamingRequests(timeout time.Duration) func(http.Handler) http.
 	return func(next http.Handler) http.Handler {
 		timeoutHandler := middleware.Timeout(timeout)(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(r.URL.Path, "/logs") || strings.HasSuffix(r.URL.Path, "/events") || strings.HasSuffix(r.URL.Path, "/export") || r.URL.Path == "/instances/import" {
+			if strings.HasSuffix(r.URL.Path, "/logs") || strings.HasSuffix(r.URL.Path, "/events") || r.URL.Path == "/instances/import" {
 				next.ServeHTTP(w, r)
 				return
 			}
 			timeoutHandler.ServeHTTP(w, r)
 		})
 	}
+}
+
+// newStandbyTransferServer returns nil when no transfer listener is configured.
+// The server terminates TLS itself and requires a peer client certificate.
+func newStandbyTransferServer(cfg config.StandbyTransferConfig, routes func(chi.Router)) (*http.Server, error) {
+	if cfg.ListenAddress == "" {
+		return nil, nil
+	}
+	creds, err := peertls.Load(cfg.CertFile, cfg.KeyFile, cfg.CAFile)
+	if err != nil {
+		return nil, fmt.Errorf("load standby transfer credentials: %w", err)
+	}
+	r := chi.NewRouter()
+	routes(r)
+	return &http.Server{
+		Addr:              cfg.ListenAddress,
+		Handler:           r,
+		TLSConfig:         creds.ServerConfig(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}, nil
 }
 
 func main() {
@@ -482,7 +504,6 @@ func run() error {
 	r.Group(func(r chi.Router) {
 		// Common middleware
 		r.Use(middleware.RequestID)
-		r.Use(api.StandbyExportAuditContext(accessLogger))
 		r.Use(middleware.RealIP)
 		r.Use(middleware.Recoverer)
 
@@ -498,10 +519,10 @@ func run() error {
 		// Access logger AFTER otelchi so trace context is available
 		r.Use(mw.AccessLogger(accessLogger))
 		if httpMetricsMw != nil {
-			// Skip HTTP metrics for long-lived streams (logs, standby export)
+			// Skip HTTP metrics for SSE streaming endpoints (logs)
 			r.Use(func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if strings.HasSuffix(r.URL.Path, "/logs") || strings.HasSuffix(r.URL.Path, "/export") {
+					if strings.HasSuffix(r.URL.Path, "/logs") {
 						next.ServeHTTP(w, r)
 						return
 					}
@@ -577,6 +598,18 @@ func run() error {
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+	}
+
+	transferSrv, err := newStandbyTransferServer(cfg.StandbyTransfer, func(r chi.Router) {
+		r.Use(middleware.RequestID, middleware.Recoverer, mw.InjectLogger(logger), mw.AccessLogger(accessLogger))
+		r.With(
+			mw.JwtAuth(jwtVerifier, revokedTokens),
+			scopes.RequireScope(scopes.InstanceExport),
+			mw.ResolveResource(app.ApiService.NewResolvers(), api.ResolverErrorResponder),
+		).Get("/instances/{id}/export", app.ApiService.StandbyTransferHandler(accessLogger))
+	})
+	if err != nil {
+		return err
 	}
 
 	metricsAddr := metricsServerAddress(cfg)
@@ -692,6 +725,17 @@ func run() error {
 		return nil
 	})
 
+	if transferSrv != nil {
+		grp.Go(func() error {
+			logger.Info("starting standby transfer listener", "addr", transferSrv.Addr)
+			if err := transferSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("standby transfer server error", "error", err)
+				return err
+			}
+			return nil
+		})
+	}
+
 	grp.Go(func() error {
 		logger.Info("starting metrics endpoint", "addr", metricsAddr, "path", "/metrics")
 		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -718,6 +762,13 @@ func run() error {
 			shutdownErrs = append(shutdownErrs, fmt.Errorf("shutdown http server: %w", err))
 		} else {
 			logger.Info("http server shutdown complete")
+		}
+
+		if transferSrv != nil {
+			if err := transferSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("failed to shutdown standby transfer server", "error", err)
+				shutdownErrs = append(shutdownErrs, fmt.Errorf("shutdown standby transfer server: %w", err))
+			}
 		}
 
 		if err := metricsSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {

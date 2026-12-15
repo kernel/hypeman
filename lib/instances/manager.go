@@ -2,6 +2,7 @@ package instances
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net/http"
@@ -93,6 +94,7 @@ type ResourceLimits struct {
 type ManagerConfig struct {
 	StandbyImportSources              []string
 	StandbyImportAllowCPUMismatch     bool
+	StandbyPullTLS                    *tls.Config // client certificate and trusted peer CA for imports
 	MacOSOnly                         bool
 	MacOSGuestSubnet                  netip.Prefix // pool for macOS guest networks; zero uses DefaultMacOSGuestSubnet
 	LifecycleEventBufferSize          int
@@ -309,7 +311,7 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 
 		standbyImportSources:          canonicalStandbyOrigins(managerConfig.StandbyImportSources),
 		standbyImportAllowCPUMismatch: managerConfig.StandbyImportAllowCPUMismatch,
-		standbyPullClient:             newStandbyPullClient(),
+		standbyPullClient:             newStandbyPullClient(managerConfig.StandbyPullTLS),
 	}
 	m.deleteSnapshotFn = m.deleteSnapshot
 
