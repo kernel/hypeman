@@ -290,16 +290,39 @@ func TestStandbyImportStreamErrors(t *testing.T) {
 	}
 }
 
-// A failed restore drops the VMM's runtime sockets even when no process is left.
-func TestStopFailedRestoreDropsRuntimeState(t *testing.T) {
+type shutdownResult struct {
+	lifecycleNoopHypervisor
+	err    error
+	called *bool
+}
+
+func (h shutdownResult) Shutdown(context.Context) error {
+	*h.called = true
+	return h.err
+}
+
+// A failed restore shuts the VMM down when it can. Otherwise (Firecracker) the
+// process is killed and its runtime sockets are dropped.
+func TestStopFailedRestore(t *testing.T) {
 	m := &manager{paths: paths.New(t.TempDir())}
-	dir := t.TempDir()
-	stored := &StoredMetadata{Id: "abc", HypervisorType: hypervisor.TypeFirecracker,
-		SocketPath: filepath.Join(dir, "fc.sock"), VsockSocket: filepath.Join(dir, "vsock.sock")}
-	for _, name := range []string{stored.VsockSocket, stored.VsockSocket + "_52"} {
-		writeStandbyTestFile(t, name, nil)
+	for _, tc := range []struct {
+		name    string
+		err     error
+		dropped bool
+	}{
+		{"graceful shutdown", nil, false},
+		{"no shutdown API", hypervisor.ErrNotSupported, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stored := &StoredMetadata{Id: "abc", HypervisorType: hypervisor.TypeFirecracker,
+				SocketPath: filepath.Join(dir, "fc.sock"), VsockSocket: filepath.Join(dir, "vsock.sock")}
+			writeStandbyTestFile(t, stored.VsockSocket, nil)
+			called := false
+			require.NoError(t, m.stopFailedRestore(context.Background(), shutdownResult{err: tc.err, called: &called}, stored))
+			require.True(t, called)
+			_, err := os.Stat(stored.VsockSocket)
+			require.Equal(t, tc.dropped, os.IsNotExist(err))
+		})
 	}
-	require.NoError(t, m.stopFailedRestore(context.Background(), stored))
-	require.NoFileExists(t, stored.VsockSocket)
-	require.NoFileExists(t, stored.VsockSocket+"_52")
 }

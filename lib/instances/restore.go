@@ -361,7 +361,7 @@ func (m *manager) restoreInstance(
 		resumeSpanEnd(err)
 		log.ErrorContext(ctx, "failed to resume VM", "instance_id", id, "error", err)
 		// Cleanup on failure
-		if killErr := m.stopFailedRestore(ctx, stored); killErr != nil {
+		if killErr := m.stopFailedRestore(ctx, hv, stored); killErr != nil {
 			return nil, errors.Join(fmt.Errorf("resume vm failed: %w", err), killErr)
 		}
 		releaseNetwork()
@@ -390,7 +390,7 @@ func (m *manager) restoreInstance(
 		if err := reconfigureGuestNetwork(reconfigureCtx, stored, allocatedNet); err != nil {
 			reconfigureSpanEnd(err)
 			log.ErrorContext(ctx, "failed to configure guest network after restore", "instance_id", id, "error", err)
-			if killErr := m.stopFailedRestore(ctx, stored); killErr != nil {
+			if killErr := m.stopFailedRestore(ctx, hv, stored); killErr != nil {
 				return nil, errors.Join(err, killErr)
 			}
 			m.rollbackAdmissionAllocationActive(stored)
@@ -649,10 +649,14 @@ func netmaskToPrefix(mask string) (int, error) {
 	return ones, nil
 }
 
-// stopFailedRestore kills a VMM whose restore failed after it started and drops
-// its runtime state as stop does. Firecracker has no VMM shutdown API, so a
-// graceful shutdown would leave its process running.
-func (m *manager) stopFailedRestore(ctx context.Context, stored *StoredMetadata) error {
+// stopFailedRestore stops a VMM whose restore failed after it started. It asks the
+// VMM to shut down first, which lets a vz-shim release its guest network. A VMM
+// without a shutdown API, such as Firecracker, is killed instead and its runtime
+// state dropped as stop does.
+func (m *manager) stopFailedRestore(ctx context.Context, hv hypervisor.Hypervisor, stored *StoredMetadata) error {
+	if err := hv.Shutdown(ctx); err == nil {
+		return nil
+	}
 	if err := m.killHypervisor(context.WithoutCancel(ctx), &Instance{StoredMetadata: *stored}); err != nil {
 		return err
 	}
