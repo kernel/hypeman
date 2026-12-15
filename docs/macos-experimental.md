@@ -127,6 +127,11 @@ overlay.
      --guest-agent
    ```
 
+   `import-tart` sends that one token for the whole upload and does not renew
+   it, so the token must stay valid until the upload finishes. An access token
+   from `hypeman-auth` lasts five minutes by default and ten at most, which is
+   too short for most images: publish those with `--oci-layout` instead.
+
 `import-tart` reads the VM's layers from Tart's content store (under
 `TART_HOME`, or `~/.tart`) in the order its `manifest.json` lists them, refuses
 a suspended or running VM, and checks that the overlay stacks on those layers.
