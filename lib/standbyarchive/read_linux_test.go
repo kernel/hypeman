@@ -66,3 +66,22 @@ func TestReaderVerifiesChecksums(t *testing.T) {
 	_, err = extract(tampered.Bytes())
 	require.ErrorIs(t, err, ErrInvalidArchive)
 }
+
+// Holes are kept at file-aligned blocks, so writes of any size never charge more
+// than the blocks that hold data.
+func TestSparseOutputAlignsToFileBlocks(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "memory"))
+	require.NoError(t, err)
+	defer f.Close()
+	data := make([]byte, 2*BlockSize)
+	data[100], data[4000] = 1, 1
+	w := &sparseOutput{file: f, remaining: BlockSize}
+	for offset := 0; offset < len(data); offset += 3000 {
+		_, err := w.Write(data[offset:min(offset+3000, len(data))])
+		require.NoError(t, err)
+	}
+	require.NoError(t, f.Truncate(int64(len(data))))
+	got, err := os.ReadFile(f.Name())
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+}

@@ -133,8 +133,8 @@ func ProvideInstanceManager(p *paths.Paths, cfg *config.Config, imageManager ima
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse network.macos_subnet_cidr %q: %w", cfg.Network.MacOSSubnetCIDR, err)
 	}
-	if err := instances.CleanStandbyImportStaging(context.Background(), p, volumeManager); err != nil {
-		return nil, fmt.Errorf("clean interrupted standby imports: %w", err)
+	if err := instances.CleanStandbyImportStaging(p); err != nil {
+		slog.Warn("failed to clean interrupted standby imports", "error", err)
 	}
 	var standbyPullTLS *tls.Config
 	if len(cfg.Instances.StandbyImportSources) > 0 {

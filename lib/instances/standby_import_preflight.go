@@ -64,19 +64,10 @@ func (m *manager) preflightStandbyImport(ctx context.Context, req StandbyImportR
 	if stored.NetworkEnabled && stored.SkipGuestAgent {
 		return cfg, fmt.Errorf("%w: networked imports require a guest agent", ErrNotSupported)
 	}
-	for _, vol := range stored.Volumes {
-		if !vol.Readonly || vol.Overlay {
-			return cfg, fmt.Errorf("%w: standby import supports only read-only volumes without overlays", ErrNotSupported)
-		}
-		v, err := m.volumeManager.GetVolume(ctx, vol.VolumeID)
-		if err != nil {
-			return cfg, fmt.Errorf("%w: target volume %s not available", ErrImportDependency, vol.VolumeID)
-		}
-		for _, att := range v.Attachments {
-			if !att.Readonly && att.InstanceID != req.ID {
-				return cfg, fmt.Errorf("%w: target volume %s has a conflicting attachment", ErrNotSupported, vol.VolumeID)
-			}
-		}
+	// The archive carries no volume data, and nothing proves that a volume with the
+	// same ID here holds the bytes the guest was snapshotted with.
+	if len(stored.Volumes) > 0 {
+		return cfg, fmt.Errorf("%w: standby import does not support volumes", ErrNotSupported)
 	}
 	if err := m.validateStoredVMConfig(starter, SnapshotKindStandby, *stored, hypervisor.TypeFirecracker); err != nil {
 		return cfg, fmt.Errorf("%w: %v", ErrNotSupported, err)
@@ -114,15 +105,9 @@ func (m *manager) preflightStandbyImport(ctx context.Context, req StandbyImportR
 		return cfg, fmt.Errorf("%w: %v", ErrImportDependency, err)
 	}
 	// The overlay and config disks arrive in the archive; everything else must exist here.
-	targetFiles := []string{cfg.KernelPath, cfg.InitrdPath}
-	for i, disk := range cfg.Disks {
-		if i == 0 || i >= baseInstanceDiskCount {
-			targetFiles = append(targetFiles, disk.Path)
-		}
-	}
-	for _, path := range targetFiles {
+	for _, path := range []string{cfg.KernelPath, cfg.InitrdPath, cfg.Disks[0].Path} {
 		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-			return cfg, fmt.Errorf("%w: target kernel, initrd, root disk or volume unavailable", ErrImportDependency)
+			return cfg, fmt.Errorf("%w: target kernel, initrd or root disk unavailable", ErrImportDependency)
 		}
 	}
 	return cfg, m.checkStandbyImportDisk(a)

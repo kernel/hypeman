@@ -8,19 +8,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/kernel/hypeman/lib/guest"
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/hypervisor/firecracker"
 	"github.com/kernel/hypeman/lib/instances/phasetracking"
-	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/paths"
 	restartpolicy "github.com/kernel/hypeman/lib/restart-policy"
 	"github.com/kernel/hypeman/lib/standbyarchive"
-	"github.com/kernel/hypeman/lib/volumes"
 )
 
 var (
@@ -47,8 +44,10 @@ type StandbyImporter interface {
 
 func importStagingDir(p *paths.Paths) string { return filepath.Join(p.DataDir(), "import-staging") }
 
-// CleanStandbyImportStaging runs at daemon startup before accepting imports.
-func CleanStandbyImportStaging(ctx context.Context, p *paths.Paths, vm volumes.Manager) error {
+// CleanStandbyImportStaging removes stages left by interrupted imports. It runs
+// at daemon startup, before imports are accepted. A stage it cannot remove is
+// reported and retried on the next startup; it never blocks startup.
+func CleanStandbyImportStaging(p *paths.Paths) error {
 	dir := importStagingDir(p)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -57,25 +56,13 @@ func CleanStandbyImportStaging(ctx context.Context, p *paths.Paths, vm volumes.M
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, entry := range entries {
-		// metadata.json is replaced atomically before the first attachment, so a stage without it holds none.
-		stage := filepath.Join(dir, entry.Name())
-		data, err := os.ReadFile(filepath.Join(stage, standbyarchive.MetadataPath))
-		var meta StoredMetadata
-		if err == nil && json.Unmarshal(data, &meta) == nil && paths.ValidatePathComponent(meta.Id) == nil {
-			_, err = os.Stat(p.InstanceDir(meta.Id))
-			if errors.Is(err, os.ErrNotExist) {
-				err = releaseImportVolumes(ctx, vm, meta.Id, meta.Volumes)
-			}
-		}
-		if err != nil && entry.IsDir() && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if err := os.RemoveAll(stage); err != nil {
-			return err
+		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (*StandbyImportResult, error) {
@@ -152,12 +139,7 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	if err != nil {
 		return nil, err
 	}
-	keepStage := false
-	defer func() {
-		if !keepStage {
-			_ = os.RemoveAll(stage)
-		}
-	}()
+	defer os.RemoveAll(stage)
 	if err := archive.Extract(ctx, stage); err != nil {
 		return nil, importStreamError(wire, err)
 	}
@@ -201,26 +183,8 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	if err := os.MkdirAll(m.paths.GuestsDir(), 0755); err != nil {
 		return nil, err
 	}
-	// Startup cleanup reads this metadata to release the attachments made below.
 	if err := writeMetadataFile(filepath.Join(stage, standbyarchive.MetadataPath), &meta); err != nil {
 		return nil, err
-	}
-	// An attachment under this ID with no published instance is left by an interrupted import.
-	if err := releaseImportVolumes(ctx, m.volumeManager, req.ID, stored.Volumes); err != nil {
-		return nil, fmt.Errorf("%w: release stale import attachments: %v", ErrImportDependency, err)
-	}
-	defer func() {
-		if !published {
-			if err := releaseImportVolumes(context.WithoutCancel(ctx), m.volumeManager, req.ID, stored.Volumes); err != nil {
-				keepStage = true
-				logger.FromContext(ctx).ErrorContext(ctx, "release standby import volumes", "instance_id", req.ID, "error", err)
-			}
-		}
-	}()
-	for _, vol := range stored.Volumes {
-		if err := m.volumeManager.AttachVolume(ctx, vol.VolumeID, volumes.AttachVolumeRequest{InstanceID: req.ID, MountPath: vol.MountPath, Readonly: true}); err != nil {
-			return nil, fmt.Errorf("%w: attach target volume %s: %v", ErrImportDependency, vol.VolumeID, err)
-		}
 	}
 	if err := m.publishStandbyImport(ctx, req.ID, stage, &meta); err != nil {
 		return nil, err
@@ -298,19 +262,4 @@ func (m *manager) stopFailedRestore(ctx context.Context, hv hypervisor.Hyperviso
 		}
 	}
 	return nil
-}
-
-func releaseImportVolumes(ctx context.Context, m volumes.Manager, id string, vols []VolumeAttachment) error {
-	var err error
-	for _, v := range vols {
-		vol, e := m.GetVolume(ctx, v.VolumeID)
-		if errors.Is(e, volumes.ErrNotFound) {
-			continue
-		}
-		if e == nil && slices.ContainsFunc(vol.Attachments, func(a volumes.Attachment) bool { return a.InstanceID == id }) {
-			e = m.DetachVolume(ctx, v.VolumeID, id)
-		}
-		err = errors.Join(err, e)
-	}
-	return err
 }

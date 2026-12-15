@@ -1,7 +1,9 @@
 package firecracker
 
 import (
+	"bytes"
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
@@ -67,6 +69,18 @@ func RebaseStandbyImport(stage, from, to string, jailed bool, cfg hypervisor.VMC
 		state := snapshotStatePath(filepath.Join(stage, "snapshots", "snapshot-latest"))
 		if _, err := rewriteSnapshotStatePathsForFork(state, rewrites); err != nil {
 			return err
+		}
+		// An unjailed restore opens the disk paths recorded in the state. Images can
+		// be laid out differently on each host, so a prefix rewrite alone does not
+		// prove the state names this host's files.
+		data, err := os.ReadFile(state)
+		if err != nil {
+			return err
+		}
+		for _, disk := range cfg.Disks {
+			if !bytes.Contains(data, []byte(disk.Path)) {
+				return fmt.Errorf("snapshot state does not reference target disk %s", disk.Path)
+			}
 		}
 	}
 	clearSnapshotSourceAlias(meta)

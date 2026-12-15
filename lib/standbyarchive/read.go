@@ -181,30 +181,33 @@ func (a *Reader) Close() { a.decoder.Close() }
 
 type sparseOutput struct {
 	file      *os.File
+	pos       int64
 	remaining int64
 }
 
+// Write skips all-zero BlockSize blocks, aligned to the file, to keep holes. The
+// writer widened every extent to whole blocks, so a block holding any data lies
+// inside an extent and the stored bytes never exceed AllocatedBytes.
 func (w *sparseOutput) Write(data []byte) (int, error) {
-	// io.CopyN supplies 32 KiB buffers (except at EOF). Check at filesystem
-	// block granularity to preserve holes without writing zero-filled blocks.
-	var zeros [4096]byte
+	var zeros [BlockSize]byte
 	for offset := 0; offset < len(data); {
-		end := min(offset+len(zeros), len(data))
-		block := data[offset:end]
-		if bytes.Equal(block, zeros[:len(block)]) {
-			if _, err := w.file.Seek(int64(len(block)), io.SeekCurrent); err != nil {
+		n := min(len(data)-offset, int(BlockSize-w.pos%BlockSize))
+		block := data[offset : offset+n]
+		if bytes.Equal(block, zeros[:n]) {
+			if _, err := w.file.Seek(int64(n), io.SeekCurrent); err != nil {
 				return offset, err
 			}
 		} else {
-			w.remaining -= int64(len(block))
+			w.remaining -= int64(n)
 			if w.remaining < 0 {
 				return offset, fmt.Errorf("%w: sparse file exceeds allocated bytes", ErrInvalidArchive)
 			}
-			if n, err := w.file.Write(block); err != nil {
-				return offset + n, err
+			if written, err := w.file.Write(block); err != nil {
+				return offset + written, err
 			}
 		}
-		offset = end
+		w.pos += int64(n)
+		offset += n
 	}
 	return len(data), nil
 }

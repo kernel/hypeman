@@ -2,9 +2,11 @@ package instances
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc64"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -45,6 +47,25 @@ type importReadyImage struct {
 
 func (s importReadyImage) GetImage(context.Context, string) (*images.Image, error) { return s.img, nil }
 
+// firecrackerStateNaming returns a Firecracker snapshot state body that names
+// paths, followed by the CRC64 that makes the whole state check to zero.
+func firecrackerStateNaming(paths ...string) []byte {
+	body := []byte(strings.Join(paths, "\x00"))
+	sum := ^crc64.Update(^uint64(0), crc64.MakeTable(0x95ac9329ac4bc9b5), body)
+	return binary.LittleEndian.AppendUint64(body, sum)
+}
+
+func TestCleanStandbyImportStaging(t *testing.T) {
+	p := paths.New(t.TempDir())
+	require.NoError(t, CleanStandbyImportStaging(p), "no staging directory is not an error")
+	writeStandbyTestFile(t, filepath.Join(importStagingDir(p), "abc-1", standbyarchive.MetadataPath), []byte(`{"Id":"abc"}`))
+	writeStandbyTestFile(t, filepath.Join(importStagingDir(p), "def-2", "partial"), nil)
+	require.NoError(t, CleanStandbyImportStaging(p))
+	staged, err := os.ReadDir(importStagingDir(p))
+	require.NoError(t, err)
+	require.Empty(t, staged)
+}
+
 func TestStandbyImportAtomicPublish(t *testing.T) {
 	ctx := context.Background()
 	const id = "imported-instance"
@@ -64,15 +85,21 @@ func TestStandbyImportAtomicPublish(t *testing.T) {
 		Vcpus: 1, Size: 1 << 20, OverlaySize: 1 << 20, NetworkEnabled: true, VsockCID: 3}
 	data, err := json.Marshal(meta)
 	require.NoError(t, err)
+	// Match the target: a jailer-enabled target accepts only jailed snapshots.
+	jailed := testFirecrackerJailer.Enabled
+	restoreConfig := `{}`
+	if jailed {
+		restoreConfig = `{"jail":{"kernel_path":"/vmlinux","disks":[{"path":"a"},{"path":"b"},{"path":"c"}]}}`
+	}
 	for name, data := range map[string][]byte{
-		standbyarchive.MetadataPath: data, standbyarchive.ConfigPath: []byte(`{}`),
-		// Eight zeros are a valid empty state body + checksum for the path rewriter.
-		standbyarchive.StatePath: make([]byte, 8), standbyarchive.ConfigDiskPath: []byte("config"),
-		standbyarchive.OverlayPath: make([]byte, 1<<20), standbyarchive.MemoryPath: make([]byte, 1<<20),
+		standbyarchive.MetadataPath: data, standbyarchive.ConfigPath: []byte(restoreConfig),
+		standbyarchive.StatePath:      firecrackerStateNaming(src.ImageContentPath(digest), src.InstanceOverlay(id), src.InstanceConfigDisk(id)),
+		standbyarchive.ConfigDiskPath: []byte("config"),
+		standbyarchive.OverlayPath:    make([]byte, 1<<20), standbyarchive.MemoryPath: make([]byte, 1<<20),
 	} {
 		writeStandbyTestFile(t, filepath.Join(src.InstanceDir(id), name), data)
 	}
-	manifest := standbyarchive.Manifest{SchemaVersion: 1, InstanceID: id, SourceDataDir: src.DataDir(),
+	manifest := standbyarchive.Manifest{SchemaVersion: 1, InstanceID: id, SourceDataDir: src.DataDir(), Jailed: jailed,
 		FirecrackerVersion: meta.HypervisorVersion, KernelVersion: kernel, Platform: platform, ResolvedImage: image,
 		VCPUs: 1, MemoryBytes: meta.Size, OverlayBytes: meta.OverlaySize}
 	var interrupt atomic.Bool
@@ -113,6 +140,15 @@ func TestStandbyImportAtomicPublish(t *testing.T) {
 	require.Empty(t, staged)
 
 	interrupt.Store(false)
+	withVolume := meta
+	withVolume.Volumes = []VolumeAttachment{{VolumeID: "vol", MountPath: "/data", Readonly: true}}
+	volumeData, err := json.Marshal(withVolume)
+	require.NoError(t, err)
+	writeStandbyTestFile(t, filepath.Join(src.InstanceDir(id), standbyarchive.MetadataPath), volumeData)
+	_, err = m.ImportStandby(ctx, req)
+	require.ErrorIs(t, err, ErrNotSupported, "volumes cannot be shown to match on the target")
+	writeStandbyTestFile(t, filepath.Join(src.InstanceDir(id), standbyarchive.MetadataPath), data)
+
 	result, err := m.ImportStandby(ctx, req)
 	require.NoError(t, err)
 	require.True(t, result.Created)
