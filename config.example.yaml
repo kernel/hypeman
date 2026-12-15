@@ -221,3 +221,13 @@ data_dir: /var/lib/hypeman
 #   max_concurrent_pushes: 2     # concurrent outbound registry pushes
 #   push_timeout: 30m
 #   max_overlay_size: 100GB
+
+# Standby exports are served only on listen_address, which must be a private or
+# loopback IP address. Hypeman terminates TLS there and requires every client to
+# present a certificate issued by ca_file. Without listen_address nothing can be
+# exported. Certificate and key changes are picked up without a restart.
+# standby_transfer:
+#   listen_address: "10.0.0.5:4974"
+#   cert_file: /etc/hypeman/transfer/host.crt
+#   key_file: /etc/hypeman/transfer/host.key
+#   ca_file: /etc/hypeman/transfer/peers-ca.pem
