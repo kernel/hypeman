@@ -196,3 +196,16 @@ func TestStandbyExportLeavesCompressionState(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, staged)
 }
+
+func TestStandbyExportRejectsVolumes(t *testing.T) {
+	m, id := newExportFixture(t)
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	meta.Volumes = []VolumeAttachment{{VolumeID: "vol", MountPath: "/data", Readonly: true}}
+	require.NoError(t, m.saveMetadata(meta))
+	err = m.ExportStandby(context.Background(), id, func(context.Context, StandbyStream) error {
+		t.Fatal("export started for an instance with a volume")
+		return nil
+	})
+	require.ErrorIs(t, err, ErrInvalidState)
+}
