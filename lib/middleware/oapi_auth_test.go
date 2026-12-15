@@ -342,31 +342,54 @@ func TestJwtAuth_RegistryRoot(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	builder := generateRegistryToken(t, "test")
+	user := generateUserToken(t, "user")
+	reader := server.Token(t, accesstokentest.Claims("reader", "image:read"), nil)
+	writer := server.Token(t, accesstokentest.Claims("writer", "image:write"), nil)
+	basic := func(token string) string {
+		return "Basic " + base64.StdEncoding.EncodeToString([]byte(token+":"))
+	}
+	const ok, unauthorized, denied = http.StatusOK, http.StatusUnauthorized, http.StatusForbidden
 	for _, tt := range []struct {
-		name, auth string
-		want       int
+		name, method, auth string
+		want               int
 	}{
-		{"anonymous", "", http.StatusUnauthorized},
-		{"invalid", "Bearer invalid", http.StatusUnauthorized},
-		{"revoked", "Bearer " + revokedToken, http.StatusUnauthorized},
-		{"user", "Bearer " + generateUserToken(t, "user"), http.StatusOK},
-		{"builder", "Bearer " + builder, http.StatusOK},
-		{"basic", "Basic " + base64.StdEncoding.EncodeToString([]byte(builder+":")), http.StatusOK},
-		{"reader", "Bearer " + server.Token(t, accesstokentest.Claims("reader", "image:read"), nil), http.StatusOK},
-		{"unrelated scope", "Bearer " + server.Token(t, accesstokentest.Claims("other", "instance:read"), nil), http.StatusForbidden},
+		{"anonymous", http.MethodGet, "", unauthorized},
+		{"invalid", http.MethodGet, "Bearer invalid", unauthorized},
+		{"revoked", http.MethodGet, "Bearer " + revokedToken, unauthorized},
+		{"user", http.MethodGet, "Bearer " + user, ok},
+		{"user basic", http.MethodGet, basic(user), ok},
+		{"builder", http.MethodGet, "Bearer " + builder, ok},
+		{"builder put", http.MethodPut, "Bearer " + builder, ok},
+		{"builder basic", http.MethodGet, basic(builder), ok},
+		{"builder basic put", http.MethodPut, basic(builder), ok},
+		{"reader", http.MethodGet, "Bearer " + reader, ok},
+		{"reader basic", http.MethodGet, basic(reader), ok},
+		{"reader put", http.MethodPut, "Bearer " + reader, denied},
+		{"reader delete", http.MethodDelete, "Bearer " + reader, denied},
+		{"writer get", http.MethodGet, "Bearer " + writer, denied},
+		{"unrelated scope", http.MethodGet, "Bearer " + server.Token(t, accesstokentest.Claims("other", "instance:read"), nil), denied},
 	} {
+		results := map[string]*httptest.ResponseRecorder{}
 		for _, path := range []string{"/v2", "/v2/"} {
-			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req := httptest.NewRequest(tt.method, path, nil)
 			if tt.auth != "" {
 				req.Header.Set("Authorization", tt.auth)
 			}
 			rr := httptest.NewRecorder()
 			handler.ServeHTTP(rr, req)
-			assert.Equal(t, tt.want, rr.Code, "%s: %s", tt.name, path)
-			if tt.want == http.StatusUnauthorized {
+			results[path] = rr
+			assert.Equal(t, tt.want, rr.Code, "%s: %s %s", tt.name, tt.method, path)
+			switch tt.want {
+			case unauthorized:
 				assert.Contains(t, rr.Header().Get("WWW-Authenticate"), "/v2/token")
+			case denied:
+				assert.Contains(t, rr.Body.String(), `"code":"DENIED"`)
 			}
 		}
+		bare, slash := results["/v2"], results["/v2/"]
+		assert.Equal(t, slash.Code, bare.Code, "%s: %s /v2 and /v2/ differ", tt.name, tt.method)
+		assert.Equal(t, slash.Header().Get("WWW-Authenticate"), bare.Header().Get("WWW-Authenticate"), "%s: %s", tt.name, tt.method)
+		assert.Equal(t, slash.Body.String(), bare.Body.String(), "%s: %s", tt.name, tt.method)
 	}
 }
 
