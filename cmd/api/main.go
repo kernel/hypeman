@@ -757,18 +757,21 @@ func run() error {
 
 		var shutdownErrs []error
 
+		// Close the peering listener first. Dropping its connections cancels
+		// in-flight exports now, rather than letting them spend the shutdown
+		// budget the remaining steps need; a peer retries against the restarted host.
+		if peerSrv != nil {
+			if err := peerSrv.Close(); err != nil {
+				logger.Error("failed to close peering server", "error", err)
+				shutdownErrs = append(shutdownErrs, fmt.Errorf("close peering server: %w", err))
+			}
+		}
+
 		if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("failed to shutdown http server", "error", err)
 			shutdownErrs = append(shutdownErrs, fmt.Errorf("shutdown http server: %w", err))
 		} else {
 			logger.Info("http server shutdown complete")
-		}
-
-		if peerSrv != nil {
-			if err := peerSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Error("failed to shutdown peering server", "error", err)
-				shutdownErrs = append(shutdownErrs, fmt.Errorf("shutdown peering server: %w", err))
-			}
 		}
 
 		if err := metricsSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
