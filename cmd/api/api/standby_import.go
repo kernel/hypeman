@@ -83,7 +83,10 @@ func (s *ApiService) CancelInstanceImport(ctx context.Context, req oapi.CancelIn
 func (s *ApiService) standbyImportToOAPI(ctx context.Context, status *instances.StandbyImportStatus) oapi.StandbyImport {
 	out := oapi.StandbyImport{
 		Id: status.ID, ImportId: status.ImportID, State: oapi.StandbyImportState(status.State),
-		TransferBytes: status.TransferBytes, StartedAt: status.StartedAt, FinishedAt: status.FinishedAt,
+		TransferBytes: status.TransferBytes, FinishedAt: status.FinishedAt,
+	}
+	if !status.StartedAt.IsZero() {
+		out.StartedAt = &status.StartedAt
 	}
 	if e := status.Error; e != nil {
 		out.Error = &oapi.StandbyImportError{Code: e.Code, Message: e.Message, Retryable: e.Retryable}

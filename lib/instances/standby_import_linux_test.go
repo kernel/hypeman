@@ -480,3 +480,45 @@ func TestStandbyImportFailureContainment(t *testing.T) {
 	require.False(t, started)
 	require.Equal(t, status, again)
 }
+
+// Finished records are removed after importRecordTTL unless their import is running;
+// a succeeded import is then reported from the instance's import ID.
+func TestStandbyImportRecordGC(t *testing.T) {
+	dst := paths.New(t.TempDir())
+	cfg := &config.Config{Network: config.NetworkConfig{BridgeName: "testbr", SubnetCIDR: "172.31.254.0/24", SubnetGateway: "172.31.254.1"}}
+	m := NewManager(dst, importReadyImage{}, system.NewManager(dst), network.NewManager(dst, cfg, nil), nil, nil, ResourceLimits{}, hypervisor.TypeFirecracker, SnapshotPolicy{}, nil, nil).(*manager)
+	m.gcStandbyImportRecords(time.Now()) // no imports directory
+	old := time.Now().Add(-25 * time.Hour)
+	for _, status := range []StandbyImportStatus{
+		{ID: "old-failed", ImportID: "a", State: StandbyImportFailed},
+		{ID: "new-failed", ImportID: "b", State: StandbyImportFailed},
+		{ID: "old-succeeded", ImportID: "c", State: StandbyImportSucceeded},
+		{ID: "old-running", ImportID: "d", State: StandbyImportRunning},
+	} {
+		require.NoError(t, writeImportRecord(dst, &status))
+		if status.ID != "new-failed" {
+			require.NoError(t, os.Chtimes(importRecordPath(dst, status.ID), old, old))
+		}
+	}
+	writeStandbyTestFile(t, filepath.Join(dst.InstanceDir("old-succeeded"), standbyarchive.MetadataPath), []byte(`{"id":"old-succeeded","import_id":"c"}`))
+	m.imports.jobs["old-running"] = &standbyImportJob{done: make(chan struct{})}
+
+	m.gcStandbyImportRecords(time.Now())
+	for id, kept := range map[string]bool{"old-failed": false, "new-failed": true, "old-succeeded": false, "old-running": true} {
+		_, err := os.Stat(importRecordPath(dst, id))
+		require.Equal(t, kept, err == nil, id)
+	}
+	delete(m.imports.jobs, "old-running")
+	_, err := m.GetStandbyImport(context.Background(), "old-failed", 0)
+	require.ErrorIs(t, err, ErrNotFound)
+	status, err := m.GetStandbyImport(context.Background(), "old-succeeded", 0)
+	require.NoError(t, err)
+	require.Equal(t, &StandbyImportStatus{ID: "old-succeeded", ImportID: "c", State: StandbyImportSucceeded}, status)
+	m.standbyImportPeers = []string{"*.example.com"}
+	again, started, err := m.StartStandbyImport(context.Background(), StandbyImportRequest{
+		ID: "old-succeeded", ImportID: "c", SourceURL: "https://source.example.com/instances/old-succeeded/export", SourceBearerToken: "t",
+	})
+	require.NoError(t, err)
+	require.False(t, started, "the same import_id still returns the succeeded import")
+	require.Equal(t, status, again)
+}

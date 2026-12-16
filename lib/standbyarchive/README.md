@@ -36,7 +36,9 @@ Both hosts need a `peering` section:
 
 The export route is served only on the peering listener; the main API answers it
 with 404. The listener speaks HTTP/1.1, which moves multi-GiB bodies faster than
-HTTP/2. If it cannot bind, startup logs the error and the main API keeps serving.
+HTTP/2. If it cannot bind, or the certificate, key or CA cannot be loaded, startup
+logs an error and the main API keeps serving without peering: no exports are
+served, and with unloadable credentials every import is refused with 400.
 
 ## Export (source)
 
@@ -81,7 +83,9 @@ instance appears only when the import succeeds, already in `Standby`; there is n
 importing state.
 
 The status is kept in `<data_dir>/imports/<id>.json` until the instance is
-deleted. A failed import reports `error: {code, message, retryable}`:
+deleted, or for 24 hours after the import finishes; a sweep runs at startup and
+hourly. After that, a succeeded import is still reported from the instance,
+without times or `transfer_bytes`, until the instance first wakes. A failed import reports `error: {code, message, retryable}`:
 
 | Code | Retryable | Cause |
 |---|---|---|

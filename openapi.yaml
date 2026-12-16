@@ -909,8 +909,12 @@ components:
 
     StandbyImport:
       type: object
-      description: The latest standby import of an instance ID
-      required: [id, import_id, state, transfer_bytes, started_at]
+      description: |
+        The latest standby import of an instance ID. Its record is kept for 24 hours
+        after the import finishes, or until the instance is deleted. After that, a
+        succeeded import is still reported, without times or transfer_bytes, until
+        the instance first wakes.
+      required: [id, import_id, state, transfer_bytes]
       properties:
         id:
           type: string

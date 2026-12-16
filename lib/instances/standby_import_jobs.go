@@ -36,13 +36,16 @@ type StandbyImportError struct {
 
 // StandbyImportStatus is the latest import of an instance ID. It is kept in
 // <data_dir>/imports/<id>.json, so a failure or restart is still reported after
-// the job ends, and removed when the instance is deleted.
+// the job ends. The record is removed when the instance is deleted, or
+// importRecordTTL after the import finished. A succeeded import whose record is
+// gone is still reported from the instance's import ID, without times or bytes,
+// until the instance wakes.
 type StandbyImportStatus struct {
 	ID            string              `json:"id"`
 	ImportID      string              `json:"import_id"`
 	State         StandbyImportState  `json:"state"`
 	TransferBytes int64               `json:"transfer_bytes"`
-	StartedAt     time.Time           `json:"started_at"`
+	StartedAt     time.Time           `json:"started_at,omitzero"`
 	FinishedAt    *time.Time          `json:"finished_at,omitempty"`
 	Error         *StandbyImportError `json:"error,omitempty"`
 }
@@ -209,6 +212,11 @@ func (m *manager) GetStandbyImport(ctx context.Context, id string, wait time.Dur
 // write failed; it is reported as interrupted.
 func (m *manager) recordedImport(id string) (*StandbyImportStatus, error) {
 	status, err := readImportRecord(importRecordPath(m.paths, id))
+	if errors.Is(err, os.ErrNotExist) {
+		if importID := publishedImportID(m.paths, id); importID != "" {
+			return &StandbyImportStatus{ID: id, ImportID: importID, State: StandbyImportSucceeded}, nil
+		}
+	}
 	if err == nil && status.State == StandbyImportRunning {
 		status.State = StandbyImportFailed
 		status.Error = standbyImportFailure(errImportShutdown)
@@ -251,6 +259,54 @@ func (m *manager) ShutdownStandbyImports(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// importRecordTTL is how long a finished import's status record is kept.
+const importRecordTTL = 24 * time.Hour
+
+// StartStandbyImportGC removes finished import records older than importRecordTTL,
+// once now and then hourly until ctx ends.
+func (m *manager) StartStandbyImportGC(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			m.gcStandbyImportRecords(time.Now())
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+}
+
+// gcStandbyImportRecords removes records last written before now-importRecordTTL
+// whose import is not running. Stages are left to startup recovery.
+func (m *manager) gcStandbyImportRecords(now time.Time) {
+	m.imports.mu.Lock()
+	defer m.imports.mu.Unlock()
+	log := logger.FromContext(context.Background())
+	entries, err := os.ReadDir(importsDir(m.paths))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warn("failed to list standby import records", "error", err)
+		}
+		return
+	}
+	for _, entry := range entries {
+		id, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || entry.IsDir() || m.imports.jobs[id] != nil {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || now.Sub(info.ModTime()) < importRecordTTL {
+			continue
+		}
+		if err := os.Remove(filepath.Join(importsDir(m.paths), entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Warn("failed to remove standby import record", "instance_id", id, "error", err)
+		}
 	}
 }
 
@@ -370,12 +426,21 @@ func RecoverStandbyImports(p *paths.Paths) error {
 // importPublished reports whether the import's instance was published, which
 // happens just before its status is recorded as succeeded.
 func importPublished(p *paths.Paths, status *StandbyImportStatus) bool {
-	data, err := os.ReadFile(filepath.Join(p.InstanceDir(status.ID), standbyarchive.MetadataPath))
+	return publishedImportID(p, status.ID) == status.ImportID
+}
+
+// publishedImportID returns the import ID of instance id, which is set when an
+// import publishes it and cleared when it first wakes.
+func publishedImportID(p *paths.Paths, id string) string {
+	data, err := os.ReadFile(filepath.Join(p.InstanceDir(id), standbyarchive.MetadataPath))
 	if err != nil {
-		return false
+		return ""
 	}
 	var meta struct {
 		ImportID string `json:"import_id"`
 	}
-	return json.Unmarshal(data, &meta) == nil && meta.ImportID == status.ImportID
+	if json.Unmarshal(data, &meta) != nil {
+		return ""
+	}
+	return meta.ImportID
 }
