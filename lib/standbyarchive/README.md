@@ -86,10 +86,11 @@ deleted. A failed import reports `error: {code, message, retryable}`:
 | Code | Retryable | Cause |
 |---|---|---|
 | `canceled` | yes | `DELETE` on the import |
-| `interrupted` | yes | Hypeman shut down or restarted during the import |
+| `interrupted` | yes | Hypeman shut down or restarted during the import, or could not record its result |
 | `transfer_stalled` | yes | No data from the source for 5 minutes |
 | `source_interrupted` | yes | The export ended early: canceled by a wake, a dropped connection, or an export error |
 | `source_unavailable` | yes | The source refused: not in standby, export limit, unreachable |
+| `image_pulling` | yes | The target was still pulling the source's image; it keeps pulling in the background |
 | `insufficient_storage` | yes | Not enough disk for the archive plus 2 GiB |
 | `conflict` | no | The ID or name was taken during the import |
 | `invalid_request` | no | The request was refused after it started |

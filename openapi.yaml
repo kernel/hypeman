@@ -943,7 +943,7 @@ components:
           type: string
           description: |
             One of canceled, interrupted, transfer_stalled, source_interrupted,
-            source_unavailable, insufficient_storage, conflict, invalid_request,
+            source_unavailable, image_pulling, insufficient_storage, conflict, invalid_request,
             dependency_failed, incompatible_snapshot or internal_error.
         message:
           type: string

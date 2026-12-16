@@ -452,3 +452,31 @@ func TestStandbyImportCancelAndShutdown(t *testing.T) {
 	_, _, err = m.StartStandbyImport(ctx, other)
 	require.Error(t, err, "no imports start after shutdown")
 }
+
+// A still-pulling image is retryable, a panic fails only its import, and a
+// running record without a live job reads as interrupted.
+func TestStandbyImportFailureContainment(t *testing.T) {
+	pulling := standbyImportFailure(fmt.Errorf("%w: resolve source image: %w", ErrImportDependency, ErrImageNotReady))
+	require.Equal(t, "image_pulling", pulling.Code)
+	require.True(t, pulling.Retryable)
+
+	const id = "contained"
+	peer := standbyTestPeer(t, func(http.ResponseWriter, *http.Request) {})
+	dst := paths.New(filepath.Join(t.TempDir(), "dst"))
+	cfg := &config.Config{Network: config.NetworkConfig{BridgeName: "testbr", SubnetCIDR: "172.31.254.0/24", SubnetGateway: "172.31.254.1"}}
+	m := NewManager(dst, importReadyImage{}, system.NewManager(dst), network.NewManager(dst, cfg, nil), nil, nil, ResourceLimits{}, hypervisor.TypeFirecracker, SnapshotPolicy{}, nil, nil).(*manager)
+	req := StandbyImportRequest{ID: id, ImportID: "import-1", SourceURL: trustTestPeer(m, peer, id), SourceBearerToken: "test-token"}
+	m.standbyPullClient = nil // Do on a nil client panics
+	status := importAndWait(t, m, req)
+	require.Equal(t, "internal_error", status.Error.Code)
+
+	require.NoError(t, writeImportRecord(dst, &StandbyImportStatus{ID: id, ImportID: "import-2", State: StandbyImportRunning}))
+	status, err := m.GetStandbyImport(context.Background(), id, 0)
+	require.NoError(t, err)
+	require.Equal(t, StandbyImportFailed, status.State)
+	require.Equal(t, "interrupted", status.Error.Code)
+	again, started, err := m.StartStandbyImport(context.Background(), StandbyImportRequest{ID: id, ImportID: "import-2", SourceURL: req.SourceURL, SourceBearerToken: "test-token"})
+	require.NoError(t, err)
+	require.False(t, started)
+	require.Equal(t, status, again)
+}

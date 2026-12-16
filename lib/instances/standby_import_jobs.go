@@ -108,7 +108,7 @@ func (m *manager) StartStandbyImport(ctx context.Context, req StandbyImportReque
 		}
 		return nil, false, fmt.Errorf("%w: another import of this instance is running", ErrAlreadyExists)
 	}
-	prev, err := readImportRecord(importRecordPath(m.paths, req.ID))
+	prev, err := m.recordedImport(req.ID)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, false, err
 	}
@@ -140,7 +140,16 @@ func (m *manager) StartStandbyImport(ctx context.Context, req StandbyImportReque
 
 func (m *manager) runStandbyImport(ctx context.Context, job *standbyImportJob, req StandbyImportRequest) {
 	defer m.imports.wg.Done()
-	err := m.importStandby(ctx, req, &job.bytes)
+	err := func() (err error) {
+		// The job runs outside the HTTP recover middleware; a panic fails this
+		// import instead of the daemon.
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("standby import panicked: %v", r)
+			}
+		}()
+		return m.importStandby(ctx, req, &job.bytes)
+	}()
 	if cause := context.Cause(ctx); err != nil && (errors.Is(cause, errImportCanceled) || errors.Is(cause, errImportShutdown)) {
 		err = cause
 	}
@@ -188,9 +197,21 @@ func (m *manager) GetStandbyImport(ctx context.Context, id string, wait time.Dur
 	if job := m.imports.jobs[id]; job != nil {
 		return job.snapshot(), nil
 	}
-	status, err := readImportRecord(importRecordPath(m.paths, id))
+	status, err := m.recordedImport(id)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrNotFound
+	}
+	return status, err
+}
+
+// recordedImport reads the ID's stored status. It is called with imports.mu held
+// and no live job for the ID, so a running record means the job's final status
+// write failed; it is reported as interrupted.
+func (m *manager) recordedImport(id string) (*StandbyImportStatus, error) {
+	status, err := readImportRecord(importRecordPath(m.paths, id))
+	if err == nil && status.State == StandbyImportRunning {
+		status.State = StandbyImportFailed
+		status.Error = standbyImportFailure(errImportShutdown)
 	}
 	return status, err
 }
@@ -257,6 +278,8 @@ func standbyImportFailure(err error) *StandbyImportError {
 		return fail("source_interrupted", true, err.Error())
 	case errors.Is(err, ErrImportSource):
 		return fail("source_unavailable", true, err.Error())
+	case errors.Is(err, ErrImageNotReady):
+		return fail("image_pulling", true, err.Error())
 	case errors.Is(err, ErrImportDisk), errors.Is(err, unix.ENOSPC):
 		return fail("insufficient_storage", true, "insufficient disk for standby import")
 	case errors.Is(err, ErrAlreadyExists):

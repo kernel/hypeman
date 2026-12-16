@@ -91,7 +91,8 @@ func (m *manager) preflightStandbyImport(ctx context.Context, req StandbyImportR
 		img, err = m.imageManager.CreateImage(ctx, images.CreateImageRequest{Name: a.ResolvedImage, Platform: a.Platform})
 	}
 	if err == nil {
-		// Like create, a pull in progress fails fast; the caller retries with the same import_id.
+		// Like create, a pull in progress fails fast and continues in the background;
+		// the import fails as retryable image_pulling, and the caller retries with a new import_id.
 		img, err = awaitResolvedImage(ctx, m.imageManager, img, a.ResolvedImage, a.Platform, logger.FromContext(ctx))
 	}
 	if err != nil {
