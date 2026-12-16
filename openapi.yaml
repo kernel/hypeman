@@ -3093,7 +3093,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         504:
-          description: The export timed out before streaming started
+          description: The export made no progress for 5 minutes before streaming started
           content:
             application/json:
               schema:

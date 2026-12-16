@@ -17,12 +17,50 @@ import (
 
 type StandbyStream func(w io.Writer, begin func() error) error
 
+// transferIdleTimeout ends a standby export or import that moves no data for this
+// long. A large transfer on a slow link continues as long as it makes progress,
+// while a stalled peer is dropped. It is a variable so tests can shorten it.
+var transferIdleTimeout = 5 * time.Minute
+
+var errTransferStalled = fmt.Errorf("standby transfer made no progress: %w", context.DeadlineExceeded)
+
+// withIdleTimeout returns a context canceled with errTransferStalled once touch
+// has not been called for transferIdleTimeout, and a cancel that ends it early.
+func withIdleTimeout(ctx context.Context) (_ context.Context, touch func(), cancel context.CancelFunc) {
+	ctx, cancelCause := context.WithCancelCause(ctx)
+	idle := transferIdleTimeout
+	timer := time.AfterFunc(idle, func() { cancelCause(errTransferStalled) })
+	return ctx, func() { timer.Reset(idle) }, func() { timer.Stop(); cancelCause(context.Canceled) }
+}
+
+// stalledOr returns errTransferStalled when ctx ended because the transfer
+// stalled, so callers can tell a stall from a wake or a client cancel.
+func stalledOr(ctx context.Context, err error) error {
+	if err != nil && errors.Is(context.Cause(ctx), errTransferStalled) {
+		return errTransferStalled
+	}
+	return err
+}
+
+// progressWriter calls touch after each write.
+type progressWriter struct {
+	io.Writer
+	touch func()
+}
+
+func (w progressWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	w.touch()
+	return n, err
+}
+
 // ExportStandby holds a shared lock so readers can continue through preparation
 // and streaming. The export gate excludes mutations, including forks that use
 // a shared lock. Export leaves the snapshot's compression state as it found it.
-func (m *manager) ExportStandby(ctx context.Context, id string, stream func(context.Context, StandbyStream) error) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+func (m *manager) ExportStandby(ctx context.Context, id string, stream func(context.Context, StandbyStream) error) (err error) {
+	ctx, touch, cancel := withIdleTimeout(ctx)
 	defer cancel()
+	defer func() { err = stalledOr(ctx, err) }()
 	// Register before taking the lock: a write admitted after this point is refused
 	// or cancels the export, so no writer can queue behind the export's read lock
 	// and stall later readers.
@@ -44,7 +82,7 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 	if err != nil {
 		return err
 	}
-	sources, err := m.openExportSources(ctx, id)
+	sources, err := m.openExportSources(ctx, id, touch)
 	if err != nil {
 		return err
 	}
@@ -54,7 +92,7 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 		return err
 	}
 	return stream(ctx, func(w io.Writer, begin func() error) error {
-		return standbyarchive.Write(ctx, w, sources, manifest, begin)
+		return standbyarchive.Write(ctx, progressWriter{w, touch}, sources, manifest, begin)
 	})
 }
 
@@ -64,14 +102,14 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 // those descriptors. A pending or running compression job is left alone: it
 // unlinks the raw memory only after the compressed file is in place, and an open
 // descriptor keeps the raw contents readable.
-func (m *manager) openExportSources(ctx context.Context, id string) (standbyarchive.Sources, error) {
+func (m *manager) openExportSources(ctx context.Context, id string, touch func()) (standbyarchive.Sources, error) {
 	dir := m.paths.InstanceDir(id)
 	snapshotDir := m.paths.InstanceSnapshotLatest(id)
 	var memory *os.File
 	var compressed *os.File
 	if _, err := os.Stat(filepath.Join(snapshotDir, "memory")); errors.Is(err, os.ErrNotExist) {
 		var err error
-		memory, compressed, err = m.decompressExportMemory(ctx, id, snapshotDir)
+		memory, compressed, err = m.decompressExportMemory(ctx, id, snapshotDir, touch)
 		if err != nil {
 			return nil, err
 		}
@@ -97,7 +135,7 @@ func (m *manager) openExportSources(ctx context.Context, id string) (standbyarch
 // decompressExportMemory decompresses the snapshot's compressed memory into an
 // unlinked staging file, so the copy disappears when the export ends. It returns
 // the copy and the compressed file it read.
-func (m *manager) decompressExportMemory(ctx context.Context, id, snapshotDir string) (memory, compressed *os.File, err error) {
+func (m *manager) decompressExportMemory(ctx context.Context, id, snapshotDir string, touch func()) (memory, compressed *os.File, err error) {
 	path, algorithm, ok := findCompressedSnapshotMemoryFile(snapshotDir)
 	if !ok {
 		return nil, nil, fmt.Errorf("standby snapshot memory not found")
@@ -112,7 +150,7 @@ func (m *manager) decompressExportMemory(ctx context.Context, id, snapshotDir st
 	if err == nil {
 		err = os.Remove(memory.Name())
 		if err == nil {
-			err = decodeSnapshotMemory(ctx, &holeWriter{f: memory}, compressed, algorithm)
+			err = decodeSnapshotMemory(ctx, progressWriter{&holeWriter{f: memory}, touch}, compressed, algorithm)
 		}
 		if err == nil {
 			// Skipped zero blocks at the end leave the file short until truncated.

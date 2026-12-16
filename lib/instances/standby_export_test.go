@@ -265,3 +265,30 @@ func TestExportLimit(t *testing.T) {
 	require.NoError(t, <-finished)
 	require.NoError(t, m.registerExport("one-more", func() {}))
 }
+
+// A transfer has no fixed time limit: it continues while it makes progress and
+// ends with errTransferStalled once it stops.
+func TestTransferIdleTimeout(t *testing.T) {
+	saved := transferIdleTimeout
+	transferIdleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { transferIdleTimeout = saved })
+
+	ctx, touch, cancel := withIdleTimeout(context.Background())
+	defer cancel()
+	for range 12 { // 600ms of steady progress, three times the idle timeout
+		time.Sleep(50 * time.Millisecond)
+		touch()
+	}
+	require.NoError(t, ctx.Err(), "steady progress must keep the transfer alive")
+	<-ctx.Done()
+	require.ErrorIs(t, stalledOr(ctx, ctx.Err()), context.DeadlineExceeded)
+
+	// An export whose reader stops is ended as stalled, which the API answers 504.
+	m, id := newExportFixture(t)
+	err := m.ExportStandby(context.Background(), id, func(ctx context.Context, _ StandbyStream) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	require.ErrorIs(t, err, errTransferStalled)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
