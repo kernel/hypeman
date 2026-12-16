@@ -824,6 +824,12 @@ components:
           nullable: true
           description: Uncompressed memory payload size in bytes
           example: 4294967296
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Absolute time after which Hypeman deletes the snapshot, or null when it does not expire. Instances already forked or restored from it are not affected.
+          example: "2026-08-21T18:00:00Z"
 
     SnapshotCompressionConfig:
       type: object
@@ -872,6 +878,15 @@ components:
         compression:
           description: Compression settings to use for this snapshot. Overrides instance and server defaults.
           $ref: "#/components/schemas/SnapshotCompressionConfig"
+        ttl:
+          type: string
+          description: Relative lifetime from snapshot creation, in Go duration format. Hypeman deletes the snapshot once it expires. Use "0s" or omit both expiration fields to keep it until deleted. Mutually exclusive with expires_at.
+          example: "72h"
+        expires_at:
+          type: string
+          format: date-time
+          description: Absolute expiration time. Must be in the future and is mutually exclusive with ttl.
+          example: "2026-08-21T18:00:00Z"
 
     StopInstanceRequest:
       type: object

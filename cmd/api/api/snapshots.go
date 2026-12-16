@@ -38,12 +38,25 @@ func (s *ApiService) CreateInstanceSnapshot(ctx context.Context, request oapi.Cr
 			return oapi.CreateInstanceSnapshot400JSONResponse{Code: "invalid_snapshot_compression", Message: err.Error()}, nil
 		}
 	}
+	if request.Body.Ttl != nil && request.Body.ExpiresAt != nil {
+		return oapi.CreateInstanceSnapshot400JSONResponse{Code: "invalid_request", Message: "ttl and expires_at are mutually exclusive"}, nil
+	}
+	var ttl *time.Duration
+	if request.Body.Ttl != nil {
+		parsedTTL, err := parseTTL(*request.Body.Ttl)
+		if err != nil {
+			return oapi.CreateInstanceSnapshot400JSONResponse{Code: "invalid_ttl", Message: err.Error()}, nil
+		}
+		ttl = &parsedTTL
+	}
 
 	result, err := s.InstanceManager.CreateSnapshot(ctx, inst.Id, instances.CreateSnapshotRequest{
 		Kind:        instances.SnapshotKind(request.Body.Kind),
 		Name:        name,
 		Tags:        toMapTags(request.Body.Tags),
 		Compression: compression,
+		TTL:         ttl,
+		ExpiresAt:   request.Body.ExpiresAt,
 	})
 	if err != nil {
 		log := logger.FromContext(ctx)
@@ -52,6 +65,8 @@ func (s *ApiService) CreateInstanceSnapshot(ctx context.Context, request oapi.Cr
 			return oapi.CreateInstanceSnapshot404JSONResponse{Code: "not_found", Message: "instance not found"}, nil
 		case errors.Is(err, instances.ErrInvalidRequest):
 			return oapi.CreateInstanceSnapshot400JSONResponse{Code: "invalid_request", Message: err.Error()}, nil
+		case errors.Is(err, instances.ErrInvalidExpiresAt):
+			return oapi.CreateInstanceSnapshot400JSONResponse{Code: "invalid_expires_at", Message: err.Error()}, nil
 		case errors.Is(err, instances.ErrInvalidState), errors.Is(err, instances.ErrAlreadyExists):
 			return oapi.CreateInstanceSnapshot409JSONResponse{Code: "conflict", Message: err.Error()}, nil
 		case errors.Is(err, instances.ErrNotSupported):
@@ -340,6 +355,7 @@ func snapshotToOAPI(snapshot instances.Snapshot) oapi.Snapshot {
 		CreatedAt:          snapshot.CreatedAt,
 		SizeBytes:          snapshot.SizeBytes,
 		Name:               lo.ToPtr(snapshot.Name),
+		ExpiresAt:          snapshot.ExpiresAt,
 	}
 	if snapshot.CompressionState != "" {
 		state := oapi.SnapshotCompressionState(snapshot.CompressionState)
