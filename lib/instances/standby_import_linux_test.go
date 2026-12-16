@@ -182,11 +182,10 @@ func TestStandbyImportAtomicPublish(t *testing.T) {
 	require.ErrorIs(t, err, ErrAlreadyExists)
 }
 
-// Run with HYPEMAN_TEST_CROSS_HOST_STANDBY_MOVE=1 on a dedicated KVM test machine.
+// Exports a running Firecracker guest put in standby, imports it into a second
+// manager with its own data directory and subnet, and resumes it there. It runs
+// wherever /dev/kvm is available, including the CI KVM runner.
 func TestCrossHostStandbyMove(t *testing.T) {
-	if os.Getenv("HYPEMAN_TEST_CROSS_HOST_STANDBY_MOVE") == "" {
-		t.Skip("set HYPEMAN_TEST_CROSS_HOST_STANDBY_MOVE=1 to exercise Firecracker")
-	}
 	requireFirecrackerIntegrationPrereqs(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
