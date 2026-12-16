@@ -43,25 +43,28 @@ func TestStandbyTransferBetweenDaemons(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(root)) })
 
-	const srcIP, dstIP = "127.0.0.2", "127.0.0.3"
+	// Peers are trusted by certificate name: the source is dialed as localhost,
+	// and the target's certificate names it under hypeman.test.
+	const srcIP, dstIP, dstName = "127.0.0.2", "127.0.0.3", "target.hypeman.test"
+	peers := []string{"localhost", "*.hypeman.test"}
 	ca := peertlstest.NewCA(t, root, "peers")
-	srcCert, srcKey := ca.Issue(t, root, srcIP, 2)
-	dstCert, dstKey := ca.Issue(t, root, dstIP, 3)
+	srcCert, srcKey := ca.Issue(t, root, "localhost", 2)
+	dstCert, dstKey := ca.Issue(t, root, dstName, 3)
 	transferPort := freePort(t)
-	origin := fmt.Sprintf("https://%s:%d", srcIP, transferPort)
-	src := newTransferDaemon(t, binary, filepath.Join(root, "src"), srcIP, fmt.Sprintf(`standby_transfer:
-  listen_address: "%s:%d"
+	origin := fmt.Sprintf("https://localhost:%d", transferPort)
+	src := newTransferDaemon(t, binary, filepath.Join(root, "src"), srcIP, fmt.Sprintf(`peering:
+  listen_address: "127.0.0.1:%d"
   cert_file: %q
   key_file: %q
   ca_file: %q
-`, srcIP, transferPort, srcCert, srcKey, ca.File))
-	dst := newTransferDaemon(t, binary, filepath.Join(root, "dst"), dstIP, fmt.Sprintf(`standby_transfer:
+  peers: [%q, %q]
+`, transferPort, srcCert, srcKey, ca.File, peers[0], peers[1]))
+	dst := newTransferDaemon(t, binary, filepath.Join(root, "dst"), dstIP, fmt.Sprintf(`peering:
   cert_file: %q
   key_file: %q
   ca_file: %q
-instances:
-  standby_import_sources: [%q]
-`, dstCert, dstKey, ca.File, origin))
+  peers: [%q, %q]
+`, dstCert, dstKey, ca.File, peers[0], peers[1]))
 
 	const image = "docker.io/library/alpine:latest"
 	for _, d := range []transferDaemon{src, dst} {
@@ -105,9 +108,9 @@ instances:
 	require.NoError(t, err)
 	req.Header.Set("Authorization", "Bearer "+exportToken)
 	_, err = noCert.Do(req)
-	require.Error(t, err, "the transfer listener must refuse a client without a peer certificate")
+	require.Error(t, err, "the peering listener must refuse a client without a peer certificate")
 
-	peer, err := peertls.Load(dstCert, dstKey, ca.File)
+	peer, err := peertls.Load(dstCert, dstKey, ca.File, peers)
 	require.NoError(t, err)
 	withCert := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: peer.ClientConfig()}}
 	req.Header.Set("Authorization", "Bearer "+src.token)
@@ -135,7 +138,7 @@ instances:
 	auditLog, err := os.ReadFile(filepath.Join(src.root, "hypeman.log"))
 	require.NoError(t, err)
 	require.Contains(t, string(auditLog), "standby export audit")
-	require.Contains(t, string(auditLog), "CN="+dstIP)
+	require.Contains(t, string(auditLog), "CN="+dstName)
 }
 
 type transferDaemon struct {
