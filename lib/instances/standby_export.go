@@ -132,9 +132,9 @@ func (m *manager) openExportSources(ctx context.Context, id string, touch func()
 	return standbyarchive.OpenWithMemory(dir, memory)
 }
 
-// decompressExportMemory decompresses the snapshot's compressed memory into an
-// unlinked staging file, so the copy disappears when the export ends. It returns
-// the copy and the compressed file it read.
+// decompressExportMemory decompresses the snapshot's compressed memory into a file
+// in the guest's directory that is unlinked as soon as it is created, so the copy
+// disappears when the export ends. It returns the copy and the compressed file it read.
 func (m *manager) decompressExportMemory(ctx context.Context, id, snapshotDir string, touch func()) (memory, compressed *os.File, err error) {
 	path, algorithm, ok := findCompressedSnapshotMemoryFile(snapshotDir)
 	if !ok {
@@ -143,10 +143,7 @@ func (m *manager) decompressExportMemory(ctx context.Context, id, snapshotDir st
 	if compressed, err = os.Open(path); err != nil {
 		return nil, nil, err
 	}
-	staging := m.exportStagingDir()
-	if err = os.MkdirAll(staging, 0700); err == nil {
-		memory, err = os.CreateTemp(staging, id+"-*")
-	}
+	memory, err = os.CreateTemp(m.paths.InstanceDir(id), ".export-memory-*")
 	if err == nil {
 		err = os.Remove(memory.Name())
 		if err == nil {
@@ -195,10 +192,6 @@ func (w *holeWriter) Write(data []byte) (int, error) {
 		offset += n
 	}
 	return len(data), nil
-}
-
-func (m *manager) exportStagingDir() string {
-	return filepath.Join(m.paths.DataDir(), "export-staging")
 }
 
 // maxConcurrentExports is the number of standby exports a host runs at once.

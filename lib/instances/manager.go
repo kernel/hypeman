@@ -315,10 +315,6 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 	if err := m.recoverPendingStandbyCompressionJobs(context.Background()); err != nil {
 		logger.FromContext(context.Background()).WarnContext(context.Background(), "failed to recover pending standby compression jobs", "error", err)
 	}
-	// Export staging holds only unlinked or abandoned decompressed copies.
-	if err := os.RemoveAll(m.exportStagingDir()); err != nil {
-		logger.FromContext(context.Background()).WarnContext(context.Background(), "failed to clean standby export staging", "error", err)
-	}
 	// An interrupted macOS restore can leave the previous disk parked in staging. Failure
 	// is logged here; each restore retries recovery for its own instance before swapping.
 	if err := m.recoverMacOSRestoreStaging(""); err != nil {

@@ -208,9 +208,9 @@ func TestStandbyExportLeavesCompressionState(t *testing.T) {
 	meta, err = m.loadMetadata(id)
 	require.NoError(t, err)
 	require.Equal(t, plan, meta.PendingStandbyCompression)
-	staged, err := os.ReadDir(m.exportStagingDir())
+	leftovers, err := filepath.Glob(filepath.Join(m.paths.InstanceDir(id), ".export-memory-*"))
 	require.NoError(t, err)
-	require.Empty(t, staged)
+	require.Empty(t, leftovers, "the decompressed copy is unlinked")
 }
 
 func TestStandbyExportRejectsVolumes(t *testing.T) {
