@@ -726,11 +726,11 @@ func run() error {
 	})
 
 	if peerSrv != nil {
+		// Peering is optional: if its listener fails, the rest of the API keeps serving.
 		grp.Go(func() error {
 			logger.Info("starting peering listener", "addr", peerSrv.Addr)
 			if err := peerSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Error("peering server error", "error", err)
-				return err
+				logger.Error("peering listener stopped; peer routes are unavailable", "addr", peerSrv.Addr, "error", err)
 			}
 			return nil
 		})
