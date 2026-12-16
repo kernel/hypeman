@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -76,9 +77,11 @@ func newPeerServer(cfg config.PeeringConfig, routes func(chi.Router)) (*http.Ser
 	r := chi.NewRouter()
 	routes(r)
 	return &http.Server{
-		Addr:              cfg.ListenAddress,
-		Handler:           r,
-		TLSConfig:         creds.ServerConfig(),
+		Addr:      cfg.ListenAddress,
+		Handler:   r,
+		TLSConfig: creds.ServerConfig(),
+		// HTTP/1.1 only: it moves multi-GiB export bodies markedly faster than HTTP/2.
+		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){},
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}, nil

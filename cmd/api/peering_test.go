@@ -41,7 +41,7 @@ func TestPeerServerRequiresPeerCertificate(t *testing.T) {
 		dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, addr)
 		}
-		client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg, DialContext: dial}, Timeout: 5 * time.Second}
+		client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg, DialContext: dial, ForceAttemptHTTP2: true}, Timeout: 5 * time.Second}
 		return client.Get("https://source.peer.test/instances/abc/export")
 	}
 	pem, err := os.ReadFile(ca.File)
@@ -58,4 +58,5 @@ func TestPeerServerRequiresPeerCertificate(t *testing.T) {
 	require.NoError(t, err)
 	resp.Body.Close()
 	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	require.Equal(t, 1, resp.ProtoMajor, "peering serves HTTP/1.1 even to a client that offers HTTP/2")
 }
