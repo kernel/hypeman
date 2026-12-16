@@ -9,22 +9,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
 
+	"github.com/kernel/hypeman/lib/peertls"
 	"github.com/kernel/hypeman/lib/standbyarchive"
 	"golang.org/x/sys/unix"
 )
-
-// Config validation rejects malformed sources, so dropping them cannot widen trust.
-func canonicalStandbyOrigins(sources []string) []string {
-	origins := make([]string, 0, len(sources))
-	for _, source := range sources {
-		if origin, err := standbyarchive.CanonicalOrigin(source); err == nil {
-			origins = append(origins, origin)
-		}
-	}
-	return origins
-}
 
 func newStandbyPullClient(tlsConfig *tls.Config) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -42,9 +31,9 @@ func (m *manager) pullStandbyExport(ctx context.Context, req StandbyImportReques
 		u.EscapedPath() != "/instances/"+req.ID+"/export" || req.SourceBearerToken == "" {
 		return nil, fmt.Errorf("%w: source_url must be an HTTPS export URL for id, with a bearer token", ErrInvalidRequest)
 	}
-	origin, err := standbyarchive.CanonicalOrigin(u.Scheme + "://" + u.Host)
-	if err != nil || !slices.Contains(m.standbyImportSources, origin) {
-		return nil, fmt.Errorf("%w: source origin is not a trusted standby peer", ErrInvalidRequest)
+	// Checked before dialing; the TLS client config checks the same patterns again.
+	if !peertls.MatchPeer(m.standbyImportPeers, u.Hostname()) {
+		return nil, fmt.Errorf("%w: source host does not match peering.peers", ErrInvalidRequest)
 	}
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -71,6 +60,8 @@ func (m *manager) pullStandbyExport(ctx context.Context, req StandbyImportReques
 		return nil, ErrImportSourceCanceled
 	case http.StatusConflict:
 		return nil, fmt.Errorf("%w: source instance is not in standby", ErrImportSource)
+	case http.StatusServiceUnavailable:
+		return nil, fmt.Errorf("%w: source is at its export limit; retry later", ErrImportSource)
 	}
 	return nil, fmt.Errorf("%w: unexpected source response (%d)", ErrImportSource, resp.StatusCode)
 }

@@ -17,8 +17,8 @@ import (
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/kernel/hypeman/lib/accesstoken"
 	"github.com/kernel/hypeman/lib/jwtauth"
+	"github.com/kernel/hypeman/lib/peertls"
 	"github.com/kernel/hypeman/lib/snapshot"
-	"github.com/kernel/hypeman/lib/standbyarchive"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/env"
 	"github.com/knadh/koanf/providers/file"
@@ -178,24 +178,23 @@ type BuildersConfig struct {
 	IdleTTLDuration   time.Duration `koanf:"-"`        // parsed by Validate
 }
 
-// StandbyTransferConfig configures host-to-host standby transfers. Hypeman serves
-// GET /instances/{id}/export only on ListenAddress, a private address, with TLS
-// terminated in hypeman, and requires each client to present a certificate issued
-// by CAFile. Without ListenAddress no instance can be exported. The same
-// certificate authenticates this host when it pulls an import, so it needs both
-// server and client authentication extended key usages.
-type StandbyTransferConfig struct {
-	ListenAddress string `koanf:"listen_address"`
-	CertFile      string `koanf:"cert_file"`
-	KeyFile       string `koanf:"key_file"`
-	CAFile        string `koanf:"ca_file"`
+// PeeringConfig configures the host-to-host channel used by features such as
+// standby transfer. Hypeman serves peer routes only on ListenAddress, a private
+// address, with TLS terminated in hypeman. Peers authenticate with certificates
+// issued by CAFile, and a peer's certificate name must match one of Peers, in
+// both directions. Without ListenAddress no peer route is served.
+type PeeringConfig struct {
+	ListenAddress string   `koanf:"listen_address"`
+	CertFile      string   `koanf:"cert_file"`
+	KeyFile       string   `koanf:"key_file"`
+	CAFile        string   `koanf:"ca_file"`
+	Peers         []string `koanf:"peers"`
 }
 
 // InstancesConfig holds instance-manager internal settings.
 type InstancesConfig struct {
-	StandbyImportSources          []string `koanf:"standby_import_sources"`
-	StandbyImportAllowCPUMismatch bool     `koanf:"standby_import_allow_cpu_mismatch"`
-	LifecycleEventBufferSize      int      `koanf:"lifecycle_event_buffer_size"`
+	StandbyImportAllowCPUMismatch bool `koanf:"standby_import_allow_cpu_mismatch"`
+	LifecycleEventBufferSize      int  `koanf:"lifecycle_event_buffer_size"`
 }
 
 // AutoStandbyConfig holds auto-standby controller settings.
@@ -337,7 +336,7 @@ type Config struct {
 	Build            BuildConfig            `koanf:"build"`
 	Builders         BuildersConfig         `koanf:"builders"`
 	Instances        InstancesConfig        `koanf:"instances"`
-	StandbyTransfer  StandbyTransferConfig  `koanf:"standby_transfer"`
+	Peering          PeeringConfig          `koanf:"peering"`
 	AutoStandby      AutoStandbyConfig      `koanf:"auto_standby"`
 	Registry         RegistryConfig         `koanf:"registry"`
 	Limits           LimitsConfig           `koanf:"limits"`
@@ -666,22 +665,30 @@ func expandHomePath(path string) string {
 // use for private networks.
 var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
 
-func (t StandbyTransferConfig) validate() error {
+func (t PeeringConfig) validate() error {
+	for i, pattern := range t.Peers {
+		if err := peertls.ValidatePattern(pattern); err != nil {
+			return fmt.Errorf("peering.peers[%d]: %w", i, err)
+		}
+	}
+	if t.ListenAddress == "" && len(t.Peers) == 0 {
+		return nil
+	}
+	if t.CertFile == "" || t.KeyFile == "" || t.CAFile == "" || len(t.Peers) == 0 {
+		return fmt.Errorf("peering.cert_file, key_file, ca_file and peers are all required to enable peering")
+	}
 	if t.ListenAddress == "" {
 		return nil
 	}
-	if t.CertFile == "" || t.KeyFile == "" || t.CAFile == "" {
-		return fmt.Errorf("standby_transfer.cert_file, key_file and ca_file are required with standby_transfer.listen_address")
-	}
 	host, _, err := net.SplitHostPort(t.ListenAddress)
 	if err != nil {
-		return fmt.Errorf("standby_transfer.listen_address: %w", err)
+		return fmt.Errorf("peering.listen_address: %w", err)
 	}
 	// Exports carry guest memory and disks, so the listener must never be reachable
 	// from a public network, even through a wildcard bind.
 	addr, err := netip.ParseAddr(host)
 	if err != nil || !(addr.IsPrivate() || addr.IsLoopback() || sharedAddressSpace.Contains(addr.Unmap())) {
-		return fmt.Errorf("standby_transfer.listen_address must be a private or loopback IP address, got %q", host)
+		return fmt.Errorf("peering.listen_address must be a private or loopback IP address, got %q", host)
 	}
 	return nil
 }
@@ -836,16 +843,8 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("hypervisor.firecracker_jailer.uid and gid must be > 0 when the jailer is enabled, got uid=%d gid=%d", jc.UID, jc.GID)
 		}
 	}
-	for i, source := range c.Instances.StandbyImportSources {
-		if _, err := standbyarchive.CanonicalOrigin(source); err != nil {
-			return fmt.Errorf("instances.standby_import_sources[%d]: %w", i, err)
-		}
-	}
-	if err := c.StandbyTransfer.validate(); err != nil {
+	if err := c.Peering.validate(); err != nil {
 		return err
-	}
-	if len(c.Instances.StandbyImportSources) > 0 && (c.StandbyTransfer.CertFile == "" || c.StandbyTransfer.KeyFile == "" || c.StandbyTransfer.CAFile == "") {
-		return fmt.Errorf("standby_transfer.cert_file, key_file and ca_file are required with instances.standby_import_sources")
 	}
 	if c.Instances.LifecycleEventBufferSize <= 0 {
 		return fmt.Errorf("instances.lifecycle_event_buffer_size must be positive, got %d", c.Instances.LifecycleEventBufferSize)

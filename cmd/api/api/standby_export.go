@@ -25,11 +25,11 @@ type standbyExportAudit struct {
 	clientCert string
 }
 
-// StandbyTransferHandler serves GET /instances/{id}/export on the standby transfer
+// StandbyExportHandler serves GET /instances/{id}/export on the peering
 // listener, where TLS terminates in hypeman and the client certificate has been
 // verified. It records one audit line per export on log, the access logger, so
 // audit records stay out of guest instance logs.
-func (s *ApiService) StandbyTransferHandler(log *slog.Logger) http.HandlerFunc {
+func (s *ApiService) StandbyExportHandler(log *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		audit := standbyExportAudit{logger: log, peerAddr: r.RemoteAddr}
 		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
@@ -47,10 +47,10 @@ func (s *ApiService) StandbyTransferHandler(log *slog.Logger) http.HandlerFunc {
 }
 
 // ExportInstance answers 404 on the main API listener. Exports are served only by
-// StandbyTransferHandler, which requires a peer client certificate.
+// StandbyExportHandler, which requires a peer client certificate.
 func (s *ApiService) ExportInstance(ctx context.Context, req oapi.ExportInstanceRequestObject) (oapi.ExportInstanceResponseObject, error) {
 	if _, ok := ctx.Value(standbyExportAuditKey{}).(standbyExportAudit); !ok {
-		return oapi.ExportInstance404JSONResponse{Code: "not_found", Message: "standby export is served only on the standby transfer listener"}, nil
+		return oapi.ExportInstance404JSONResponse{Code: "not_found", Message: "standby export is served only on the peering listener"}, nil
 	}
 	id := req.Id
 	if instance := mw.GetResolvedInstance[instances.Instance](ctx); instance != nil {
@@ -121,7 +121,7 @@ func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter
 		return nil
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		outcome = "canceled"
-	case errors.Is(err, instances.ErrNotFound), errors.Is(err, instances.ErrInvalidState):
+	case errors.Is(err, instances.ErrNotFound), errors.Is(err, instances.ErrInvalidState), errors.Is(err, instances.ErrExportLimit):
 		outcome = "rejected"
 	}
 	if started {
@@ -133,8 +133,12 @@ func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter
 	switch {
 	case errors.Is(err, instances.ErrNotFound):
 		return (oapi.ExportInstance404JSONResponse{Code: "not_found", Message: "instance not found"}).VisitExportInstanceResponse(w)
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, instances.ErrInvalidState):
+	case errors.Is(err, context.DeadlineExceeded):
+		return (oapi.ExportInstance504JSONResponse{Code: "timeout", Message: "standby export timed out before streaming"}).VisitExportInstanceResponse(w)
+	case errors.Is(err, context.Canceled), errors.Is(err, instances.ErrInvalidState):
 		return (oapi.ExportInstance409JSONResponse{Code: "conflict", Message: err.Error()}).VisitExportInstanceResponse(w)
+	case errors.Is(err, instances.ErrExportLimit):
+		return (oapi.ExportInstance503JSONResponse{Code: "export_limit", Message: err.Error()}).VisitExportInstanceResponse(w)
 	default:
 		logger.FromContext(r.ctx).ErrorContext(r.ctx, "standby export failed", "instance_id", r.id, "error", err)
 		return (oapi.ExportInstance500JSONResponse{Code: "internal_error", Message: "standby export failed"}).VisitExportInstanceResponse(w)

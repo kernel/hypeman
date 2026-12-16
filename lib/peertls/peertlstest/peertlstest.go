@@ -1,4 +1,4 @@
-// Package peertlstest issues certificates for standby transfer TLS tests.
+// Package peertlstest issues certificates for peering TLS tests.
 package peertlstest
 
 import (

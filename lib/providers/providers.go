@@ -137,17 +137,16 @@ func ProvideInstanceManager(p *paths.Paths, cfg *config.Config, imageManager ima
 		slog.Warn("failed to clean interrupted standby imports", "error", err)
 	}
 	var standbyPullTLS *tls.Config
-	if len(cfg.Instances.StandbyImportSources) > 0 {
-		transfer := cfg.StandbyTransfer
-		creds, err := peertls.Load(transfer.CertFile, transfer.KeyFile, transfer.CAFile)
+	if peering := cfg.Peering; len(peering.Peers) > 0 {
+		creds, err := peertls.Load(peering.CertFile, peering.KeyFile, peering.CAFile, peering.Peers)
 		if err != nil {
-			return nil, fmt.Errorf("load standby transfer credentials: %w", err)
+			return nil, fmt.Errorf("load peering credentials: %w", err)
 		}
 		standbyPullTLS = creds.ClientConfig()
 	}
 	managerConfig := instances.ManagerConfig{
 		StandbyPullTLS:                standbyPullTLS,
-		StandbyImportSources:          cfg.Instances.StandbyImportSources,
+		StandbyImportPeers:            cfg.Peering.Peers,
 		StandbyImportAllowCPUMismatch: cfg.Instances.StandbyImportAllowCPUMismatch,
 		MacOSOnly:                     cfg.MacOSOnly,
 		MacOSGuestSubnet:              macOSGuestSubnet,

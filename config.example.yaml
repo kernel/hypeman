@@ -222,21 +222,23 @@ data_dir: /var/lib/hypeman
 #   push_timeout: 30m
 #   max_overlay_size: 100GB
 
-# Standby exports are served only on listen_address, which must be a private or
-# loopback IP address. Hypeman terminates TLS there and requires every client to
-# present a certificate issued by ca_file. Without listen_address nothing can be
-# exported. The same certificate authenticates this host when it imports, so
-# issue it with both serverAuth and clientAuth usages. Certificate and key
-# changes are picked up without a restart.
-# standby_transfer:
-#   listen_address: "10.0.0.5:4974"
-#   cert_file: /etc/hypeman/transfer/host.crt
-#   key_file: /etc/hypeman/transfer/host.key
-#   ca_file: /etc/hypeman/transfer/peers-ca.pem
+# Host-to-host peering, used by standby export. Peer routes are served only on
+# listen_address, which must be a private or loopback IP address. Hypeman
+# terminates TLS there and requires every client to present a certificate issued
+# by ca_file for a name matching one of peers; outbound, it dials only hostnames
+# matching peers. A "*" matches within the first label only, so adding a host
+# needs no config change on the others. Without listen_address nothing can be
+# exported. Certificate and key changes are picked up without a restart.
+# peering:
+#   listen_address: "10.0.0.5:4974"              # the only per-host value
+#   cert_file: /etc/hypeman/peering/host.crt     # issued for this host's peer name
+#   key_file: /etc/hypeman/peering/host.key
+#   ca_file: /etc/hypeman/peering/ca.pem
+#   peers:
+#     - "site-a-host-*.peer.example.internal"
 
-# Standby imports are disabled until trusted source origins are configured. Point
-# them at peers' standby transfer listeners. Only add peers trusted to supply VM
-# snapshots, including memory and disks. Requires the standby_transfer credentials.
+# Standby imports dial only peers matching peering.peers and need the peering
+# credentials. Only list peers trusted to supply VM snapshots, including memory
+# and disks.
 # instances:
-#   standby_import_sources: ["https://peer.example.com:4974"]
 #   standby_import_allow_cpu_mismatch: false

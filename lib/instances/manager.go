@@ -92,7 +92,7 @@ type ResourceLimits struct {
 
 // ManagerConfig holds non-resource manager behavior settings.
 type ManagerConfig struct {
-	StandbyImportSources              []string
+	StandbyImportPeers                []string // peering.peers patterns; a source hostname must match one
 	StandbyImportAllowCPUMismatch     bool
 	StandbyPullTLS                    *tls.Config // client certificate and trusted peer CA for imports
 	MacOSOnly                         bool
@@ -241,7 +241,7 @@ type manager struct {
 
 	vfioTermGrace time.Duration
 
-	standbyImportSources          []string
+	standbyImportPeers            []string
 	standbyImportAllowCPUMismatch bool
 	standbyPullClient             *http.Client
 
@@ -309,7 +309,7 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 		lifecycleEvents:          newLifecycleSubscribersWithBufferSize(managerConfig.LifecycleEventBufferSize),
 		guestAgentReadyProbe:     probeGuestAgentReady,
 
-		standbyImportSources:          canonicalStandbyOrigins(managerConfig.StandbyImportSources),
+		standbyImportPeers:            managerConfig.StandbyImportPeers,
 		standbyImportAllowCPUMismatch: managerConfig.StandbyImportAllowCPUMismatch,
 		standbyPullClient:             newStandbyPullClient(managerConfig.StandbyPullTLS),
 	}
