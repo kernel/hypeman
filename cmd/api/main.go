@@ -63,15 +63,15 @@ func timeoutNonStreamingRequests(timeout time.Duration) func(http.Handler) http.
 	}
 }
 
-// newStandbyTransferServer returns nil when no transfer listener is configured.
-// The server terminates TLS itself and requires a peer client certificate.
-func newStandbyTransferServer(cfg config.StandbyTransferConfig, routes func(chi.Router)) (*http.Server, error) {
+// newPeerServer returns nil when no peering listener is configured. The server
+// terminates TLS itself and requires a peer client certificate.
+func newPeerServer(cfg config.PeeringConfig, routes func(chi.Router)) (*http.Server, error) {
 	if cfg.ListenAddress == "" {
 		return nil, nil
 	}
-	creds, err := peertls.Load(cfg.CertFile, cfg.KeyFile, cfg.CAFile)
+	creds, err := peertls.Load(cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.Peers)
 	if err != nil {
-		return nil, fmt.Errorf("load standby transfer credentials: %w", err)
+		return nil, fmt.Errorf("load peering credentials: %w", err)
 	}
 	r := chi.NewRouter()
 	routes(r)
@@ -600,13 +600,13 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	transferSrv, err := newStandbyTransferServer(cfg.StandbyTransfer, func(r chi.Router) {
+	peerSrv, err := newPeerServer(cfg.Peering, func(r chi.Router) {
 		r.Use(middleware.RequestID, middleware.Recoverer, mw.InjectLogger(logger), mw.AccessLogger(accessLogger))
 		r.With(
 			mw.JwtAuth(jwtVerifier, revokedTokens),
 			scopes.RequireScope(scopes.InstanceExport),
 			mw.ResolveResource(app.ApiService.NewResolvers(), api.ResolverErrorResponder),
-		).Get("/instances/{id}/export", app.ApiService.StandbyTransferHandler(accessLogger))
+		).Get("/instances/{id}/export", app.ApiService.StandbyExportHandler(accessLogger))
 	})
 	if err != nil {
 		return err
@@ -725,11 +725,11 @@ func run() error {
 		return nil
 	})
 
-	if transferSrv != nil {
+	if peerSrv != nil {
 		grp.Go(func() error {
-			logger.Info("starting standby transfer listener", "addr", transferSrv.Addr)
-			if err := transferSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Error("standby transfer server error", "error", err)
+			logger.Info("starting peering listener", "addr", peerSrv.Addr)
+			if err := peerSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("peering server error", "error", err)
 				return err
 			}
 			return nil
@@ -764,10 +764,10 @@ func run() error {
 			logger.Info("http server shutdown complete")
 		}
 
-		if transferSrv != nil {
-			if err := transferSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Error("failed to shutdown standby transfer server", "error", err)
-				shutdownErrs = append(shutdownErrs, fmt.Errorf("shutdown standby transfer server: %w", err))
+		if peerSrv != nil {
+			if err := peerSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("failed to shutdown peering server", "error", err)
+				shutdownErrs = append(shutdownErrs, fmt.Errorf("shutdown peering server: %w", err))
 			}
 		}
 

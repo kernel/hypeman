@@ -25,11 +25,11 @@ type standbyExportAudit struct {
 	clientCert string
 }
 
-// StandbyTransferHandler serves GET /instances/{id}/export on the standby transfer
+// StandbyExportHandler serves GET /instances/{id}/export on the peering
 // listener, where TLS terminates in hypeman and the client certificate has been
 // verified. It records one audit line per export on log, the access logger, so
 // audit records stay out of guest instance logs.
-func (s *ApiService) StandbyTransferHandler(log *slog.Logger) http.HandlerFunc {
+func (s *ApiService) StandbyExportHandler(log *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		audit := standbyExportAudit{logger: log, peerAddr: r.RemoteAddr}
 		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
@@ -47,10 +47,10 @@ func (s *ApiService) StandbyTransferHandler(log *slog.Logger) http.HandlerFunc {
 }
 
 // ExportInstance answers 404 on the main API listener. Exports are served only by
-// StandbyTransferHandler, which requires a peer client certificate.
+// StandbyExportHandler, which requires a peer client certificate.
 func (s *ApiService) ExportInstance(ctx context.Context, req oapi.ExportInstanceRequestObject) (oapi.ExportInstanceResponseObject, error) {
 	if _, ok := ctx.Value(standbyExportAuditKey{}).(standbyExportAudit); !ok {
-		return oapi.ExportInstance404JSONResponse{Code: "not_found", Message: "standby export is served only on the standby transfer listener"}, nil
+		return oapi.ExportInstance404JSONResponse{Code: "not_found", Message: "standby export is served only on the peering listener"}, nil
 	}
 	id := req.Id
 	if instance := mw.GetResolvedInstance[instances.Instance](ctx); instance != nil {

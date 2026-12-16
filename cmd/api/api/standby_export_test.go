@@ -51,7 +51,7 @@ func TestStandbyExportCancellationUnblocksResponse(t *testing.T) {
 	defer cancel()
 	service := &ApiService{InstanceManager: blockedStandbyExporter{ctx: ctx}}
 	done := make(chan struct{})
-	handler := service.StandbyTransferHandler(slog.New(slog.DiscardHandler))
+	handler := service.StandbyExportHandler(slog.New(slog.DiscardHandler))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(done)
 		handler(w, r)
@@ -91,7 +91,7 @@ func TestStandbyExportRequiresExplicitScopeAndAudits(t *testing.T) {
 	service := &ApiService{InstanceManager: completeStandbyExporter{}}
 	router := chi.NewRouter()
 	router.With(mw.JwtAuth(verifier, nil), scopes.RequireScope(scopes.InstanceExport)).
-		Get("/instances/{id}/export", service.StandbyTransferHandler(slog.New(slog.NewJSONHandler(&logs, nil))))
+		Get("/instances/{id}/export", service.StandbyExportHandler(slog.New(slog.NewJSONHandler(&logs, nil))))
 
 	for _, tc := range []struct {
 		name        string
