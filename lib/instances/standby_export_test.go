@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -240,4 +241,27 @@ func TestStandbyExportDeregistersWhenLocked(t *testing.T) {
 	finish, err := m.admitInstanceMutation(id, false)
 	require.NoError(t, err)
 	finish()
+}
+
+// The host refuses an export above maxConcurrentExports, and admits one again once
+// a running export finishes.
+func TestExportLimit(t *testing.T) {
+	m, id := newExportFixture(t)
+	streaming, release := make(chan struct{}), make(chan struct{})
+	finished := make(chan error, 1)
+	go func() {
+		finished <- m.ExportStandby(context.Background(), id, func(context.Context, StandbyStream) error {
+			close(streaming)
+			<-release
+			return nil
+		})
+	}()
+	<-streaming
+	for i := 1; i < maxConcurrentExports; i++ {
+		require.NoError(t, m.registerExport(fmt.Sprintf("other-%d", i), func() {}))
+	}
+	require.ErrorIs(t, m.registerExport("one-more", func() {}), ErrExportLimit)
+	close(release)
+	require.NoError(t, <-finished)
+	require.NoError(t, m.registerExport("one-more", func() {}))
 }

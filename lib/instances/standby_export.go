@@ -163,6 +163,9 @@ func (m *manager) exportStagingDir() string {
 	return filepath.Join(m.paths.DataDir(), "export-staging")
 }
 
+// maxConcurrentExports is the number of standby exports a host runs at once.
+const maxConcurrentExports = 2
+
 // registerExport records cancel as the active export for id. It refuses when
 // another export or mutation is active or queued.
 func (m *manager) registerExport(id string, cancel context.CancelFunc) error {
@@ -170,6 +173,11 @@ func (m *manager) registerExport(id string, cancel context.CancelFunc) error {
 	defer m.exportMu.Unlock()
 	if m.instanceMutations[id] != 0 || m.activeExports[id] != nil {
 		return fmt.Errorf("%w: instance has an operation in progress", ErrInvalidState)
+	}
+	// Each export reads a multi-GiB memory file and uses about a core for zstd
+	// and SHA-256 on a host that is still serving guests.
+	if len(m.activeExports) >= maxConcurrentExports {
+		return fmt.Errorf("%w: %d exports already running", ErrExportLimit, maxConcurrentExports)
 	}
 	if m.activeExports == nil {
 		m.activeExports = make(map[string]context.CancelFunc)

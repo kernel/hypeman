@@ -121,7 +121,7 @@ func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter
 		return nil
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		outcome = "canceled"
-	case errors.Is(err, instances.ErrNotFound), errors.Is(err, instances.ErrInvalidState):
+	case errors.Is(err, instances.ErrNotFound), errors.Is(err, instances.ErrInvalidState), errors.Is(err, instances.ErrExportLimit):
 		outcome = "rejected"
 	}
 	if started {
@@ -135,6 +135,8 @@ func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter
 		return (oapi.ExportInstance404JSONResponse{Code: "not_found", Message: "instance not found"}).VisitExportInstanceResponse(w)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, instances.ErrInvalidState):
 		return (oapi.ExportInstance409JSONResponse{Code: "conflict", Message: err.Error()}).VisitExportInstanceResponse(w)
+	case errors.Is(err, instances.ErrExportLimit):
+		return (oapi.ExportInstance503JSONResponse{Code: "export_limit", Message: err.Error()}).VisitExportInstanceResponse(w)
 	default:
 		logger.FromContext(r.ctx).ErrorContext(r.ctx, "standby export failed", "instance_id", r.id, "error", err)
 		return (oapi.ExportInstance500JSONResponse{Code: "internal_error", Message: "standby export failed"}).VisitExportInstanceResponse(w)

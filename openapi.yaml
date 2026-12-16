@@ -3086,6 +3086,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        503:
+          description: The source host is already running its maximum number of exports; retry later
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /instances/{id}/standby:
     post:
