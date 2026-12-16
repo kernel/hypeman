@@ -144,7 +144,10 @@ type NetworkConfig struct {
 
 // VMInfo contains current VM state information
 type VMInfo struct {
-	State            VMState
+	State VMState
+	// RecoveryState, when set, is the backend execution state before any display
+	// fallbacks. Only a fresh observation is suitable for checkpoint recovery.
+	RecoveryState    VMState
 	MemoryActualSize *int64 // Current actual memory size in bytes (if available)
 }
 
@@ -152,6 +155,8 @@ type VMInfo struct {
 type VMState string
 
 const (
+	// StateUnknown means execution could not be confirmed.
+	StateUnknown VMState = "unknown"
 	// StateCreated means the VM is configured but not running
 	StateCreated VMState = "created"
 	// StateRunning means the VM is actively executing

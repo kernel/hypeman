@@ -216,7 +216,7 @@ func TestMacOSSnapshotConfigurationProbeAndPauseRecovery(t *testing.T) {
 	require.NoError(t, validateMacOSSaveRestoreSupport(context.Background(), stored, hv))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	require.NoError(t, resumeSnapshotAfterError(ctx, stored, hv))
+	require.NoError(t, resumeSnapshotAfterError(ctx, hv))
 	require.Equal(t, 1, hv.resumeCalls)
 }
 

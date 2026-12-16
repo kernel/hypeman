@@ -2,13 +2,27 @@ package qemu
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
 )
+
+// SnapshotVsockCID reads the address RestoreVM will pass to vhost-vsock.
+func SnapshotVsockCID(dir string) (int64, error) {
+	saved, err := loadVMConfig(dir)
+	if err != nil {
+		return 0, err
+	}
+	if saved.VsockCID < 3 || saved.VsockCID >= math.MaxUint32 {
+		return 0, fmt.Errorf("invalid QEMU checkpoint CID %d", saved.VsockCID)
+	}
+	return saved.VsockCID, nil
+}
 
 // PrepareFork prepares QEMU fork state by rewriting snapshot VM config when a
 // snapshot path is provided. For stopped forks (no snapshot), this is a no-op.
@@ -65,12 +79,41 @@ func (s *Starter) PrepareFork(ctx context.Context, req hypervisor.ForkPrepareReq
 	}
 
 	saved.VMConfig = cfg
-	if err := saveVMConfig(snapshotDir, saved); err != nil {
+	if err := replaceForkConfig(snapshotDir, saved); err != nil {
 		return hypervisor.ForkPrepareResult{}, fmt.Errorf("write qemu snapshot config: %w", err)
 	}
 	return hypervisor.ForkPrepareResult{
 		VsockCIDUpdated: req.VsockCID > 0,
 	}, nil
+}
+
+// A CID rewrite must leave either the old restore config or the new one,
+// including if the process or host dies before instance metadata is updated.
+func replaceForkConfig(dir string, config savedVMConfig) error {
+	tmp, err := os.CreateTemp(dir, ".qemu-config-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if err := json.NewEncoder(tmp).Encode(config); err != nil {
+		return err
+	}
+	if err := tmp.Chmod(0644); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), filepath.Join(dir, vmConfigFile)); err != nil {
+		return err
+	}
+	parent, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return parent.Sync()
 }
 
 func rewriteQEMUConfigPaths(cfg hypervisor.VMConfig, sourceDir, targetDir string) hypervisor.VMConfig {

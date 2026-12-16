@@ -185,7 +185,7 @@ func StartProcessWithArgs(ctx context.Context, p *paths.Paths, version CHVersion
 		cmd.Stdout = vmmLogFile
 		cmd.Stderr = vmmLogFile
 
-		err := cmd.Start()
+		err := hypervisor.StartVMMProcess(ctx, cmd)
 		if err == nil {
 			break
 		}

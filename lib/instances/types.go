@@ -100,6 +100,19 @@ type StoredMetadata struct {
 	// IdentityRekeyPending marks a macOS clone whose SSH host keys still come from its
 	// source. The next start rekeys them and clears the flag.
 	IdentityRekeyPending bool `json:"identity_rekey_pending,omitempty"`
+	// ForkPending marks a fork that has not yet reached the state its caller
+	// asked for. It is set when the fork's metadata is first saved and cleared
+	// when the fork request succeeds. A fork still marked at startup was cut
+	// short by a crash or kill, so its caller never got an answer; startup
+	// deletes it instead of leaving it behind holding its resources.
+	ForkPending bool `json:"fork_pending,omitempty"`
+	// Set on the original guest before a running fork takes it offline.
+	ForkSourceRestorePending bool `json:"fork_source_restore_pending,omitempty"`
+	// Only true after this fork's checkpoint is synced and before its source may run again.
+	ForkSourceCheckpointReady bool `json:"fork_source_checkpoint_ready,omitempty"`
+	// True until the allocator accepts a new fork's TAP name. Older records
+	// omit it, so recovery still checks for a TAP even without a saved IP.
+	ForkTAPUnallocated bool `json:"fork_tap_unallocated,omitempty"`
 
 	// Resources (matching Cloud Hypervisor terminology)
 	Size                     int64 // Base memory in bytes

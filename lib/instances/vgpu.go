@@ -404,12 +404,20 @@ func (m *manager) cleanupStartVGPU(ctx context.Context, current *StoredMetadata,
 	}
 	if err := m.destroyVGPUAssignment(ctx, vgpuAssignment(current)); err != nil {
 		logger.FromContext(ctx).WarnContext(ctx, "failed to reset vGPU during start cleanup", "instance_id", current.Id, "device_path", path, "error", err)
+		if current.ForkPending {
+			return // Pending-fork deletion retries the recorded claim.
+		}
 	}
 	m.vgpuAllocationMu.Lock()
 	defer m.vgpuAllocationMu.Unlock()
 	onDisk, err := m.loadMetadata(current.Id)
 	if err != nil || storedVGPUDevicePath(&onDisk.StoredMetadata) != path {
 		return
+	}
+	if current.ForkPending {
+		// Only retire the GPU claim. Deletion needs the latest launch and network record.
+		rollback = *onDisk
+		clearStoredVGPUDevice(&rollback.StoredMetadata)
 	}
 	if err := m.saveMetadata(&rollback); err != nil {
 		logger.FromContext(ctx).ErrorContext(ctx, "failed to restore metadata after vGPU cleanup", "instance_id", current.Id, "error", err)

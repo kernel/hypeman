@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/digitalocean/go-qemu/qemu"
+	"github.com/digitalocean/go-qemu/qmp/raw"
 	"github.com/kernel/hypeman/lib/hypervisor"
 )
 
@@ -77,38 +77,29 @@ func (q *QEMU) Shutdown(ctx context.Context) error {
 
 // GetVMInfo returns current VM state.
 func (q *QEMU) GetVMInfo(ctx context.Context) (*hypervisor.VMInfo, error) {
-	status, err := q.client.Status()
+	info, err := q.client.StatusInfo()
 	if err != nil {
 		removeClient(q)
 		return nil, fmt.Errorf("query status: %w", err)
 	}
 
-	// Map qemu.Status to hypervisor.VMState using typed enum comparison
-	var state hypervisor.VMState
-	switch status {
-	case qemu.StatusRunning:
-		state = hypervisor.StateRunning
-	case qemu.StatusPaused:
+	state := hypervisor.StateRunning // Keep live QEMU processes visible, including panicked guests.
+	recovery := hypervisor.StateUnknown
+	switch info.Status {
+	case raw.RunStateRunning:
+		if info.Running {
+			recovery = hypervisor.StateRunning
+		}
+	case raw.RunStatePaused, raw.RunStatePostmigrate:
+		state, recovery = hypervisor.StatePaused, hypervisor.StatePaused
+	case raw.RunStateInmigrate, raw.RunStateFinishMigrate, raw.RunStateSuspended:
 		state = hypervisor.StatePaused
-	case qemu.StatusShutdown:
-		state = hypervisor.StateShutdown
-	case qemu.StatusPreLaunch:
-		state = hypervisor.StateCreated
-	case qemu.StatusInMigrate, qemu.StatusPostMigrate, qemu.StatusFinishMigrate:
-		state = hypervisor.StatePaused
-	case qemu.StatusSuspended:
-		state = hypervisor.StatePaused
-	case qemu.StatusGuestPanicked, qemu.StatusIOError, qemu.StatusInternalError, qemu.StatusWatchdog:
-		// Error states - report as running so caller can investigate
-		state = hypervisor.StateRunning
-	default:
-		state = hypervisor.StateRunning
+	case raw.RunStatePrelaunch:
+		state, recovery = hypervisor.StateCreated, hypervisor.StateCreated
+	case raw.RunStateShutdown:
+		state, recovery = hypervisor.StateShutdown, hypervisor.StateShutdown
 	}
-
-	return &hypervisor.VMInfo{
-		State:            state,
-		MemoryActualSize: nil, // Not implemented in first pass
-	}, nil
+	return &hypervisor.VMInfo{State: state, RecoveryState: recovery}, nil
 }
 
 // Pause suspends VM execution.

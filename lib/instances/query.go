@@ -55,19 +55,27 @@ type stateResult struct {
 	BootMarkersHydrated bool
 }
 
+type stateQueryMode int
+
+const (
+	stateCached stateQueryMode = iota
+	stateHydrated
+	stateFresh
+)
+
 // deriveState determines instance state by checking socket and querying the hypervisor.
 // Returns StateUnknown with an error message if the socket exists but hypervisor is unreachable.
 func (m *manager) deriveState(ctx context.Context, stored *StoredMetadata) stateResult {
-	return m.deriveStateWithOptions(ctx, stored, true)
+	return m.deriveStateWithOptions(ctx, stored, stateHydrated)
 }
 
 // deriveStateWithoutHydration determines instance state without scanning serial logs
 // to hydrate missing boot markers.
 func (m *manager) deriveStateWithoutHydration(ctx context.Context, stored *StoredMetadata) stateResult {
-	return m.deriveStateWithOptions(ctx, stored, false)
+	return m.deriveStateWithOptions(ctx, stored, stateCached)
 }
 
-func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMetadata, hydrateBootMarkers bool) stateResult {
+func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMetadata, mode stateQueryMode) stateResult {
 	ctx, span := m.tracerOrDefault().Start(ctx, "instances.derive_state",
 		traceWithInstanceID(stored.Id),
 	)
@@ -90,7 +98,7 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 	// cache (populated by lifecycle events and prior queries) and falling
 	// back to a time-bounded /vm.info call.
 	var hvState hypervisor.VMState
-	if cached, ok := m.loadCachedHypervisorState(stored.Id); ok {
+	if cached, ok := m.loadCachedHypervisorState(stored.Id); ok && mode != stateFresh {
 		span.SetAttributes(attribute.Bool("hypervisor_state.cache_hit", true))
 		hvState = cached
 	} else {
@@ -130,6 +138,9 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 		}
 		hvState = info.State
 		m.storeCachedHypervisorState(stored.Id, hvState)
+		if mode == stateFresh && info.RecoveryState != "" {
+			hvState = info.RecoveryState
+		}
 	}
 
 	// 3. Map hypervisor state to our state
@@ -138,7 +149,7 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 		return stateResult{State: StateCreated}
 	case hypervisor.StateRunning:
 		hydrated := false
-		if hydrateBootMarkers {
+		if mode == stateHydrated {
 			hydrated = m.hydrateBootMarkersFromLogs(ctx, stored)
 		}
 		return stateResult{
@@ -540,20 +551,15 @@ func (m *manager) hasSnapshot(dataDir string) bool {
 
 // toInstance converts stored metadata to Instance with derived fields
 func (m *manager) toInstance(ctx context.Context, meta *metadata) Instance {
-	return m.toInstanceWithStateDerivation(ctx, meta, true)
+	return m.toInstanceWithStateDerivation(ctx, meta, stateHydrated)
 }
 
 func (m *manager) toInstanceWithoutHydration(ctx context.Context, meta *metadata) Instance {
-	return m.toInstanceWithStateDerivation(ctx, meta, false)
+	return m.toInstanceWithStateDerivation(ctx, meta, stateCached)
 }
 
-func (m *manager) toInstanceWithStateDerivation(ctx context.Context, meta *metadata, hydrateBootMarkers bool) Instance {
-	var result stateResult
-	if hydrateBootMarkers {
-		result = m.deriveState(ctx, &meta.StoredMetadata)
-	} else {
-		result = m.deriveStateWithoutHydration(ctx, &meta.StoredMetadata)
-	}
+func (m *manager) toInstanceWithStateDerivation(ctx context.Context, meta *metadata, mode stateQueryMode) Instance {
+	result := m.deriveStateWithOptions(ctx, &meta.StoredMetadata, mode)
 
 	inst := Instance{
 		StoredMetadata:      meta.StoredMetadata,
@@ -806,7 +812,7 @@ func (m *manager) listInstances(ctx context.Context) ([]Instance, error) {
 	log := logger.FromContext(ctx)
 	log.DebugContext(ctx, "listing all instances")
 
-	files, _, err := m.walkMetadataFiles(&timings)
+	files, _, err := m.walkCanonicalMetadataFiles(&timings)
 	if err != nil {
 		log.ErrorContext(ctx, "failed to list metadata files", "error", err)
 		return nil, err
@@ -822,7 +828,7 @@ func (m *manager) listInstances(ctx context.Context) ([]Instance, error) {
 		hydrateCtx, hydrateSpan := m.tracerOrDefault().Start(ctx, "instances.list_metadata.hydrate_one",
 			traceWithInstanceID(id),
 		)
-		meta, err := m.loadMetadataTimed(id, &timings)
+		inst, err := m.loadListedInstance(hydrateCtx, id, &timings)
 		if errors.Is(err, ErrNotFound) {
 			// Deleted between the directory walk and the read.
 			hydrateSpan.End()
@@ -835,9 +841,6 @@ func (m *manager) listInstances(ctx context.Context) ([]Instance, error) {
 			continue
 		}
 
-		hydrateStart := time.Now()
-		inst := m.toInstance(hydrateCtx, meta)
-		timings.lap(metadataScanStepHydrate, id, hydrateStart)
 		result = append(result, inst)
 		hydrateSpan.End()
 	}
@@ -845,6 +848,22 @@ func (m *manager) listInstances(ctx context.Context) ([]Instance, error) {
 	log.DebugContext(ctx, "listed instances", "count", len(result))
 	span.SetAttributes(attribute.Int("instances", len(result)))
 	return result, nil
+}
+
+// The socket and logs used to derive state must belong to the same guest as
+// the metadata. Release the alias lock between guests, not between these reads.
+func (m *manager) loadListedInstance(ctx context.Context, id string, timings *metadataScanTimings) (Instance, error) {
+	start := time.Now()
+	defer hypervisor.LockSnapshotSourceAliasReaders()()
+	timings.lap(metadataScanStepAliasLockWait, id, start)
+	meta, err := m.readMetadataWhileCanonical(id, timings)
+	if err != nil {
+		return Instance{}, err
+	}
+	start = time.Now()
+	inst := m.toInstance(ctx, meta)
+	timings.lap(metadataScanStepHydrate, id, start)
+	return inst, nil
 }
 
 // unknownInstance builds the placeholder returned for a guest directory whose
@@ -872,7 +891,7 @@ func (m *manager) findInstanceMetadataByExactName(ctx context.Context, name stri
 		span.End()
 	}()
 
-	files, _, err := m.walkMetadataFiles(&timings)
+	files, _, err := m.walkCanonicalMetadataFiles(&timings)
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
@@ -912,7 +931,7 @@ func (m *manager) findInstanceMetadataByNameOrIDPrefix(ctx context.Context, idOr
 		span.End()
 	}()
 
-	files, _, err := m.walkMetadataFiles(&timings)
+	files, _, err := m.walkCanonicalMetadataFiles(&timings)
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
