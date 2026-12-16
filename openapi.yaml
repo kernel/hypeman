@@ -3092,6 +3092,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        504:
+          description: The export timed out before streaming started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /instances/{id}/standby:
     post:

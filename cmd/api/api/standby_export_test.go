@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -141,4 +142,30 @@ func TestStandbyExportNotServedOnMainAPI(t *testing.T) {
 	resp, err := service.ExportInstance(context.Background(), oapi.ExportInstanceRequestObject{Id: "test"})
 	require.NoError(t, err)
 	require.IsType(t, oapi.ExportInstance404JSONResponse{}, resp)
+}
+
+type failingStandbyExporter struct {
+	instances.Manager
+	err error
+}
+
+func (m failingStandbyExporter) ExportStandby(context.Context, string, func(context.Context, instances.StandbyStream) error) error {
+	return m.err
+}
+
+// Importers branch on these codes: 409 means not exportable now, 503 means retry
+// later, and 504 means the source timed out before streaming.
+func TestStandbyExportErrorStatus(t *testing.T) {
+	for err, want := range map[error]int{
+		instances.ErrNotFound:                                 http.StatusNotFound,
+		fmt.Errorf("%w: busy", instances.ErrInvalidState):     http.StatusConflict,
+		context.Canceled:                                      http.StatusConflict,
+		fmt.Errorf("%w: 2 running", instances.ErrExportLimit): http.StatusServiceUnavailable,
+		context.DeadlineExceeded:                              http.StatusGatewayTimeout,
+	} {
+		rec := httptest.NewRecorder()
+		service := &ApiService{InstanceManager: failingStandbyExporter{err: err}}
+		service.StandbyExportHandler(slog.New(slog.DiscardHandler))(rec, httptest.NewRequest(http.MethodGet, "/instances/abc/export", nil))
+		require.Equal(t, want, rec.Code, err.Error())
+	}
 }

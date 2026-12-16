@@ -133,7 +133,9 @@ func (r standbyExportResponse) VisitExportInstanceResponse(w http.ResponseWriter
 	switch {
 	case errors.Is(err, instances.ErrNotFound):
 		return (oapi.ExportInstance404JSONResponse{Code: "not_found", Message: "instance not found"}).VisitExportInstanceResponse(w)
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, instances.ErrInvalidState):
+	case errors.Is(err, context.DeadlineExceeded):
+		return (oapi.ExportInstance504JSONResponse{Code: "timeout", Message: "standby export timed out before streaming"}).VisitExportInstanceResponse(w)
+	case errors.Is(err, context.Canceled), errors.Is(err, instances.ErrInvalidState):
 		return (oapi.ExportInstance409JSONResponse{Code: "conflict", Message: err.Error()}).VisitExportInstanceResponse(w)
 	case errors.Is(err, instances.ErrExportLimit):
 		return (oapi.ExportInstance503JSONResponse{Code: "export_limit", Message: err.Error()}).VisitExportInstanceResponse(w)
