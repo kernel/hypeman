@@ -85,6 +85,7 @@ func TestSecretSignedTokenCallers(t *testing.T) {
 	require.Equal(t, http.StatusOK, serve("198.51.100.1:5000", "/v2/", user), "a user token on the registry is counted once")
 	require.Equal(t, http.StatusOK, serve("198.51.100.3:5000", "/v2", user), "bare /v2 is the registry root")
 	require.Equal(t, http.StatusOK, serve("10.100.0.5:5000", "/v2/builds/build1/manifests/latest", builder))
+	require.Equal(t, http.StatusOK, serve("198.51.100.4:5000", "/v2", builder), "a builder token on bare /v2 is counted once")
 	require.Equal(t, http.StatusOK, serve("127.0.0.1:5000", "/instances", access))
 	require.Equal(t, http.StatusUnauthorized, serve("127.0.0.1:5000", "/instances", builder), "a rejected token is not counted")
 
@@ -105,12 +106,13 @@ func TestSecretSignedTokenCallers(t *testing.T) {
 	body.ServeHTTP(httptest.NewRecorder(), req)
 
 	assert.Equal(t, map[string]int64{
-		"api/guest/metro":         1,
-		"api/loopback/metro":      1,
-		"api/remote/ci":           1,
-		"registry/remote/metro":   2,
-		"builder/guest/builder-*": 1,
-		"api/remote/metro":        1,
+		"api/guest/metro":          1,
+		"api/loopback/metro":       1,
+		"api/remote/ci":            1,
+		"registry/remote/metro":    2,
+		"builder/guest/builder-*":  1,
+		"builder/remote/builder-*": 1,
+		"api/remote/metro":         1,
 	}, secretTokenRequests(t, reader))
 }
 
