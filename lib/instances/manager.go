@@ -244,6 +244,7 @@ type manager struct {
 	standbyImportPeers            []string
 	standbyImportAllowCPUMismatch bool
 	standbyPullClient             *http.Client
+	imports                       standbyImports
 
 	// Hypervisor support
 	vmStarters               map[hypervisor.Type]hypervisor.VMStarter
@@ -312,6 +313,7 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 		standbyImportPeers:            managerConfig.StandbyImportPeers,
 		standbyImportAllowCPUMismatch: managerConfig.StandbyImportAllowCPUMismatch,
 		standbyPullClient:             newStandbyPullClient(managerConfig.StandbyPullTLS),
+		imports:                       standbyImports{jobs: make(map[string]*standbyImportJob)},
 	}
 	m.deleteSnapshotFn = m.deleteSnapshot
 

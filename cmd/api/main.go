@@ -55,7 +55,7 @@ func timeoutNonStreamingRequests(timeout time.Duration) func(http.Handler) http.
 	return func(next http.Handler) http.Handler {
 		timeoutHandler := middleware.Timeout(timeout)(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(r.URL.Path, "/logs") || strings.HasSuffix(r.URL.Path, "/events") || r.URL.Path == "/instances/import" {
+			if strings.HasSuffix(r.URL.Path, "/logs") || strings.HasSuffix(r.URL.Path, "/events") {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -767,6 +767,14 @@ func run() error {
 			if err := peerSrv.Close(); err != nil {
 				logger.Error("failed to close peering server", "error", err)
 				shutdownErrs = append(shutdownErrs, fmt.Errorf("close peering server: %w", err))
+			}
+		}
+		// Cancel running imports before the API server drains, so their long polls
+		// return the recorded status instead of holding up the drain.
+		if importer, ok := app.InstanceManager.(instances.StandbyImporter); ok {
+			if err := importer.ShutdownStandbyImports(shutdownCtx); err != nil {
+				logger.Error("failed to stop standby imports", "error", err)
+				shutdownErrs = append(shutdownErrs, fmt.Errorf("stop standby imports: %w", err))
 			}
 		}
 

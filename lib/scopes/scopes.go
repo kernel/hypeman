@@ -257,6 +257,8 @@ var RouteScopes = map[string]Scope{
 	"POST /instances/{id}/fork":                           InstanceWrite,
 	"GET /instances/{id}/logs":                            InstanceRead,
 	"GET /instances/{id}/export":                          InstanceExport,
+	"GET /instances/{id}/import":                          InstanceRead,
+	"DELETE /instances/{id}/import":                       InstanceWrite,
 	"POST /instances/{id}/restore":                        InstanceWrite,
 	"DELETE /instances/{id}/snapshot-schedule":            SnapshotDelete,
 	"GET /instances/{id}/snapshot-schedule":               SnapshotRead,

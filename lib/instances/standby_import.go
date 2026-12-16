@@ -8,13 +8,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/hypervisor/firecracker"
 	"github.com/kernel/hypeman/lib/instances/phasetracking"
 	"github.com/kernel/hypeman/lib/network"
-	"github.com/kernel/hypeman/lib/paths"
 	restartpolicy "github.com/kernel/hypeman/lib/restart-policy"
 	"github.com/kernel/hypeman/lib/standbyarchive"
 )
@@ -30,45 +30,10 @@ type StandbyImportRequest struct {
 	ID, ImportID, SourceURL, SourceBearerToken string
 }
 
-type StandbyImportResult struct {
-	Instance      *Instance
-	Created       bool
-	TransferBytes int64
-	Duration      time.Duration
-}
-
-type StandbyImporter interface {
-	ImportStandby(context.Context, StandbyImportRequest) (*StandbyImportResult, error)
-}
-
-func importStagingDir(p *paths.Paths) string { return filepath.Join(p.DataDir(), "import-staging") }
-
-// CleanStandbyImportStaging removes stages left by interrupted imports. It runs
-// at daemon startup, before imports are accepted. A stage it cannot remove is
-// reported and retried on the next startup; it never blocks startup.
-func CleanStandbyImportStaging(p *paths.Paths) error {
-	dir := importStagingDir(p)
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, entry := range entries {
-		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (_ *StandbyImportResult, err error) {
-	if validateInstanceName(req.ID) != nil || req.ImportID == "" || len(req.ImportID) > 128 {
-		return nil, fmt.Errorf("%w: valid id and import_id are required", ErrInvalidRequest)
-	}
-	start := time.Now()
+// importStandby pulls, verifies and publishes one import. It runs as a background
+// job started by StartStandbyImport and counts the bytes read from the source in
+// transferred.
+func (m *manager) importStandby(ctx context.Context, req StandbyImportRequest, transferred *atomic.Int64) (err error) {
 	// Like the export, the import ends only after transferIdleTimeout without data
 	// from the source, so a large transfer is not cut off at a fixed time.
 	ctx, touch, cancel := withIdleTimeout(ctx)
@@ -77,12 +42,12 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 
 	finish, err := m.admitInstanceMutation(req.ID, false)
 	if err != nil {
-		return nil, fmt.Errorf("%w: instance has an operation in progress", ErrAlreadyExists)
+		return fmt.Errorf("%w: instance has an operation in progress", ErrAlreadyExists)
 	}
 	defer finish()
 	lock, ownsLock := m.loadOrStoreInstanceLock(req.ID)
 	if !lock.TryLock() {
-		return nil, fmt.Errorf("%w: instance has an operation in progress", ErrAlreadyExists)
+		return fmt.Errorf("%w: instance has an operation in progress", ErrAlreadyExists)
 	}
 	// An import that publishes nothing drops the lock entry it created, as create does.
 	exists, published := false, false
@@ -94,59 +59,56 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	}()
 	if _, err := os.Lstat(m.paths.InstanceDir(req.ID)); err == nil {
 		exists = true
-		if inst, err := m.currentInstanceWithoutHydration(ctx, req.ID); err == nil && inst.State == StateStandby && inst.ImportID == req.ImportID {
-			return &StandbyImportResult{Instance: inst, Duration: time.Since(start)}, nil
-		}
-		return nil, ErrAlreadyExists
+		return fmt.Errorf("%w: instance already exists", ErrAlreadyExists)
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return err
 	}
 
 	resp, err := m.pullStandbyExport(ctx, req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
-	wire := &byteCounter{Reader: resp.Body, touch: touch}
+	wire := &byteCounter{Reader: resp.Body, touch: touch, bytes: transferred}
 	archive, err := standbyarchive.NewReader(wire)
 	if err != nil {
-		return nil, importStreamError(wire, err)
+		return importStreamError(wire, err)
 	}
 	defer archive.Close()
 	data, err := archive.Metadata()
 	if err != nil {
-		return nil, importStreamError(wire, err)
+		return importStreamError(wire, err)
 	}
 	var meta metadata
 	if err := json.Unmarshal(data, &meta); err != nil {
-		return nil, fmt.Errorf("%w: invalid source metadata", ErrNotSupported)
+		return fmt.Errorf("%w: invalid source metadata", ErrNotSupported)
 	}
 	cfg, err := m.preflightStandbyImport(ctx, req, archive.Manifest, &meta.StoredMetadata)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// Reserve disk only; a standby instance holds no CPU or memory until it wakes.
 	if m.resourceValidator != nil {
 		if err := m.resourceValidator.ReserveAllocation(ctx, req.ID, 0, 0, 0, 0, 0, storedDiskReservationBytes(&meta.StoredMetadata), false); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrImportDisk, err)
+			return fmt.Errorf("%w: %v", ErrImportDisk, err)
 		}
 		defer m.resourceValidator.FinishAllocation(req.ID)
 	}
 
-	staging := importStagingDir(m.paths)
+	staging := importsDir(m.paths)
 	if err := os.MkdirAll(staging, 0700); err != nil {
-		return nil, err
+		return err
 	}
 	stage, err := os.MkdirTemp(staging, req.ID+"-")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer os.RemoveAll(stage)
 	if err := archive.Extract(ctx, stage); err != nil {
-		return nil, importStreamError(wire, err)
+		return importStreamError(wire, err)
 	}
 	if resp.Trailer.Get(standbyarchive.StatusTrailer) != "complete" {
-		return nil, importStreamError(wire, io.ErrUnexpectedEOF)
+		return importStreamError(wire, io.ErrUnexpectedEOF)
 	}
 
 	stored := &meta.StoredMetadata
@@ -167,34 +129,34 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 	meta.AutoStandbyRuntime = nil
 	meta.HealthCheckRuntime = nil
 	if err := firecracker.RebaseStandbyImport(stage, archive.Manifest.SourceDataDir, filepath.Clean(m.paths.DataDir()), archive.Manifest.Jailed, cfg); err != nil {
-		return nil, fmt.Errorf("%w: rebase Firecracker state: %v", ErrNotSupported, err)
+		return fmt.Errorf("%w: rebase Firecracker state: %v", ErrNotSupported, err)
 	}
 	if archive.Manifest.Jailed {
 		// The jailer hard-links read-only inputs without changing their ownership.
 		if err := os.Chmod(filepath.Join(stage, standbyarchive.ConfigDiskPath), 0644); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if err := os.MkdirAll(filepath.Join(stage, "logs"), 0755); err != nil {
-		return nil, err
+		return err
 	}
 	// MkdirTemp creates the stage 0700; published instance directories are 0755.
 	if err := os.Chmod(stage, 0755); err != nil {
-		return nil, err
+		return err
 	}
 	if err := os.MkdirAll(m.paths.GuestsDir(), 0755); err != nil {
-		return nil, err
+		return err
 	}
 	if err := writeMetadataFile(filepath.Join(stage, standbyarchive.MetadataPath), &meta); err != nil {
-		return nil, err
+		return err
 	}
 	if err := m.publishStandbyImport(ctx, req.ID, stage, &meta); err != nil {
-		return nil, err
+		return err
 	}
 	published = true
 	inst := m.toInstanceWithoutHydration(ctx, &meta)
 	m.notifyLifecycleEvent(ctx, LifecycleEventStandby, &inst)
-	return &StandbyImportResult{Instance: &inst, Created: true, TransferBytes: wire.bytes, Duration: time.Since(start)}, nil
+	return nil
 }
 
 // publishStandbyImport admits the name, reserves the address and renames the stage

@@ -119,13 +119,23 @@ func TestStandbyTransferBetweenDaemons(t *testing.T) {
 	resp.Body.Close()
 	require.Equal(t, http.StatusForbidden, resp.StatusCode, "a token without instance:export is refused")
 
-	var imported oapi.StandbyImportResult
+	var started oapi.StandbyImport
 	dst.call(t, "POST", "/instances/import", map[string]any{
 		"id": id, "import_id": "move-1", "source_url": exportURL, "source_bearer_token": exportToken,
-	}, &imported, http.StatusCreated)
-	require.Equal(t, id, imported.Id)
-	require.EqualValues(t, "Standby", imported.State)
-	require.NotEqual(t, srcIPAddr, imported.Ip)
+	}, &started, http.StatusAccepted)
+	require.Equal(t, id, started.Id)
+	var imported oapi.StandbyImport
+	require.Eventually(t, func() bool {
+		dst.call(t, "GET", instance+"/import?wait=30s", nil, &imported, http.StatusOK)
+		return imported.State != oapi.Running
+	}, 5*time.Minute, time.Second)
+	require.Equal(t, oapi.Succeeded, imported.State, "%+v", imported.Error)
+	require.Positive(t, imported.TransferBytes)
+	require.NotNil(t, imported.Instance)
+	require.Equal(t, oapi.InstanceStateStandby, imported.Instance.State)
+	require.NotNil(t, imported.Instance.Network)
+	importedIP := *imported.Instance.Network.Ip
+	require.NotEqual(t, srcIPAddr, importedIP)
 	src.call(t, "GET", instance, nil, &guest, http.StatusOK)
 	require.Equal(t, oapi.InstanceStateStandby, guest.State, "the source stays in standby")
 
@@ -133,7 +143,7 @@ func TestStandbyTransferBetweenDaemons(t *testing.T) {
 	dst.waitRunning(t, instance)
 	require.Equal(t, "persisted", dst.exec(t, instance, "cat", "/move-proof/marker"))
 	require.Equal(t, bootID, dst.exec(t, instance, "cat", "/proc/sys/kernel/random/boot_id"))
-	require.Contains(t, dst.exec(t, instance, "ip", "-4", "addr", "show", "eth0"), imported.Ip)
+	require.Contains(t, dst.exec(t, instance, "ip", "-4", "addr", "show", "eth0"), importedIP)
 
 	auditLog, err := os.ReadFile(filepath.Join(src.root, "hypeman.log"))
 	require.NoError(t, err)

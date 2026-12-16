@@ -907,29 +907,49 @@ components:
           writeOnly: true
           description: Short-lived source token with the explicit instance:export permission
 
-    StandbyImportResult:
+    StandbyImport:
       type: object
-      required: [id, name, state, ip, mac, pending_network_reconfigure, transfer_bytes, duration_ms]
+      description: The latest standby import of an instance ID
+      required: [id, import_id, state, transfer_bytes, started_at]
       properties:
         id:
           type: string
-        name:
+        import_id:
           type: string
         state:
           type: string
-          enum: [Standby]
-        ip:
-          type: string
-        mac:
-          type: string
-        pending_network_reconfigure:
-          type: boolean
+          enum: [running, succeeded, failed]
         transfer_bytes:
           type: integer
           format: int64
-        duration_ms:
-          type: integer
-          format: int64
+          description: Archive bytes read from the source so far
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+        instance:
+          $ref: "#/components/schemas/Instance"
+          description: The imported instance, present once the import succeeded and while the instance exists
+        error:
+          $ref: "#/components/schemas/StandbyImportError"
+
+    StandbyImportError:
+      type: object
+      required: [code, message, retryable]
+      properties:
+        code:
+          type: string
+          description: |
+            One of canceled, interrupted, transfer_stalled, source_interrupted,
+            source_unavailable, insufficient_storage, conflict, invalid_request,
+            dependency_failed, incompatible_snapshot or internal_error.
+        message:
+          type: string
+        retryable:
+          type: boolean
+          description: Whether the same request with a new import_id may succeed without other changes
 
     StandbyInstanceRequest:
       type: object
@@ -2968,8 +2988,12 @@ paths:
 
   /instances/import:
     post:
-      summary: Import a Firecracker standby instance from a trusted peer
-      description: Pulls and verifies the source archive before atomically publishing a standby instance with the same ID. The source is not deleted.
+      summary: Start importing a Firecracker standby instance from a trusted peer
+      description: |
+        Starts a background import that pulls and verifies the source archive, then
+        atomically publishes a standby instance with the same ID. The source is not
+        deleted. Follow the import with GET /instances/{id}/import; the instance
+        appears only once the import succeeds.
       operationId: importInstance
       security:
         - bearerAuth: []
@@ -2982,17 +3006,17 @@ paths:
               $ref: "#/components/schemas/StandbyImportRequest"
       responses:
         200:
-          description: Matching standby import already exists
+          description: The latest import of this ID has the same import_id; it is returned as is
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StandbyImportResult"
-        201:
-          description: Standby instance imported
+                $ref: "#/components/schemas/StandbyImport"
+        202:
+          description: Import started
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StandbyImportResult"
+                $ref: "#/components/schemas/StandbyImport"
         400:
           description: Invalid request, or a source host that matches no peering.peers pattern
           content:
@@ -3000,25 +3024,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         409:
-          description: Instance ID or name conflict
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-        422:
-          description: Incompatible snapshot or destination
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-        424:
-          description: Source or target dependency unavailable
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-        499:
-          description: Source export or client canceled
+          description: The instance exists, or another import of this ID is running
           content:
             application/json:
               schema:
@@ -3029,8 +3035,82 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-        507:
-          description: Insufficient target disk space
+
+  /instances/{id}/import:
+    get:
+      summary: Get the latest standby import of an instance ID
+      operationId: getInstanceImport
+      security:
+        - bearerAuth: []
+      tags: [instances]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Instance ID (names are not resolved)
+        - name: wait
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Wait up to this Go duration (capped at 50s) for a running import to finish
+          example: "30s"
+      responses:
+        200:
+          description: Import status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StandbyImport"
+        400:
+          description: Invalid wait duration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        404:
+          description: No import recorded for this ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        500:
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    delete:
+      summary: Cancel a running standby import
+      description: Cancels a running import and returns its final status. An import that already finished is returned unchanged.
+      operationId: cancelInstanceImport
+      security:
+        - bearerAuth: []
+      tags: [instances]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Instance ID (names are not resolved)
+      responses:
+        200:
+          description: Import status after cancellation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StandbyImport"
+        404:
+          description: No import recorded for this ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        500:
+          description: Internal server error
           content:
             application/json:
               schema:

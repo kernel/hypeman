@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sync/atomic"
 
 	"github.com/kernel/hypeman/lib/peertls"
 	"github.com/kernel/hypeman/lib/standbyarchive"
@@ -25,17 +26,29 @@ func newStandbyPullClient(tlsConfig *tls.Config) *http.Client {
 	}
 }
 
-func (m *manager) pullStandbyExport(ctx context.Context, req StandbyImportRequest) (*http.Response, error) {
+// validateStandbyImportRequest checks the request before an import job starts, so
+// a malformed request or an untrusted source is refused without starting one.
+func (m *manager) validateStandbyImportRequest(req StandbyImportRequest) error {
+	if validateInstanceName(req.ID) != nil || req.ImportID == "" || len(req.ImportID) > 128 {
+		return fmt.Errorf("%w: valid id and import_id are required", ErrInvalidRequest)
+	}
 	u, err := url.Parse(req.SourceURL)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 		u.EscapedPath() != "/instances/"+req.ID+"/export" || req.SourceBearerToken == "" {
-		return nil, fmt.Errorf("%w: source_url must be an HTTPS export URL for id, with a bearer token", ErrInvalidRequest)
+		return fmt.Errorf("%w: source_url must be an HTTPS export URL for id, with a bearer token", ErrInvalidRequest)
 	}
 	// Checked before dialing; the TLS client config checks the same patterns again.
 	if !peertls.MatchPeer(m.standbyImportPeers, u.Hostname()) {
-		return nil, fmt.Errorf("%w: source host does not match peering.peers", ErrInvalidRequest)
+		return fmt.Errorf("%w: source host does not match peering.peers", ErrInvalidRequest)
 	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	return nil
+}
+
+func (m *manager) pullStandbyExport(ctx context.Context, req StandbyImportRequest) (*http.Response, error) {
+	if err := m.validateStandbyImportRequest(req); err != nil {
+		return nil, err
+	}
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, req.SourceURL, nil)
 	if err != nil {
 		return nil, ErrInvalidRequest
 	}
@@ -86,14 +99,14 @@ func importStreamError(wire *byteCounter, err error) error {
 
 type byteCounter struct {
 	io.Reader
-	touch func() // extends the import's idle timeout on each read with data
-	bytes int64
-	err   error // first non-EOF read error, i.e. a transport failure
+	touch func()        // extends the import's idle timeout on each read with data
+	bytes *atomic.Int64 // read by status requests while the import runs
+	err   error         // first non-EOF read error, i.e. a transport failure
 }
 
 func (r *byteCounter) Read(b []byte) (int, error) {
 	n, err := r.Reader.Read(b)
-	r.bytes += int64(n)
+	r.bytes.Add(int64(n))
 	if n > 0 {
 		r.touch()
 	}

@@ -70,15 +70,45 @@ func firecrackerStateNaming(paths ...string) []byte {
 	return binary.LittleEndian.AppendUint64(body, sum)
 }
 
-func TestCleanStandbyImportStaging(t *testing.T) {
-	p := paths.New(t.TempDir())
-	require.NoError(t, CleanStandbyImportStaging(p), "no staging directory is not an error")
-	writeStandbyTestFile(t, filepath.Join(importStagingDir(p), "abc-1", standbyarchive.MetadataPath), []byte(`{"Id":"abc"}`))
-	writeStandbyTestFile(t, filepath.Join(importStagingDir(p), "def-2", "partial"), nil)
-	require.NoError(t, CleanStandbyImportStaging(p))
-	staged, err := os.ReadDir(importStagingDir(p))
+// importAndWait runs an import through the job API and returns its final status.
+func importAndWait(t *testing.T, m *manager, req StandbyImportRequest) *StandbyImportStatus {
+	t.Helper()
+	_, started, err := m.StartStandbyImport(context.Background(), req)
 	require.NoError(t, err)
-	require.Empty(t, staged)
+	require.True(t, started)
+	status, err := m.GetStandbyImport(context.Background(), req.ID, 5*time.Minute)
+	require.NoError(t, err)
+	require.NotEqual(t, StandbyImportRunning, status.State)
+	return status
+}
+
+func TestRecoverStandbyImports(t *testing.T) {
+	p := paths.New(t.TempDir())
+	require.NoError(t, RecoverStandbyImports(p), "no imports directory is not an error")
+	writeStandbyTestFile(t, filepath.Join(importsDir(p), "abc-1", standbyarchive.MetadataPath), []byte(`{"Id":"abc"}`))
+	started := time.Now().UTC()
+	for _, status := range []StandbyImportStatus{
+		{ID: "abc", ImportID: "lost", State: StandbyImportRunning, StartedAt: started},
+		{ID: "def", ImportID: "published", State: StandbyImportRunning, StartedAt: started},
+		{ID: "ghi", ImportID: "failed", State: StandbyImportFailed, StartedAt: started, Error: &StandbyImportError{Code: "conflict"}},
+	} {
+		require.NoError(t, writeImportRecord(p, &status))
+	}
+	writeStandbyTestFile(t, filepath.Join(p.InstanceDir("def"), standbyarchive.MetadataPath), []byte(`{"id":"def","import_id":"published"}`))
+
+	require.NoError(t, RecoverStandbyImports(p))
+	require.NoDirExists(t, filepath.Join(importsDir(p), "abc-1"))
+	want := map[string]string{"abc": "interrupted", "def": "", "ghi": "conflict"}
+	for id, code := range want {
+		status, err := readImportRecord(importRecordPath(p, id))
+		require.NoError(t, err)
+		if code == "" {
+			require.Equal(t, StandbyImportSucceeded, status.State, "an import published before the restart succeeded")
+			continue
+		}
+		require.Equal(t, StandbyImportFailed, status.State)
+		require.Equal(t, code, status.Error.Code)
+	}
 }
 
 func TestStandbyImportAtomicPublish(t *testing.T) {
@@ -141,16 +171,20 @@ func TestStandbyImportAtomicPublish(t *testing.T) {
 		}
 	})
 	req := StandbyImportRequest{ID: id, ImportID: "move-1", SourceURL: trustTestPeer(m, peer, id), SourceBearerToken: "test-token"}
-	_, err = m.ImportStandby(ctx, req)
+	err = m.importStandby(ctx, req, new(atomic.Int64))
 	require.ErrorIs(t, err, ErrNotSupported, "missing source CPU model must fail closed")
-	require.NoDirExists(t, importStagingDir(dst))
+	require.NoDirExists(t, importsDir(dst))
 	m.standbyImportAllowCPUMismatch = true
-	_, err = m.ImportStandby(ctx, req)
-	require.ErrorIs(t, err, ErrImportSourceCanceled)
+	interrupted := req
+	interrupted.ImportID = "move-0"
+	status := importAndWait(t, m, interrupted)
+	require.Equal(t, StandbyImportFailed, status.State)
+	require.Equal(t, &StandbyImportError{Code: "source_interrupted", Message: ErrImportSourceCanceled.Error(), Retryable: true}, status.Error)
+	require.Positive(t, status.TransferBytes)
 	require.NoDirExists(t, dst.InstanceDir(id))
-	staged, err := os.ReadDir(importStagingDir(dst))
+	staged, err := os.ReadDir(importsDir(dst))
 	require.NoError(t, err)
-	require.Empty(t, staged)
+	require.Len(t, staged, 1, "only the status record is left")
 
 	interrupt.Store(false)
 	withVolume := meta
@@ -158,28 +192,33 @@ func TestStandbyImportAtomicPublish(t *testing.T) {
 	volumeData, err := json.Marshal(withVolume)
 	require.NoError(t, err)
 	writeStandbyTestFile(t, filepath.Join(src.InstanceDir(id), standbyarchive.MetadataPath), volumeData)
-	_, err = m.ImportStandby(ctx, req)
+	err = m.importStandby(ctx, req, new(atomic.Int64))
 	require.ErrorIs(t, err, ErrNotSupported, "volumes cannot be shown to match on the target")
 	writeStandbyTestFile(t, filepath.Join(src.InstanceDir(id), standbyarchive.MetadataPath), data)
 
-	result, err := m.ImportStandby(ctx, req)
+	status = importAndWait(t, m, req)
+	require.Equal(t, StandbyImportSucceeded, status.State, "a failed import is retried with a new import_id")
+	inst, err := m.GetInstance(ctx, id)
 	require.NoError(t, err)
-	require.True(t, result.Created)
-	require.Equal(t, StateStandby, result.Instance.State)
-	require.NotEmpty(t, result.Instance.IP)
-	require.True(t, result.Instance.PendingNetworkReconfigure)
+	require.Equal(t, StateStandby, inst.State)
+	require.NotEmpty(t, inst.IP)
+	require.True(t, inst.PendingNetworkReconfigure)
 	allocations, err := m.networkManager.ListAllocations(ctx)
 	require.NoError(t, err)
 	require.Len(t, allocations, 1)
-	require.Equal(t, result.Instance.IP, allocations[0].IP)
+	require.Equal(t, inst.IP, allocations[0].IP)
 
-	req.SourceURL = ""
-	result, err = m.ImportStandby(ctx, req)
+	again, started, err := m.StartStandbyImport(ctx, req)
 	require.NoError(t, err)
-	require.False(t, result.Created)
+	require.False(t, started, "the same import_id returns the existing import")
+	require.Equal(t, status, again)
 	req.ImportID = "move-2"
-	_, err = m.ImportStandby(ctx, req)
+	_, _, err = m.StartStandbyImport(ctx, req)
 	require.ErrorIs(t, err, ErrAlreadyExists)
+
+	require.NoError(t, m.DeleteInstance(ctx, id))
+	_, err = m.GetStandbyImport(ctx, id, 0)
+	require.ErrorIs(t, err, ErrNotFound, "deleting the instance drops its import status")
 }
 
 // Exports a running Firecracker guest put in standby, imports it into a second
@@ -248,15 +287,16 @@ func TestCrossHostStandbyMove(t *testing.T) {
 		}
 	})
 	sourceURL := trustTestPeer(dst, peer, id)
-	result, err := dst.ImportStandby(ctx, StandbyImportRequest{
+	status := importAndWait(t, dst, StandbyImportRequest{
 		ID: id, ImportID: "move-1", SourceURL: sourceURL,
 		SourceBearerToken: "test-token",
 	})
+	require.Equal(t, StandbyImportSucceeded, status.State, "%+v", status.Error)
+	imported, err := dst.GetInstance(ctx, id)
 	require.NoError(t, err)
-	require.Equal(t, StateStandby, result.Instance.State)
-	require.Equal(t, id, result.Instance.Id)
-	require.NotEqual(t, oldIP, result.Instance.IP)
-	require.NoFileExists(t, result.Instance.SocketPath)
+	require.Equal(t, StateStandby, imported.State)
+	require.NotEqual(t, oldIP, imported.IP)
+	require.NoFileExists(t, imported.SocketPath)
 	inst, err = src.GetInstance(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, StateStandby, inst.State)
@@ -265,7 +305,7 @@ func TestCrossHostStandbyMove(t *testing.T) {
 	require.False(t, inst.PendingNetworkReconfigure)
 	require.Equal(t, "persisted", exec(inst, "cat", "/tmp/marker"))
 	require.Equal(t, bootID, exec(inst, "cat", "/proc/sys/kernel/random/boot_id"))
-	require.Contains(t, exec(inst, "ip", "-4", "addr", "show", "eth0"), result.Instance.IP)
+	require.Contains(t, exec(inst, "ip", "-4", "addr", "show", "eth0"), imported.IP)
 	require.Eventually(t, func() bool {
 		out, code, err := execCommand(ctx, inst, "cat", "/tmp/counter")
 		n, _ := strconv.Atoi(strings.TrimSpace(out))
@@ -291,7 +331,7 @@ func TestStandbyImportStreamErrors(t *testing.T) {
 			cfg := &config.Config{Network: config.NetworkConfig{BridgeName: "testbr", SubnetCIDR: "172.31.254.0/24", SubnetGateway: "172.31.254.1"}}
 			dst := paths.New(filepath.Join(t.TempDir(), "dst"))
 			m := NewManager(dst, importReadyImage{}, system.NewManager(dst), network.NewManager(dst, cfg, nil), nil, nil, ResourceLimits{}, hypervisor.TypeFirecracker, SnapshotPolicy{}, nil, nil).(*manager)
-			_, err := m.ImportStandby(context.Background(), StandbyImportRequest{ID: id, ImportID: "import-1", SourceURL: trustTestPeer(m, peer, id), SourceBearerToken: "test-token"})
+			err := m.importStandby(context.Background(), StandbyImportRequest{ID: id, ImportID: "import-1", SourceURL: trustTestPeer(m, peer, id), SourceBearerToken: "test-token"}, new(atomic.Int64))
 			require.ErrorIs(t, err, tc.want)
 			require.False(t, errors.Is(err, ErrImportSourceCanceled), "a refusal or corrupt archive is not a canceled transfer")
 		})
@@ -328,7 +368,7 @@ func TestStopFailedRestore(t *testing.T) {
 	}
 }
 
-// A source host outside peering.peers is refused before any connection is made.
+// A source host outside peering.peers is refused before an import starts.
 func TestStandbyImportRefusesHostOutsidePeers(t *testing.T) {
 	const id = "untrusted-source"
 	var hits atomic.Int32
@@ -338,8 +378,9 @@ func TestStandbyImportRefusesHostOutsidePeers(t *testing.T) {
 	m := NewManager(dst, importReadyImage{}, system.NewManager(dst), network.NewManager(dst, cfg, nil), nil, nil, ResourceLimits{}, hypervisor.TypeFirecracker, SnapshotPolicy{}, nil, nil).(*manager)
 	trusted := trustTestPeer(m, peer, id)
 	untrusted := strings.Replace(trusted, "source.example.com", "source.example.org", 1)
-	_, err := m.ImportStandby(context.Background(), StandbyImportRequest{ID: id, ImportID: "import-1", SourceURL: untrusted, SourceBearerToken: "test-token"})
+	_, _, err := m.StartStandbyImport(context.Background(), StandbyImportRequest{ID: id, ImportID: "import-1", SourceURL: untrusted, SourceBearerToken: "test-token"})
 	require.ErrorIs(t, err, ErrInvalidRequest)
+	require.NoDirExists(t, importsDir(dst), "a refused request starts no import")
 	require.Zero(t, hits.Load())
 }
 
@@ -361,7 +402,53 @@ func TestStandbyImportEndsStalledTransfer(t *testing.T) {
 	cfg := &config.Config{Network: config.NetworkConfig{BridgeName: "testbr", SubnetCIDR: "172.31.254.0/24", SubnetGateway: "172.31.254.1"}}
 	m := NewManager(dst, importReadyImage{}, system.NewManager(dst), network.NewManager(dst, cfg, nil), nil, nil, ResourceLimits{}, hypervisor.TypeFirecracker, SnapshotPolicy{}, nil, nil).(*manager)
 	start := time.Now()
-	_, err := m.ImportStandby(context.Background(), StandbyImportRequest{ID: id, ImportID: "import-1", SourceURL: trustTestPeer(m, peer, id), SourceBearerToken: "test-token"})
-	require.ErrorIs(t, err, errTransferStalled)
+	status := importAndWait(t, m, StandbyImportRequest{ID: id, ImportID: "import-1", SourceURL: trustTestPeer(m, peer, id), SourceBearerToken: "test-token"})
+	require.Equal(t, "transfer_stalled", status.Error.Code)
+	require.True(t, status.Error.Retryable)
 	require.Less(t, time.Since(start), 5*time.Second)
+}
+
+// A running import can be watched, canceled, and is stopped by shutdown; both end
+// as retryable failures.
+func TestStandbyImportCancelAndShutdown(t *testing.T) {
+	const id = "slow-source"
+	peer := standbyTestPeer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", standbyarchive.MediaType)
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	dst := paths.New(filepath.Join(t.TempDir(), "dst"))
+	cfg := &config.Config{Network: config.NetworkConfig{BridgeName: "testbr", SubnetCIDR: "172.31.254.0/24", SubnetGateway: "172.31.254.1"}}
+	m := NewManager(dst, importReadyImage{}, system.NewManager(dst), network.NewManager(dst, cfg, nil), nil, nil, ResourceLimits{}, hypervisor.TypeFirecracker, SnapshotPolicy{}, nil, nil).(*manager)
+	req := StandbyImportRequest{ID: id, ImportID: "import-1", SourceURL: trustTestPeer(m, peer, id), SourceBearerToken: "test-token"}
+	ctx := context.Background()
+
+	_, started, err := m.StartStandbyImport(ctx, req)
+	require.NoError(t, err)
+	require.True(t, started)
+	status, err := m.GetStandbyImport(ctx, id, 100*time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, StandbyImportRunning, status.State, "wait returns the running import when it times out")
+	other := req
+	other.ImportID = "import-2"
+	_, _, err = m.StartStandbyImport(ctx, other)
+	require.ErrorIs(t, err, ErrAlreadyExists, "one import per ID at a time")
+
+	status, err = m.CancelStandbyImport(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, StandbyImportFailed, status.State)
+	require.Equal(t, "canceled", status.Error.Code)
+
+	_, started, err = m.StartStandbyImport(ctx, other)
+	require.NoError(t, err)
+	require.True(t, started)
+	require.NoError(t, m.ShutdownStandbyImports(ctx))
+	status, err = m.GetStandbyImport(ctx, id, 0)
+	require.NoError(t, err)
+	require.Equal(t, "interrupted", status.Error.Code)
+	require.True(t, status.Error.Retryable)
+	other.ImportID = "import-3"
+	_, _, err = m.StartStandbyImport(ctx, other)
+	require.Error(t, err, "no imports start after shutdown")
 }
