@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -228,4 +229,32 @@ func TestRegistryTokenClaims_LegacyFallback(t *testing.T) {
 		assert.Equal(t, "push", claims.GetRepoScope("cache/tenant-x"))
 		assert.Equal(t, "", claims.GetRepoScope("builds/other"))
 	})
+}
+
+func TestRegistryClaimPredicates(t *testing.T) {
+	tests := []struct {
+		name       string
+		claims     jwt.MapClaims
+		wantScoped bool
+		wantHas    bool
+	}{
+		{"nil claims", nil, false, false},
+		{"plain user", jwt.MapClaims{"sub": "user-1"}, false, false},
+		{"scoped user permissions", jwt.MapClaims{"sub": "user-1", "permissions": []any{"instance:read"}}, false, false},
+		{"repo_access nonempty", jwt.MapClaims{"sub": "user-1", "repo_access": []any{map[string]any{"repo": "builds/1", "scope": "pull"}}}, true, true},
+		{"repo_access empty", jwt.MapClaims{"sub": "user-1", "repo_access": []any{}}, false, true},
+		{"repo_access malformed", jwt.MapClaims{"sub": "user-1", "repo_access": "bad"}, false, true},
+		{"repos nonempty", jwt.MapClaims{"sub": "user-1", "repos": []any{"builds/1"}}, true, true},
+		{"repos empty", jwt.MapClaims{"sub": "user-1", "repos": []any{}}, false, true},
+		{"scope only", jwt.MapClaims{"sub": "user-1", "scope": "push"}, false, true},
+		{"build_id only", jwt.MapClaims{"sub": "user-1", "build_id": "b1"}, false, true},
+		{"builder subject", jwt.MapClaims{"sub": "builder-b1"}, false, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.wantScoped, IsRegistryScoped(tt.claims))
+			assert.Equal(t, tt.wantHas, HasRegistryClaims(tt.claims))
+		})
+	}
 }

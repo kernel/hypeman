@@ -22,8 +22,10 @@ import (
 	"github.com/kernel/hypeman/lib/accesstoken/accesstokentest"
 	"github.com/kernel/hypeman/lib/jwtauth"
 	"github.com/kernel/hypeman/lib/logger"
+	"github.com/kernel/hypeman/lib/oapi"
 	"github.com/kernel/hypeman/lib/scopes"
 	"github.com/kernel/hypeman/lib/tokenrevocation"
+	nethttpmiddleware "github.com/oapi-codegen/nethttp-middleware"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -52,6 +54,21 @@ func generateRegistryToken(t *testing.T, buildID string) string {
 		"build_id": buildID,
 		"repos":    []string{"builds/" + buildID},
 		"scope":    "push",
+	})
+	tokenString, err := token.SignedString([]byte(testJWTSecret))
+	require.NoError(t, err)
+	return tokenString
+}
+
+// generateRepoAccessOnlyToken creates a secret-signed token carrying only
+// repo_access (no build_id, no builder- subject, no legacy repos/scope).
+func generateRepoAccessOnlyToken(t *testing.T, sub string, repoAccess any) string {
+	t.Helper()
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub":         sub,
+		"iat":         time.Now().Unix(),
+		"exp":         time.Now().Add(time.Hour).Unix(),
+		"repo_access": repoAccess,
 	})
 	tokenString, err := token.SignedString([]byte(testJWTSecret))
 	require.NoError(t, err)
@@ -149,6 +166,75 @@ func TestJwtAuth_RejectsRegistryTokens(t *testing.T) {
 		handler.ServeHTTP(rr, req)
 
 		assert.Equal(t, http.StatusUnauthorized, rr.Code, "token with build_id claim should be rejected")
+	})
+
+	t.Run("token with only repo_access claim is rejected as a user token", func(t *testing.T) {
+		verifier := newTestVerifier(t, testJWTSecret)
+		oapiHandler := validatedAPI(t, verifier)
+		pullOnly := generateRepoAccessOnlyToken(t, "some-user", []RepoPermission{{Repo: "builds/b1", Scope: "pull"}})
+		emptyAccess := generateRepoAccessOnlyToken(t, "some-user", []RepoPermission{})
+		malformedAccess := generateRepoAccessOnlyToken(t, "some-user", "not-a-list")
+
+		// OpenAPI routes (GET without body and POST with body through DropUnauthenticatedBody).
+		for name, tokenString := range map[string]string{
+			"nonempty":  pullOnly,
+			"empty":     emptyAccess,
+			"malformed": malformedAccess,
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/instances", nil)
+			req.Header.Set("Authorization", "Bearer "+tokenString)
+			rr := httptest.NewRecorder()
+			oapiHandler.ServeHTTP(rr, req)
+			assert.Equal(t, http.StatusUnauthorized, rr.Code, "OpenAPI GET /instances (%s)", name)
+			assert.Contains(t, rr.Body.String(), "invalid token type", "OpenAPI GET /instances (%s)", name)
+
+			postReq := httptest.NewRequest(http.MethodPost, "/volumes", strings.NewReader(`{"name":"v1","size_gb":1}`))
+			postReq.Header.Set("Content-Type", "application/json")
+			postReq.Header.Set("Authorization", "Bearer "+tokenString)
+			postRR := httptest.NewRecorder()
+			oapiHandler.ServeHTTP(postRR, postReq)
+			assert.Equal(t, http.StatusUnauthorized, postRR.Code, "OpenAPI POST /volumes (%s)", name)
+			assert.Contains(t, postRR.Body.String(), "invalid token type", "OpenAPI POST /volumes (%s)", name)
+		}
+
+		// exec and cp routes authenticate through JwtAuth.
+		for _, path := range []string{"/instances/inst-1/exec", "/instances/inst-1/cp"} {
+			for name, tokenString := range map[string]string{
+				"nonempty":  pullOnly,
+				"empty":     emptyAccess,
+				"malformed": malformedAccess,
+			} {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.Header.Set("Authorization", "Bearer "+tokenString)
+				rr := httptest.NewRecorder()
+				handler.ServeHTTP(rr, req)
+				assert.Equal(t, http.StatusUnauthorized, rr.Code, "%s (%s)", path, name)
+				assert.Contains(t, rr.Body.String(), "invalid token type", "%s (%s)", path, name)
+			}
+		}
+
+		// Registry paths: must not fall back to user-token authentication.
+		for _, tc := range []struct {
+			name, method, path, token string
+			want                      int
+		}{
+			{"write to disallowed repo", http.MethodPut, "/v2/other-repo/manifests/latest", pullOnly, http.StatusUnauthorized},
+			{"delete disallowed repo", http.MethodDelete, "/v2/other-repo/manifests/latest", pullOnly, http.StatusUnauthorized},
+			{"write with pull-only repo_access", http.MethodPut, "/v2/builds/b1/manifests/latest", pullOnly, http.StatusUnauthorized},
+			{"read with empty repo_access", http.MethodGet, "/v2/test-image/manifests/latest", emptyAccess, http.StatusUnauthorized},
+			{"write with empty repo_access", http.MethodPut, "/v2/test-image/manifests/latest", emptyAccess, http.StatusUnauthorized},
+			{"read with malformed repo_access", http.MethodGet, "/v2/test-image/manifests/latest", malformedAccess, http.StatusUnauthorized},
+			{"allowed read still works as registry token", http.MethodGet, "/v2/builds/b1/manifests/latest", pullOnly, http.StatusOK},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			assert.Equal(t, tc.want, rr.Code, tc.name)
+			if tc.want == http.StatusUnauthorized {
+				assert.Contains(t, rr.Header().Get("WWW-Authenticate"), "/v2/token", tc.name)
+			}
+		}
 	})
 }
 
@@ -336,12 +422,23 @@ func TestJwtAuth_RegistryRoot(t *testing.T) {
 	revoked, err := tokenrevocation.New([]string{tokenrevocation.Hash(revokedToken)})
 	require.NoError(t, err)
 	handler := JwtAuth(verifier, revoked)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" {
+		if isRegistryPath(r.URL.Path) && r.Header.Get("Authorization") != "" {
 			t.Error("registry handler should not receive credentials")
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
+	spec, err := oapi.GetSwagger()
+	require.NoError(t, err)
+	spec.Servers = nil
+	apiHandler := DropUnauthenticatedBody(verifier, revoked)(
+		nethttpmiddleware.OapiRequestValidatorWithOptions(spec, &nethttpmiddleware.Options{
+			Options:              openapi3filter.Options{AuthenticationFunc: OapiAuthenticationFunc(verifier, revoked)},
+			ErrorHandlerWithOpts: OapiValidationErrorHandler,
+		})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })),
+	)
 	builder := generateRegistryToken(t, "test")
+	repoAccessOnly := generateRepoAccessOnlyToken(t, "repo-user", []RepoPermission{{Repo: "builds/test", Scope: "pull"}})
+	emptyRepoAccess := generateRepoAccessOnlyToken(t, "repo-empty", []RepoPermission{})
 	user := generateUserToken(t, "user")
 	reader := server.Token(t, accesstokentest.Claims("reader", "image:read"), nil)
 	writer := server.Token(t, accesstokentest.Claims("writer", "image:write"), nil)
@@ -351,23 +448,25 @@ func TestJwtAuth_RegistryRoot(t *testing.T) {
 	const ok, unauthorized, denied = http.StatusOK, http.StatusUnauthorized, http.StatusForbidden
 	for _, tt := range []struct {
 		name, method, auth string
-		want               int
+		want, wantAPI      int
 	}{
-		{"anonymous", http.MethodGet, "", unauthorized},
-		{"invalid", http.MethodGet, "Bearer invalid", unauthorized},
-		{"revoked", http.MethodGet, "Bearer " + revokedToken, unauthorized},
-		{"user", http.MethodGet, "Bearer " + user, ok},
-		{"user basic", http.MethodGet, basic(user), ok},
-		{"builder", http.MethodGet, "Bearer " + builder, ok},
-		{"builder put", http.MethodPut, "Bearer " + builder, ok},
-		{"builder basic", http.MethodGet, basic(builder), ok},
-		{"builder basic put", http.MethodPut, basic(builder), ok},
-		{"reader", http.MethodGet, "Bearer " + reader, ok},
-		{"reader basic", http.MethodGet, basic(reader), ok},
-		{"reader put", http.MethodPut, "Bearer " + reader, denied},
-		{"reader delete", http.MethodDelete, "Bearer " + reader, denied},
-		{"writer get", http.MethodGet, "Bearer " + writer, denied},
-		{"unrelated scope", http.MethodGet, "Bearer " + server.Token(t, accesstokentest.Claims("other", "instance:read"), nil), denied},
+		{"anonymous", http.MethodGet, "", unauthorized, unauthorized},
+		{"invalid", http.MethodGet, "Bearer invalid", unauthorized, unauthorized},
+		{"revoked", http.MethodGet, "Bearer " + revokedToken, unauthorized, unauthorized},
+		{"user", http.MethodGet, "Bearer " + user, ok, ok},
+		{"user basic", http.MethodGet, basic(user), ok, unauthorized},
+		{"builder", http.MethodGet, "Bearer " + builder, ok, unauthorized},
+		{"builder put", http.MethodPut, "Bearer " + builder, ok, unauthorized},
+		{"builder basic", http.MethodGet, basic(builder), ok, unauthorized},
+		{"builder basic put", http.MethodPut, basic(builder), ok, unauthorized},
+		{"repo_access only", http.MethodGet, "Bearer " + repoAccessOnly, ok, unauthorized},
+		{"repo_access empty", http.MethodGet, "Bearer " + emptyRepoAccess, unauthorized, unauthorized},
+		{"reader", http.MethodGet, "Bearer " + reader, ok, ok},
+		{"reader basic", http.MethodGet, basic(reader), ok, unauthorized},
+		{"reader put", http.MethodPut, "Bearer " + reader, denied, ok},
+		{"reader delete", http.MethodDelete, "Bearer " + reader, denied, ok},
+		{"writer get", http.MethodGet, "Bearer " + writer, denied, ok},
+		{"unrelated scope", http.MethodGet, "Bearer " + server.Token(t, accesstokentest.Claims("other", "instance:read"), nil), denied, ok},
 	} {
 		results := map[string]*httptest.ResponseRecorder{}
 		for _, path := range []string{"/v2", "/v2/"} {
@@ -390,6 +489,17 @@ func TestJwtAuth_RegistryRoot(t *testing.T) {
 		assert.Equal(t, slash.Code, bare.Code, "%s: %s /v2 and /v2/ differ", tt.name, tt.method)
 		assert.Equal(t, slash.Header().Get("WWW-Authenticate"), bare.Header().Get("WWW-Authenticate"), "%s: %s", tt.name, tt.method)
 		assert.Equal(t, slash.Body.String(), bare.Body.String(), "%s: %s", tt.name, tt.method)
+
+		// Verify behavior on an API route (both OpenAPI and JwtAuth non-registry routes).
+		for label, api := range map[string]http.Handler{"oapi": apiHandler, "jwtauth": handler} {
+			apiReq := httptest.NewRequest(http.MethodGet, "/instances", nil)
+			if tt.auth != "" {
+				apiReq.Header.Set("Authorization", tt.auth)
+			}
+			apiRR := httptest.NewRecorder()
+			api.ServeHTTP(apiRR, apiReq)
+			assert.Equal(t, tt.wantAPI, apiRR.Code, "%s: %s GET /instances", tt.name, label)
+		}
 	}
 }
 
