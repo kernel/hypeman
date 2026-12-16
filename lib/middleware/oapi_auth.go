@@ -17,6 +17,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/kernel/hypeman/lib/jwtauth"
 	"github.com/kernel/hypeman/lib/logger"
+	"github.com/kernel/hypeman/lib/registrytoken"
 	"github.com/kernel/hypeman/lib/scopes"
 	"github.com/kernel/hypeman/lib/tokenrevocation"
 	nethttpmiddleware "github.com/oapi-codegen/nethttp-middleware"
@@ -436,19 +437,8 @@ func validateUserToken(ctx context.Context, tokenString string, verifier *jwtaut
 		return nil, false, fmt.Errorf("invalid token")
 	}
 
-	// Reject registry tokens - they should not be used for API authentication.
-	// Registry tokens have specific claims that user tokens don't have.
-	if _, hasRepos := claims["repos"]; hasRepos {
-		return nil, false, errInvalidTokenType
-	}
-	if _, hasScope := claims["scope"]; hasScope {
-		return nil, false, errInvalidTokenType
-	}
-	if _, hasBuildID := claims["build_id"]; hasBuildID {
-		return nil, false, errInvalidTokenType
-	}
-	// Also reject tokens with "builder-" prefix in subject as an extra safeguard.
-	if sub, ok := claims["sub"].(string); ok && strings.HasPrefix(sub, "builder-") {
+	// Reject registry/builder tokens - they should not be used for API authentication.
+	if registrytoken.HasRegistryClaims(claims) {
 		return nil, false, errInvalidTokenType
 	}
 

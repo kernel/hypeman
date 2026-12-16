@@ -4,6 +4,7 @@ package registrytoken
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -38,6 +39,31 @@ type Claims struct {
 	// Scope is the access scope (legacy format, kept for backward compat)
 	// Deprecated: Use RepoAccess for new tokens
 	Scope string `json:"scope,omitempty"`
+}
+
+// IsRegistryScoped reports whether claims carry a nonempty repo_access or repos
+// list, the check the registry applies before granting repository-scoped access.
+func IsRegistryScoped(claims jwt.MapClaims) bool {
+	for _, claim := range []string{"repo_access", "repos"} {
+		if list, ok := claims[claim].([]any); ok && len(list) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// HasRegistryClaims reports whether claims carry any claim or subject reserved
+// for registry-scoped or builder tokens (repo_access, repos, scope, build_id,
+// or a "builder-" subject). User-token authentication rejects any token that
+// matches, including empty or malformed registry claims.
+func HasRegistryClaims(claims jwt.MapClaims) bool {
+	for _, claim := range []string{"repo_access", "repos", "scope", "build_id"} {
+		if _, ok := claims[claim]; ok {
+			return true
+		}
+	}
+	sub, ok := claims["sub"].(string)
+	return ok && strings.HasPrefix(sub, "builder-")
 }
 
 // Generator creates scoped registry access tokens

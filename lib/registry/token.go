@@ -13,6 +13,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/kernel/hypeman/lib/jwtauth"
 	"github.com/kernel/hypeman/lib/logger"
+	"github.com/kernel/hypeman/lib/registrytoken"
 	"github.com/kernel/hypeman/lib/tokenrevocation"
 )
 
@@ -109,7 +110,7 @@ func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		if secretSigned {
 			kind := jwtauth.KindRegistry
-			if isRegistryScoped(claims) {
+			if registrytoken.IsRegistryScoped(claims) {
 				kind = jwtauth.KindBuilder
 			}
 			sub, _ := claims["sub"].(string)
@@ -197,18 +198,6 @@ func (h *TokenHandler) validateJWT(ctx context.Context, tokenString string) (jwt
 	}
 
 	return claims, jwtauth.SecretSigned(token), nil
-}
-
-// isRegistryScoped reports whether claims are those of a registry-scoped
-// token: a nonempty repo_access or repos list, the test the registry's own
-// authentication applies before granting repository access.
-func isRegistryScoped(claims jwt.MapClaims) bool {
-	for _, claim := range []string{"repo_access", "repos"} {
-		if list, ok := claims[claim].([]any); ok && len(list) > 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // isScopeAllowed checks if the requested scope is allowed by the token claims.

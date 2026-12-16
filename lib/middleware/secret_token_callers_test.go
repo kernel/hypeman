@@ -94,6 +94,12 @@ func TestSecretSignedTokenCallers(t *testing.T) {
 	*input.RequestValidationInput.Request = *withPeer(input.RequestValidationInput.Request, "198.51.100.2:5000")
 	require.NoError(t, OapiAuthenticationFunc(verifier, nil)(context.Background(), input))
 
+	rejected := withPeer(httptest.NewRequest(http.MethodGet, "/instances", nil), "198.51.100.2:5000")
+	rejected.Header.Set("Authorization", "Bearer "+generateRepoAccessOnlyToken(t))
+	rr := httptest.NewRecorder()
+	validatedAPI(t, verifier).ServeHTTP(rr, rejected)
+	assert.Equal(t, http.StatusUnauthorized, rr.Code, "GET /instances must reject repo_access tokens")
+
 	// A request with a body is authenticated by DropUnauthenticatedBody first,
 	// and OapiAuthenticationFunc reuses that result.
 	body := DropUnauthenticatedBody(verifier, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

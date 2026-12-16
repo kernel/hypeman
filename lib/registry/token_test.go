@@ -274,8 +274,15 @@ func TestTokenHandler_RecordsSecretSignedCallers(t *testing.T) {
 		"sub": "ci", "exp": time.Now().Add(time.Hour).Unix(),
 	}).SignedString([]byte(testJWTSecret))
 	require.NoError(t, err)
+	repoAccessOnly, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub":         "pusher",
+		"exp":         time.Now().Add(time.Hour).Unix(),
+		"repo_access": []map[string]string{{"repo": "builds/build-789", "scope": "pull"}},
+	}).SignedString([]byte(testJWTSecret))
+	require.NoError(t, err)
 	for _, token := range []string{
 		generateRegistryToken(t, "build-123", []string{"builds/build-123"}, "push", time.Hour),
+		repoAccessOnly,
 		user,
 		// A build_id with no repository list is not a registry-scoped token.
 		generateRegistryToken(t, "build-456", nil, "", time.Hour),
@@ -301,5 +308,5 @@ func TestTokenHandler_RecordsSecretSignedCallers(t *testing.T) {
 			}
 		}
 	}
-	assert.Equal(t, map[string]int64{"builder/builder-*": 1, "registry/ci": 1, "registry/builder-*": 1}, counts)
+	assert.Equal(t, map[string]int64{"builder/builder-*": 1, "builder/pusher": 1, "registry/ci": 1, "registry/builder-*": 1}, counts)
 }

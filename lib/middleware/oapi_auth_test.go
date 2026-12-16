@@ -58,6 +58,17 @@ func generateRegistryToken(t *testing.T, buildID string) string {
 	return tokenString
 }
 
+func generateRepoAccessOnlyToken(t *testing.T) string {
+	t.Helper()
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub":         "repo-only",
+		"exp":         time.Now().Add(time.Hour).Unix(),
+		"repo_access": []RepoPermission{{Repo: "builds/b1", Scope: "pull"}},
+	}).SignedString([]byte(testJWTSecret))
+	require.NoError(t, err)
+	return token
+}
+
 func TestJwtAuth_RejectsRegistryTokens(t *testing.T) {
 	// Create a simple handler that returns 200 if auth passes
 	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -149,6 +160,21 @@ func TestJwtAuth_RejectsRegistryTokens(t *testing.T) {
 		handler.ServeHTTP(rr, req)
 
 		assert.Equal(t, http.StatusUnauthorized, rr.Code, "token with build_id claim should be rejected")
+	})
+
+	t.Run("repo_access alone cannot grant user access", func(t *testing.T) {
+		token := generateRepoAccessOnlyToken(t)
+		for _, tc := range []struct{ method, path string }{
+			{http.MethodGet, "/instances/inst-1/exec"},
+			{http.MethodGet, "/instances/inst-1/cp"},
+			{http.MethodPut, "/v2/builds/b1/manifests/latest"},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			assert.Equal(t, http.StatusUnauthorized, rr.Code, "%s %s", tc.method, tc.path)
+		}
 	})
 }
 
