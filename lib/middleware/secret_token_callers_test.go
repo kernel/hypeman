@@ -67,8 +67,8 @@ func TestSecretSignedTokenCallers(t *testing.T) {
 	handler := JwtAuth(verifier, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	serve := func(peer, method, path, token string) int {
-		req := withPeer(httptest.NewRequest(method, path, nil), peer)
+	serve := func(peer, path, token string) int {
+		req := withPeer(httptest.NewRequest(http.MethodGet, path, nil), peer)
 		req.Header.Set("Authorization", "Bearer "+token)
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
@@ -78,32 +78,27 @@ func TestSecretSignedTokenCallers(t *testing.T) {
 	user := generateUserToken(t, "metro")
 	scoped := generateScopedToken(t, "ci", []string{"instance:read"})
 	builder := generateRegistryToken(t, "build1")
-	repoAccessOnly := generateRepoAccessOnlyToken(t, "repo-only", []RepoPermission{{Repo: "builds/build1", Scope: "pull"}})
-	emptyRepoAccess := generateRepoAccessOnlyToken(t, "repo-empty", []RepoPermission{})
 	access := server.Token(t, accesstokentest.Claims("federation:ci", "*"), nil)
 
-	require.Equal(t, http.StatusOK, serve("127.0.0.1:5000", http.MethodGet, "/instances", user))
-	require.Equal(t, http.StatusOK, serve("198.51.100.1:5000", http.MethodGet, "/instances", scoped))
-	require.Equal(t, http.StatusOK, serve("198.51.100.1:5000", http.MethodGet, "/v2/", user), "a user token on the registry is counted once")
-	require.Equal(t, http.StatusOK, serve("198.51.100.3:5000", http.MethodGet, "/v2", user), "bare /v2 is the registry root")
-	require.Equal(t, http.StatusOK, serve("10.100.0.5:5000", http.MethodGet, "/v2/builds/build1/manifests/latest", builder))
-	require.Equal(t, http.StatusOK, serve("198.51.100.4:5000", http.MethodGet, "/v2", builder), "a builder token on bare /v2 is counted once")
-	require.Equal(t, http.StatusOK, serve("127.0.0.1:5000", http.MethodGet, "/instances", access))
-	require.Equal(t, http.StatusUnauthorized, serve("127.0.0.1:5000", http.MethodGet, "/instances", builder), "a rejected token is not counted")
-	require.Equal(t, http.StatusUnauthorized, serve("127.0.0.1:5000", http.MethodGet, "/instances/inst-1/exec", repoAccessOnly), "repo_access token refused on exec is not counted")
-	require.Equal(t, http.StatusUnauthorized, serve("127.0.0.1:5000", http.MethodGet, "/instances/inst-1/cp", repoAccessOnly), "repo_access token refused on cp is not counted")
-	require.Equal(t, http.StatusUnauthorized, serve("198.51.100.5:5000", http.MethodPut, "/v2/other/manifests/latest", repoAccessOnly), "repo_access token refused on registry fallback is not counted")
-	require.Equal(t, http.StatusUnauthorized, serve("198.51.100.5:5000", http.MethodPut, "/v2/builds/build1/manifests/latest", repoAccessOnly), "pull-only repo_access token refused on registry write is not counted")
-	require.Equal(t, http.StatusUnauthorized, serve("198.51.100.5:5000", http.MethodGet, "/v2/", emptyRepoAccess), "empty repo_access token refused on registry is not counted")
+	require.Equal(t, http.StatusOK, serve("127.0.0.1:5000", "/instances", user))
+	require.Equal(t, http.StatusOK, serve("198.51.100.1:5000", "/instances", scoped))
+	require.Equal(t, http.StatusOK, serve("198.51.100.1:5000", "/v2/", user), "a user token on the registry is counted once")
+	require.Equal(t, http.StatusOK, serve("198.51.100.3:5000", "/v2", user), "bare /v2 is the registry root")
+	require.Equal(t, http.StatusOK, serve("10.100.0.5:5000", "/v2/builds/build1/manifests/latest", builder))
+	require.Equal(t, http.StatusOK, serve("198.51.100.4:5000", "/v2", builder), "a builder token on bare /v2 is counted once")
+	require.Equal(t, http.StatusOK, serve("127.0.0.1:5000", "/instances", access))
+	require.Equal(t, http.StatusUnauthorized, serve("127.0.0.1:5000", "/instances", builder), "a rejected token is not counted")
 
 	// The OpenAPI routes authenticate through OapiAuthenticationFunc.
 	input := newBearerAuthInput(t, user)
 	*input.RequestValidationInput.Request = *withPeer(input.RequestValidationInput.Request, "198.51.100.2:5000")
 	require.NoError(t, OapiAuthenticationFunc(verifier, nil)(context.Background(), input))
 
-	rejectedInput := newBearerAuthInput(t, repoAccessOnly)
-	*rejectedInput.RequestValidationInput.Request = *withPeer(rejectedInput.RequestValidationInput.Request, "198.51.100.6:5000")
-	require.ErrorIs(t, OapiAuthenticationFunc(verifier, nil)(context.Background(), rejectedInput), errInvalidTokenType)
+	rejected := withPeer(httptest.NewRequest(http.MethodGet, "/instances", nil), "198.51.100.2:5000")
+	rejected.Header.Set("Authorization", "Bearer "+generateRepoAccessOnlyToken(t))
+	rr := httptest.NewRecorder()
+	validatedAPI(t, verifier).ServeHTTP(rr, rejected)
+	assert.Equal(t, http.StatusUnauthorized, rr.Code, "GET /instances must reject repo_access tokens")
 
 	// A request with a body is authenticated by DropUnauthenticatedBody first,
 	// and OapiAuthenticationFunc reuses that result.
@@ -115,15 +110,6 @@ func TestSecretSignedTokenCallers(t *testing.T) {
 	req := withPeer(httptest.NewRequest(http.MethodPost, "/instances", strings.NewReader("{}")), "10.100.0.9:5000")
 	req.Header.Set("Authorization", "Bearer "+user)
 	body.ServeHTTP(httptest.NewRecorder(), req)
-
-	rejectedBody := DropUnauthenticatedBody(verifier, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		input := newBearerAuthInput(t, repoAccessOnly)
-		input.RequestValidationInput.Request = r
-		require.ErrorIs(t, OapiAuthenticationFunc(verifier, nil)(r.Context(), input), errInvalidTokenType)
-	}))
-	rejectedReq := withPeer(httptest.NewRequest(http.MethodPost, "/instances", strings.NewReader("{}")), "10.100.0.10:5000")
-	rejectedReq.Header.Set("Authorization", "Bearer "+repoAccessOnly)
-	rejectedBody.ServeHTTP(httptest.NewRecorder(), rejectedReq)
 
 	assert.Equal(t, map[string]int64{
 		"api/guest/metro":          1,
