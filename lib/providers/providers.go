@@ -137,16 +137,21 @@ func ProvideInstanceManager(p *paths.Paths, cfg *config.Config, imageManager ima
 		slog.Warn("failed to recover interrupted standby imports", "error", err)
 	}
 	var standbyPullTLS *tls.Config
+	importPeers := cfg.Peering.Peers
 	if peering := cfg.Peering; len(peering.Peers) > 0 {
 		creds, err := peertls.Load(peering.CertFile, peering.KeyFile, peering.CAFile, peering.Peers)
 		if err != nil {
-			return nil, fmt.Errorf("load peering credentials: %w", err)
+			// Without a client certificate no peer accepts a pull, so imports are
+			// refused up front; the rest of the API is unaffected.
+			slog.Error("failed to load peering credentials; standby imports disabled", "error", err)
+			importPeers = nil
+		} else {
+			standbyPullTLS = creds.ClientConfig()
 		}
-		standbyPullTLS = creds.ClientConfig()
 	}
 	managerConfig := instances.ManagerConfig{
 		StandbyPullTLS:                standbyPullTLS,
-		StandbyImportPeers:            cfg.Peering.Peers,
+		StandbyImportPeers:            importPeers,
 		StandbyImportAllowCPUMismatch: cfg.Instances.StandbyImportAllowCPUMismatch,
 		MacOSOnly:                     cfg.MacOSOnly,
 		MacOSGuestSubnet:              macOSGuestSubnet,

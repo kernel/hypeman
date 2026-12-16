@@ -18,20 +18,21 @@ import (
 )
 
 func TestPeerServerRequiresPeerCertificate(t *testing.T) {
-	srv, err := newPeerServer(config.PeeringConfig{}, func(chi.Router) {})
-	require.NoError(t, err)
-	require.Nil(t, srv, "no listener without listen_address")
+	require.Nil(t, newPeerServer(config.PeeringConfig{}, func(chi.Router) {}), "no listener without listen_address")
 
 	dir := t.TempDir()
 	ca := peertlstest.NewCA(t, dir, "peers")
 	serverCert, serverKey := ca.Issue(t, dir, "source.peer.test", 2)
 	peers := []string{"*.peer.test"}
-	srv, err = newPeerServer(config.PeeringConfig{
+	require.Nil(t, newPeerServer(config.PeeringConfig{
+		ListenAddress: "127.0.0.1:0", CertFile: serverCert, KeyFile: ca.File, CAFile: ca.File, Peers: peers,
+	}, func(chi.Router) {}), "invalid credentials disable the listener instead of failing startup")
+	srv := newPeerServer(config.PeeringConfig{
 		ListenAddress: "127.0.0.1:0", CertFile: serverCert, KeyFile: serverKey, CAFile: ca.File, Peers: peers,
 	}, func(r chi.Router) {
 		r.Get("/instances/{id}/export", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	})
-	require.NoError(t, err)
+	require.NotNil(t, srv)
 	ln, err := net.Listen("tcp", srv.Addr)
 	require.NoError(t, err)
 	go srv.ServeTLS(ln, "", "")

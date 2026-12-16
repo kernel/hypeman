@@ -64,15 +64,17 @@ func timeoutNonStreamingRequests(timeout time.Duration) func(http.Handler) http.
 	}
 }
 
-// newPeerServer returns nil when no peering listener is configured. The server
+// newPeerServer returns nil when no peering listener is configured, or when its
+// credentials cannot be loaded; the main API keeps serving either way. The server
 // terminates TLS itself and requires a peer client certificate.
-func newPeerServer(cfg config.PeeringConfig, routes func(chi.Router)) (*http.Server, error) {
+func newPeerServer(cfg config.PeeringConfig, routes func(chi.Router)) *http.Server {
 	if cfg.ListenAddress == "" {
-		return nil, nil
+		return nil
 	}
 	creds, err := peertls.Load(cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.Peers)
 	if err != nil {
-		return nil, fmt.Errorf("load peering credentials: %w", err)
+		slog.Error("failed to load peering credentials; peering listener disabled", "error", err)
+		return nil
 	}
 	r := chi.NewRouter()
 	routes(r)
@@ -84,7 +86,7 @@ func newPeerServer(cfg config.PeeringConfig, routes func(chi.Router)) (*http.Ser
 		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){},
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
-	}, nil
+	}
 }
 
 func main() {
@@ -302,6 +304,9 @@ func run() error {
 		StartTAPGCReconciler(context.Context)
 	}); ok {
 		reconciler.StartTAPGCReconciler(ctx)
+	}
+	if gc, ok := app.InstanceManager.(interface{ StartStandbyImportGC(context.Context) }); ok {
+		gc.StartStandbyImportGC(ctx)
 	}
 
 	// Log OTel status
@@ -603,7 +608,7 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	peerSrv, err := newPeerServer(cfg.Peering, func(r chi.Router) {
+	peerSrv := newPeerServer(cfg.Peering, func(r chi.Router) {
 		r.Use(middleware.RequestID, middleware.Recoverer, mw.InjectLogger(logger), mw.AccessLogger(accessLogger))
 		r.With(
 			mw.JwtAuth(jwtVerifier, revokedTokens),
@@ -611,9 +616,6 @@ func run() error {
 			mw.ResolveResource(app.ApiService.NewResolvers(), api.ResolverErrorResponder),
 		).Get("/instances/{id}/export", app.ApiService.StandbyExportHandler(accessLogger))
 	})
-	if err != nil {
-		return err
-	}
 
 	metricsAddr := metricsServerAddress(cfg)
 	if otelProvider.MetricsHandler == nil {
