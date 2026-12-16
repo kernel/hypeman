@@ -342,3 +342,26 @@ func TestStandbyImportRefusesHostOutsidePeers(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidRequest)
 	require.Zero(t, hits.Load())
 }
+
+// A source that stops sending ends the import as stalled rather than holding it
+// until a fixed deadline.
+func TestStandbyImportEndsStalledTransfer(t *testing.T) {
+	saved := transferIdleTimeout
+	transferIdleTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { transferIdleTimeout = saved })
+
+	const id = "stalled-source"
+	peer := standbyTestPeer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", standbyarchive.MediaType)
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	dst := paths.New(filepath.Join(t.TempDir(), "dst"))
+	cfg := &config.Config{Network: config.NetworkConfig{BridgeName: "testbr", SubnetCIDR: "172.31.254.0/24", SubnetGateway: "172.31.254.1"}}
+	m := NewManager(dst, importReadyImage{}, system.NewManager(dst), network.NewManager(dst, cfg, nil), nil, nil, ResourceLimits{}, hypervisor.TypeFirecracker, SnapshotPolicy{}, nil, nil).(*manager)
+	start := time.Now()
+	_, err := m.ImportStandby(context.Background(), StandbyImportRequest{ID: id, ImportID: "import-1", SourceURL: trustTestPeer(m, peer, id), SourceBearerToken: "test-token"})
+	require.ErrorIs(t, err, errTransferStalled)
+	require.Less(t, time.Since(start), 5*time.Second)
+}

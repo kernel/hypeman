@@ -64,13 +64,16 @@ func CleanStandbyImportStaging(p *paths.Paths) error {
 	return errors.Join(errs...)
 }
 
-func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (*StandbyImportResult, error) {
+func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (_ *StandbyImportResult, err error) {
 	if validateInstanceName(req.ID) != nil || req.ImportID == "" || len(req.ImportID) > 128 {
 		return nil, fmt.Errorf("%w: valid id and import_id are required", ErrInvalidRequest)
 	}
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	// Like the export, the import ends only after transferIdleTimeout without data
+	// from the source, so a large transfer is not cut off at a fixed time.
+	ctx, touch, cancel := withIdleTimeout(ctx)
 	defer cancel()
+	defer func() { err = stalledOr(ctx, err) }()
 
 	finish, err := m.admitInstanceMutation(req.ID, false)
 	if err != nil {
@@ -104,7 +107,7 @@ func (m *manager) ImportStandby(ctx context.Context, req StandbyImportRequest) (
 		return nil, err
 	}
 	defer resp.Body.Close()
-	wire := &byteCounter{Reader: resp.Body}
+	wire := &byteCounter{Reader: resp.Body, touch: touch}
 	archive, err := standbyarchive.NewReader(wire)
 	if err != nil {
 		return nil, importStreamError(wire, err)

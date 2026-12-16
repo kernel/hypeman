@@ -86,6 +86,7 @@ func importStreamError(wire *byteCounter, err error) error {
 
 type byteCounter struct {
 	io.Reader
+	touch func() // extends the import's idle timeout on each read with data
 	bytes int64
 	err   error // first non-EOF read error, i.e. a transport failure
 }
@@ -93,6 +94,9 @@ type byteCounter struct {
 func (r *byteCounter) Read(b []byte) (int, error) {
 	n, err := r.Reader.Read(b)
 	r.bytes += int64(n)
+	if n > 0 {
+		r.touch()
+	}
 	if err != nil && !errors.Is(err, io.EOF) && r.err == nil {
 		r.err = err
 	}
