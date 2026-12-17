@@ -25,7 +25,23 @@ jwt_secret: ""
 # revoked_token_hashes:
 #   - 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
+# Optional - label hypeman_secret_token_requests_total with token subjects and
+# log each caller of a secret-signed token with its subject and address, to find
+# who still uses them. Off by default: it discloses user IDs and client
+# addresses to metrics and logs. See docs/jwt-rotation.md.
+# jwt_caller_details: true
+
+# Optional - also accept access tokens issued by an OAuth authorization server.
+# The server only verifies them, with the authorization server's public keys.
+# See docs/oauth-access-tokens.md.
+# oauth:
+#   audiences:
+#     - https://hypeman.example.com
+#   authorization_servers:
+#     - issuer: https://auth.example.com
+
 # Data directory (default: /var/lib/hypeman)
+# Stop guests and the API before moving the directory or repointing a symlink in its path.
 data_dir: /var/lib/hypeman
 
 # Server configuration
@@ -66,6 +82,10 @@ data_dir: /var/lib/hypeman
 #   # per host. Standby demand above the cap queues; raise or lower to trade
 #   # snapshot IO pressure against standby latency.
 #   max_concurrent: 16
+#   # Caps how long an auto-standby hold keeps an instance awake. A hold only
+#   # needs to cover connection setup; without the cap it lasts the instance's
+#   # full idle_timeout, even after that timeout is lowered.
+#   max_hold: 10s
 
 # =============================================================================
 # Network Configuration
@@ -140,6 +160,11 @@ data_dir: /var/lib/hypeman
 #   Optional ACME settings:
 #   ca: ""                        # empty = Let's Encrypt production
 #                                 # Use https://acme-staging-v02.api.letsencrypt.org/directory for testing
+#   fallback_ca: ""               # tried when ca fails to issue (e.g. rate limits); empty = no fallback
+#                                 # ZeroSSL: https://acme.zerossl.com/v2/DV90 (account derived from email
+#                                 # unless an EAB is set)
+#   fallback_eab_key_id: ""       # fallback CA external account binding; set both or neither
+#   fallback_eab_mac_key: ""
 #
 #   DNS propagation settings (applies to all providers):
 #   dns_propagation_timeout: 2m   # Max time to wait for DNS propagation
@@ -202,3 +227,24 @@ data_dir: /var/lib/hypeman
 #   max_concurrent_pushes: 2     # concurrent outbound registry pushes
 #   push_timeout: 30m
 #   max_overlay_size: 100GB
+
+# Host-to-host peering, used by standby export. Peer routes are served only on
+# listen_address, which must be a private or loopback IP address. Hypeman
+# terminates TLS there and requires every client to present a certificate issued
+# by ca_file for a name matching one of peers; outbound, it dials only hostnames
+# matching peers. A "*" matches within the first label only, so adding a host
+# needs no config change on the others. Without listen_address nothing can be
+# exported. Certificate and key changes are picked up without a restart.
+# peering:
+#   listen_address: "10.0.0.5:4974"              # the only per-host value
+#   cert_file: /etc/hypeman/peering/host.crt     # issued for this host's peer name
+#   key_file: /etc/hypeman/peering/host.key
+#   ca_file: /etc/hypeman/peering/ca.pem
+#   peers:
+#     - "site-a-host-*.peer.example.internal"
+
+# Standby imports dial only peers matching peering.peers and need the peering
+# credentials. Only list peers trusted to supply VM snapshots, including memory
+# and disks.
+# instances:
+#   standby_import_allow_cpu_mismatch: false

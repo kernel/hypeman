@@ -32,9 +32,11 @@ func (m *manager) SetSnapshotSchedule(ctx context.Context, instanceID string, re
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 
-	lock := m.getInstanceLock(instanceID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(instanceID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	meta, err := m.loadMetadata(instanceID)
 	if err != nil {
@@ -107,15 +109,17 @@ func (m *manager) GetSnapshotSchedule(ctx context.Context, instanceID string) (*
 }
 
 func (m *manager) DeleteSnapshotSchedule(ctx context.Context, instanceID string) error {
-	lock := m.getInstanceLock(instanceID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(instanceID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	if _, err := m.loadMetadata(instanceID); err != nil {
 		return err
 	}
 
-	err := os.Remove(m.paths.InstanceSnapshotSchedule(instanceID))
+	err = os.Remove(m.paths.InstanceSnapshotSchedule(instanceID))
 	if err == nil {
 		return nil
 	}
@@ -142,7 +146,9 @@ func (m *manager) RunSnapshotSchedules(ctx context.Context) error {
 
 		readNow := m.now().UTC()
 		lock := m.getInstanceLock(instanceID)
-		lock.RLock()
+		if !lock.TryRLock() {
+			continue
+		}
 		due, err := m.snapshotScheduleDueLocked(instanceID, readNow)
 		lock.RUnlock()
 		if err != nil {
@@ -157,11 +163,15 @@ func (m *manager) RunSnapshotSchedules(ctx context.Context) error {
 			continue
 		}
 
-		lock.Lock()
+		// Skip active exports and other busy instances; retry on the next tick.
+		unlock, ok := m.tryLockUnlessExporting(instanceID)
+		if !ok {
+			continue
+		}
 		runNow := m.now().UTC()
 		due, err = m.snapshotScheduleDueLocked(instanceID, runNow)
 		if err != nil {
-			lock.Unlock()
+			unlock()
 			if errors.Is(err, ErrSnapshotScheduleNotFound) {
 				continue
 			}
@@ -170,12 +180,12 @@ func (m *manager) RunSnapshotSchedules(ctx context.Context) error {
 			continue
 		}
 		if !due {
-			lock.Unlock()
+			unlock()
 			continue
 		}
 
 		err = m.runSnapshotScheduleForInstanceLocked(ctx, instanceID, runNow)
-		lock.Unlock()
+		unlock()
 		if err != nil {
 			runErrs = append(runErrs, fmt.Errorf("instance %s: %w", instanceID, err))
 			log.ErrorContext(ctx, "scheduled snapshot run failed", "instance_id", instanceID, "error", err)

@@ -2,12 +2,49 @@ package autostandby
 
 import (
 	"net/netip"
+	"slices"
 	"time"
 )
 
 const (
 	StateRunning = "Running"
 )
+
+// PolicyUpdate changes the fields of a policy that are set and keeps the rest.
+// An empty list clears that list.
+type PolicyUpdate struct {
+	Enabled                *bool
+	IdleTimeout            *string
+	IgnoreSourceCIDRs      *[]string
+	IgnoreDestinationPorts *[]uint16
+}
+
+// Apply returns current with the update's set fields replaced. current may be
+// nil.
+func (u PolicyUpdate) Apply(current *Policy) *Policy {
+	var next Policy
+	if current != nil {
+		next = Policy{
+			Enabled:                current.Enabled,
+			IdleTimeout:            current.IdleTimeout,
+			IgnoreSourceCIDRs:      slices.Clone(current.IgnoreSourceCIDRs),
+			IgnoreDestinationPorts: slices.Clone(current.IgnoreDestinationPorts),
+		}
+	}
+	if u.Enabled != nil {
+		next.Enabled = *u.Enabled
+	}
+	if u.IdleTimeout != nil {
+		next.IdleTimeout = *u.IdleTimeout
+	}
+	if u.IgnoreSourceCIDRs != nil {
+		next.IgnoreSourceCIDRs = slices.Clone(*u.IgnoreSourceCIDRs)
+	}
+	if u.IgnoreDestinationPorts != nil {
+		next.IgnoreDestinationPorts = slices.Clone(*u.IgnoreDestinationPorts)
+	}
+	return &next
+}
 
 // Policy configures per-instance automatic standby behavior.
 type Policy struct {

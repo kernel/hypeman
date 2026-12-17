@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func TestInitMetricsHandlerAlwaysAvailable(t *testing.T) {
@@ -96,5 +98,27 @@ func TestInitRepeatedDoesNotFail(t *testing.T) {
 	t.Cleanup(func() { _ = shutdown2(context.Background()) })
 	if provider2.MetricsHandler == nil {
 		t.Fatalf("expected second metrics handler")
+	}
+}
+
+func TestInitAddsResourceAttributes(t *testing.T) {
+	provider, shutdown, err := Init(context.Background(), Config{
+		ServiceName:        "hypeman-test",
+		ServiceInstanceID:  "test-instance",
+		ResourceAttributes: []attribute.KeyValue{attribute.String("test_instance", "abc")},
+	})
+	if err != nil {
+		t.Fatalf("init telemetry: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = shutdown(context.Background())
+	})
+
+	rr := httptest.NewRecorder()
+	provider.MetricsHandler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, want := range []string{`test_instance="abc"`, `service_instance_id="test-instance"`} {
+		if !strings.Contains(rr.Body.String(), want) {
+			t.Fatalf("expected %s in target_info", want)
+		}
 	}
 }

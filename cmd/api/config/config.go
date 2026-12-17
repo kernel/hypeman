@@ -2,7 +2,9 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -12,6 +14,10 @@ import (
 	"time"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/go-viper/mapstructure/v2"
+	"github.com/kernel/hypeman/lib/accesstoken"
+	"github.com/kernel/hypeman/lib/jwtauth"
+	"github.com/kernel/hypeman/lib/peertls"
 	"github.com/kernel/hypeman/lib/snapshot"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/env"
@@ -87,6 +93,9 @@ type ACMEConfig struct {
 	Email                 string `koanf:"email"`
 	DNSProvider           string `koanf:"dns_provider"`
 	CA                    string `koanf:"ca"`
+	FallbackCA            string `koanf:"fallback_ca"`
+	FallbackEABKeyID      string `koanf:"fallback_eab_key_id"`
+	FallbackEABMACKey     string `koanf:"fallback_eab_mac_key"`
 	DNSPropagationTimeout string `koanf:"dns_propagation_timeout"`
 	DNSResolvers          string `koanf:"dns_resolvers"`
 	AllowedDomains        string `koanf:"allowed_domains"`
@@ -169,9 +178,23 @@ type BuildersConfig struct {
 	IdleTTLDuration   time.Duration `koanf:"-"`        // parsed by Validate
 }
 
+// PeeringConfig configures the host-to-host channel used by features such as
+// standby transfer. Hypeman serves peer routes only on ListenAddress, a private
+// address, with TLS terminated in hypeman. Peers authenticate with certificates
+// issued by CAFile, and a peer's certificate name must match one of Peers, in
+// both directions. Without ListenAddress no peer route is served.
+type PeeringConfig struct {
+	ListenAddress string   `koanf:"listen_address"`
+	CertFile      string   `koanf:"cert_file"`
+	KeyFile       string   `koanf:"key_file"`
+	CAFile        string   `koanf:"ca_file"`
+	Peers         []string `koanf:"peers"`
+}
+
 // InstancesConfig holds instance-manager internal settings.
 type InstancesConfig struct {
-	LifecycleEventBufferSize int `koanf:"lifecycle_event_buffer_size"`
+	StandbyImportAllowCPUMismatch bool `koanf:"standby_import_allow_cpu_mismatch"`
+	LifecycleEventBufferSize      int  `koanf:"lifecycle_event_buffer_size"`
 }
 
 // AutoStandbyConfig holds auto-standby controller settings.
@@ -179,6 +202,10 @@ type AutoStandbyConfig struct {
 	// MaxConcurrent caps how many auto-standby operations (VM pause + memory
 	// snapshot write) run at once per host.
 	MaxConcurrent int `koanf:"max_concurrent"`
+	// MaxHold caps how long an auto-standby hold lasts. A hold only needs to
+	// cover connection setup, not the instance's whole idle timeout.
+	MaxHold         string        `koanf:"max_hold"`
+	MaxHoldDuration time.Duration `koanf:"-"` // parsed by Validate
 }
 
 // RegistryConfig holds OCI registry settings.
@@ -218,11 +245,23 @@ type CapacityConfig struct {
 
 // HypervisorConfig holds hypervisor settings.
 type HypervisorConfig struct {
-	Default                          string                 `koanf:"default"`
-	CloudHypervisorDefaultVersion    string                 `koanf:"cloud_hypervisor_default_version"`
-	FirecrackerBinaryPath            string                 `koanf:"firecracker_binary_path"`
-	FirecrackerMaxConcurrentRestores int                    `koanf:"firecracker_max_concurrent_restores"`
-	Memory                           HypervisorMemoryConfig `koanf:"memory"`
+	Default                          string                  `koanf:"default"`
+	CloudHypervisorDefaultVersion    string                  `koanf:"cloud_hypervisor_default_version"`
+	FirecrackerBinaryPath            string                  `koanf:"firecracker_binary_path"`
+	FirecrackerMaxConcurrentRestores int                     `koanf:"firecracker_max_concurrent_restores"`
+	FirecrackerJailer                FirecrackerJailerConfig `koanf:"firecracker_jailer"`
+	Memory                           HypervisorMemoryConfig  `koanf:"memory"`
+}
+
+// FirecrackerJailerConfig runs firecracker VMs under the firecracker jailer as a
+// dedicated uid/gid. Off by default.
+type FirecrackerJailerConfig struct {
+	Enabled bool `koanf:"enabled"`
+	// BinaryPath overrides the jailer embedded with each firecracker version.
+	// Required when firecracker_binary_path is set.
+	BinaryPath string `koanf:"binary_path"`
+	UID        int    `koanf:"uid"`
+	GID        int    `koanf:"gid"`
 }
 
 // HypervisorMemoryConfig holds guest memory management settings.
@@ -282,6 +321,14 @@ type Config struct {
 	// even though they are signed with JwtSecret and not yet expired.
 	RevokedTokenHashes []string `koanf:"revoked_token_hashes"`
 
+	// JwtCallerDetails records the subject of secret-signed tokens and logs
+	// each caller's subject and address. See docs/jwt-rotation.md.
+	JwtCallerDetails bool `koanf:"jwt_caller_details"`
+
+	// OAuth names the authorization servers whose access tokens are accepted
+	// as API tokens, and the audiences those tokens must be issued for.
+	OAuth accesstoken.Config `koanf:"oauth"`
+
 	Network          NetworkConfig          `koanf:"network"`
 	Caddy            CaddyConfig            `koanf:"caddy"`
 	ACME             ACMEConfig             `koanf:"acme"`
@@ -293,6 +340,7 @@ type Config struct {
 	Build            BuildConfig            `koanf:"build"`
 	Builders         BuildersConfig         `koanf:"builders"`
 	Instances        InstancesConfig        `koanf:"instances"`
+	Peering          PeeringConfig          `koanf:"peering"`
 	AutoStandby      AutoStandbyConfig      `koanf:"auto_standby"`
 	Registry         RegistryConfig         `koanf:"registry"`
 	Limits           LimitsConfig           `koanf:"limits"`
@@ -308,8 +356,12 @@ type Config struct {
 func GetDefaultConfigPaths() []string {
 	home, _ := os.UserHomeDir()
 	if runtime.GOOS == "darwin" {
+		// /etc/hypeman is where a system install keeps the config. Tools run
+		// without HOME (metro-api starts hypeman-token with an empty
+		// environment) only find it there.
 		return []string{
 			filepath.Join(home, ".config", "hypeman", "config.yaml"),
+			"/etc/hypeman/config.yaml",
 		}
 	}
 	// Linux: check /etc first, then user config
@@ -351,6 +403,9 @@ func defaultConfig() *Config {
 			Email:                 "",
 			DNSProvider:           "",
 			CA:                    "",
+			FallbackCA:            "",
+			FallbackEABKeyID:      "",
+			FallbackEABMACKey:     "",
 			DNSPropagationTimeout: "",
 			DNSResolvers:          "",
 			AllowedDomains:        "",
@@ -423,6 +478,7 @@ func defaultConfig() *Config {
 
 		AutoStandby: AutoStandbyConfig{
 			MaxConcurrent: 16,
+			MaxHold:       "10s",
 		},
 
 		Registry: RegistryConfig{
@@ -562,17 +618,38 @@ func Load(configPath string) (*Config, error) {
 	if err := k.Unmarshal("", &cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
+	// Decode the oauth block again, rejecting unknown keys: a misspelled key
+	// would otherwise be dropped and leave the block meaning something else.
+	cfg.OAuth = accesstoken.Config{}
+	if err := k.UnmarshalWithConf("oauth", &cfg.OAuth, koanf.UnmarshalConf{DecoderConfig: &mapstructure.DecoderConfig{
+		TagName:          "koanf",
+		WeaklyTypedInput: true,
+		ErrorUnused:      true,
+		Result:           &cfg.OAuth,
+	}}); err != nil {
+		return nil, fmt.Errorf("invalid oauth config: %w", err)
+	}
 	cfg.expandPathFields()
+
+	// Empty is allowed here (the server fails later); a shipped placeholder is
+	// never acceptable, so refuse to start with a key anyone can read.
+	if cfg.JwtSecret != "" && jwtauth.IsWeakSecret(cfg.JwtSecret) {
+		return nil, errors.New("jwt_secret is a published placeholder, not a secret; set a unique random value (openssl rand -hex 32)")
+	}
 
 	return &cfg, nil
 }
 
 func (c *Config) expandPathFields() {
-	c.DataDir = expandHomePath(c.DataDir)
+	if c.DataDir != "" {
+		// Direct lookups of data_dir must agree with filepath.Join's handling of "..".
+		c.DataDir = filepath.Clean(expandHomePath(c.DataDir))
+	}
 	c.Build.SecretsDir = expandHomePath(c.Build.SecretsDir)
 	c.Build.DockerSocket = expandHomePath(c.Build.DockerSocket)
 	c.Registry.CACertFile = expandHomePath(c.Registry.CACertFile)
 	c.Hypervisor.FirecrackerBinaryPath = expandHomePath(c.Hypervisor.FirecrackerBinaryPath)
+	c.Hypervisor.FirecrackerJailer.BinaryPath = expandHomePath(c.Hypervisor.FirecrackerJailer.BinaryPath)
 }
 
 func expandHomePath(path string) string {
@@ -588,13 +665,51 @@ func expandHomePath(path string) string {
 	return filepath.Join(home, path[2:])
 }
 
+// sharedAddressSpace is RFC 6598 carrier-grade NAT space, which some providers
+// use for private networks.
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+func (t PeeringConfig) validate() error {
+	for i, pattern := range t.Peers {
+		if err := peertls.ValidatePattern(pattern); err != nil {
+			return fmt.Errorf("peering.peers[%d]: %w", i, err)
+		}
+	}
+	if t.ListenAddress == "" && len(t.Peers) == 0 {
+		return nil
+	}
+	if t.CertFile == "" || t.KeyFile == "" || t.CAFile == "" || len(t.Peers) == 0 {
+		return fmt.Errorf("peering.cert_file, key_file, ca_file and peers are all required to enable peering")
+	}
+	if t.ListenAddress == "" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(t.ListenAddress)
+	if err != nil {
+		return fmt.Errorf("peering.listen_address: %w", err)
+	}
+	// Exports carry guest memory and disks, so the listener must never be reachable
+	// from a public network, even through a wildcard bind.
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !(addr.IsPrivate() || addr.IsLoopback() || sharedAddressSpace.Contains(addr.Unmap())) {
+		return fmt.Errorf("peering.listen_address must be a private or loopback IP address, got %q", host)
+	}
+	return nil
+}
+
 // Validate checks configuration values for correctness.
 // Returns an error if any configuration value is invalid.
 func (c *Config) Validate() error {
+	if c.DataDir == "" {
+		return fmt.Errorf("data_dir must not be empty")
+	}
 	for i, secret := range c.JwtVerificationSecrets {
-		if secret == "" {
-			return fmt.Errorf("jwt_verification_secrets entry %d must not be empty", i)
+		if jwtauth.IsWeakSecret(secret) {
+			return fmt.Errorf("jwt_verification_secrets entry %d must not be empty or a value published in the examples; set a unique random value or drop it", i)
 		}
+	}
+	if _, err := accesstoken.New(c.OAuth, nil, nil); err != nil {
+		return err
 	}
 	if c.MacOSOnly && (runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || c.Hypervisor.Default != "vz") {
 		return fmt.Errorf("macos_only requires vz on Apple silicon")
@@ -609,6 +724,12 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Metrics.ListenAddress) == "" {
 		return fmt.Errorf("metrics.listen_address must not be empty")
+	}
+	if (c.ACME.FallbackEABKeyID == "") != (c.ACME.FallbackEABMACKey == "") {
+		return fmt.Errorf("acme.fallback_eab_key_id and acme.fallback_eab_mac_key must be set together")
+	}
+	if c.ACME.FallbackEABKeyID != "" && c.ACME.FallbackCA == "" {
+		return fmt.Errorf("acme.fallback_eab_key_id requires acme.fallback_ca")
 	}
 	if c.Metrics.Port < 1 || c.Metrics.Port > 65535 {
 		return fmt.Errorf("metrics.port must be between 1 and 65535, got %d", c.Metrics.Port)
@@ -718,12 +839,31 @@ func (c *Config) Validate() error {
 	if c.Hypervisor.FirecrackerMaxConcurrentRestores < 0 {
 		return fmt.Errorf("hypervisor.firecracker_max_concurrent_restores must be >= 0, got %d", c.Hypervisor.FirecrackerMaxConcurrentRestores)
 	}
+	if jc := c.Hypervisor.FirecrackerJailer; jc.Enabled {
+		if jc.BinaryPath == "" && c.Hypervisor.FirecrackerBinaryPath != "" {
+			return fmt.Errorf("hypervisor.firecracker_jailer.binary_path is required when hypervisor.firecracker_binary_path is set")
+		}
+		if jc.UID <= 0 || jc.GID <= 0 {
+			return fmt.Errorf("hypervisor.firecracker_jailer.uid and gid must be > 0 when the jailer is enabled, got uid=%d gid=%d", jc.UID, jc.GID)
+		}
+	}
+	if err := c.Peering.validate(); err != nil {
+		return err
+	}
 	if c.Instances.LifecycleEventBufferSize <= 0 {
 		return fmt.Errorf("instances.lifecycle_event_buffer_size must be positive, got %d", c.Instances.LifecycleEventBufferSize)
 	}
 	if c.AutoStandby.MaxConcurrent <= 0 {
 		return fmt.Errorf("auto_standby.max_concurrent must be positive, got %d", c.AutoStandby.MaxConcurrent)
 	}
+	maxHold, err := time.ParseDuration(c.AutoStandby.MaxHold)
+	if err != nil {
+		return fmt.Errorf("auto_standby.max_hold must be a valid duration, got %q: %w", c.AutoStandby.MaxHold, err)
+	}
+	if maxHold <= 0 {
+		return fmt.Errorf("auto_standby.max_hold must be positive, got %q", c.AutoStandby.MaxHold)
+	}
+	c.AutoStandby.MaxHoldDuration = maxHold
 	if err := validateDuration("images.auto_delete.unused_for", c.Images.AutoDelete.UnusedFor); err != nil {
 		return err
 	}

@@ -100,9 +100,11 @@ func (m *manager) setRestartStatusIfStopped(ctx context.Context, id string, stat
 }
 
 func (m *manager) setRestartStatusIf(ctx context.Context, id string, status restartpolicy.Status, shouldWrite func(*metadata) bool) (bool, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 
 	meta, err := m.loadMetadata(id)
 	if err != nil {
@@ -123,9 +125,11 @@ func (m *manager) setRestartStatusIf(ctx context.Context, id string, status rest
 }
 
 func (m *manager) RestartInstance(ctx context.Context, id string) (*Instance, error) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	inst, err := m.startInstance(ctx, id, StartInstanceRequest{})
 	if err == nil {
@@ -135,9 +139,11 @@ func (m *manager) RestartInstance(ctx context.Context, id string) (*Instance, er
 }
 
 func (m *manager) HandleHealthCheckUnhealthy(ctx context.Context, id string) error {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	current, err := m.currentInstanceWithoutHydration(ctx, id)
 	if err != nil {
@@ -173,7 +179,7 @@ func (m *manager) HandleHealthCheckUnhealthy(ctx context.Context, id string) err
 		return err
 	}
 
-	stopped, err := m.stopInstance(ctx, id)
+	stopped, err := m.stopInstance(ctx, id, StopInstanceRequest{})
 	if err != nil {
 		_ = m.updateRestartStatusLocked(id, restartStatusAfterFailedAttempt(policy, nextStatus, reason, now))
 		return err

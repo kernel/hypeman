@@ -44,7 +44,7 @@ func (b *boundedBuffer) String() string { return string(b.buf) }
 
 // prepareMacOSClone gives a stopped macOS clone its own identity: a fresh Apple machine
 // identifier and a pending SSH host key rekey. Its MAC is assigned under the fork
-// admission lock. The macOS struct is copied so the clone never aliases its source.
+// admission lock.
 func prepareMacOSClone(clone *StoredMetadata) error {
 	if clone.MacOS == nil {
 		return nil
@@ -52,16 +52,42 @@ func prepareMacOSClone(clone *StoredMetadata) error {
 	if !clone.MacOS.GuestAgent || clone.SkipGuestAgent {
 		return fmt.Errorf("%w: macOS clone needs the guest agent to rekey its identity", ErrInvalidRequest)
 	}
-	macos := *clone.MacOS
-	macos.HardwareModel = append([]byte(nil), clone.MacOS.HardwareModel...)
+	if err := rebindMacOSMachineIdentifier(clone); err != nil {
+		return err
+	}
+	clone.IP = ""
+	clone.IdentityRekeyPending = true
+	return nil
+}
+
+// prepareMacOSCreateIdentity gives a new macOS guest a fresh Apple machine identifier
+// and, when networked, its own MAC. Guests created from one image would otherwise share
+// the image's, and only one of them could run at a time. SSH host keys still come from
+// the image.
+func (m *manager) prepareMacOSCreateIdentity(stored *StoredMetadata) error {
+	if stored.MacOS == nil {
+		return nil
+	}
+	if err := rebindMacOSMachineIdentifier(stored); err != nil {
+		return err
+	}
+	if !stored.NetworkEnabled {
+		return nil
+	}
+	return m.assignMacOSMAC(stored)
+}
+
+// rebindMacOSMachineIdentifier gives a guest a fresh Apple machine identifier. The macOS
+// struct is copied so the guest never aliases its source.
+func rebindMacOSMachineIdentifier(stored *StoredMetadata) error {
+	macos := *stored.MacOS
+	macos.HardwareModel = append([]byte(nil), stored.MacOS.HardwareModel...)
 	id, err := newMacMachineIdentifierData()
 	if err != nil {
 		return fmt.Errorf("generate macOS machine identifier: %w", err)
 	}
 	macos.MachineIdentifier = id
-	clone.IP = ""
-	clone.MacOS = &macos
-	clone.IdentityRekeyPending = true
+	stored.MacOS = &macos
 	return nil
 }
 
@@ -186,7 +212,7 @@ func (m *manager) rekeyMacOSCloneOnStart(ctx context.Context, stored *StoredMeta
 	// Teardown runs even if saving the pending flag fails. Otherwise the clone would keep
 	// running, networked, with its source's SSH host keys.
 	saveErr := m.saveMetadata(&metadata{StoredMetadata: *stored})
-	_, stopErr := m.stopInstance(context.WithoutCancel(ctx), stored.Id)
+	_, stopErr := m.stopInstance(context.WithoutCancel(ctx), stored.Id, StopInstanceRequest{})
 	if saveErr != nil || stopErr != nil {
 		return fmt.Errorf("macOS clone rekey failed and teardown needs attention: %w", errors.Join(err, saveErr, stopErr))
 	}
@@ -230,17 +256,23 @@ func (m *manager) assignMacOSCloneMAC(clone *StoredMetadata) error {
 	if clone.MacOS == nil || !clone.NetworkEnabled {
 		return nil
 	}
-	used, err := m.storedMACs(clone.Id)
+	return m.assignMacOSMAC(clone)
+}
+
+// assignMacOSMAC gives a macOS instance a MAC no stored instance uses. Its platform
+// is copied first, since a clone's may be shared with its source.
+func (m *manager) assignMacOSMAC(stored *StoredMetadata) error {
+	used, err := m.storedMACs(stored.Id)
 	if err != nil {
-		return fmt.Errorf("list MACs for macOS clone: %w", err)
+		return fmt.Errorf("list MACs for macOS instance: %w", err)
 	}
 	mac, err := network.NewUniqueMAC(used)
 	if err != nil {
-		return fmt.Errorf("allocate macOS clone MAC: %w", err)
+		return fmt.Errorf("allocate macOS MAC: %w", err)
 	}
-	macos := *clone.MacOS
+	macos := *stored.MacOS
 	macos.MAC = mac
-	clone.MacOS = &macos
-	clone.MAC = mac
+	stored.MacOS = &macos
+	stored.MAC = mac
 	return nil
 }

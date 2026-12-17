@@ -9,28 +9,32 @@ import (
 )
 
 func toDomainAutoStandbyPolicy(policy *oapi.AutoStandbyPolicy) (*autostandby.Policy, error) {
+	update, err := toDomainAutoStandbyUpdate(policy)
+	if update == nil || err != nil {
+		return nil, err
+	}
+	return update.Apply(nil), nil
+}
+
+func toDomainAutoStandbyUpdate(policy *oapi.AutoStandbyPolicy) (*autostandby.PolicyUpdate, error) {
 	if policy == nil {
 		return nil, nil
 	}
 
-	out := &autostandby.Policy{}
-	if policy.Enabled != nil {
-		out.Enabled = *policy.Enabled
-	}
-	if policy.IdleTimeout != nil {
-		out.IdleTimeout = *policy.IdleTimeout
-	}
-	if policy.IgnoreSourceCidrs != nil {
-		out.IgnoreSourceCIDRs = append([]string(nil), (*policy.IgnoreSourceCidrs)...)
+	out := &autostandby.PolicyUpdate{
+		Enabled:           policy.Enabled,
+		IdleTimeout:       policy.IdleTimeout,
+		IgnoreSourceCIDRs: policy.IgnoreSourceCidrs,
 	}
 	if policy.IgnoreDestinationPorts != nil {
-		out.IgnoreDestinationPorts = make([]uint16, 0, len(*policy.IgnoreDestinationPorts))
+		ports := make([]uint16, 0, len(*policy.IgnoreDestinationPorts))
 		for _, port := range *policy.IgnoreDestinationPorts {
 			if port < 1 || port > 65535 {
 				return nil, fmt.Errorf("auto_standby.ignore_destination_ports must be between 1 and 65535")
 			}
-			out.IgnoreDestinationPorts = append(out.IgnoreDestinationPorts, uint16(port))
+			ports = append(ports, uint16(port))
 		}
+		out.IgnoreDestinationPorts = &ports
 	}
 
 	return out, nil

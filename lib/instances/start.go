@@ -65,6 +65,9 @@ func (m *manager) startInstance(
 	stored.HypervisorProcessIdentity.Clear()
 	rollbackMeta := *meta
 	rollbackMeta.Phases = meta.Phases.Clone()
+	// A cold boot allocates a fresh address and is no longer the imported standby copy.
+	stored.ImportID = ""
+	stored.PendingNetworkReconfigure = false
 
 	// 2a. Clear stale exit info from previous run and apply command overrides
 	stored.ExitCode = nil
@@ -95,6 +98,16 @@ func (m *manager) startInstance(
 				m.resourceValidator.FinishAllocation(id)
 			}
 		}()
+	}
+
+	// A cold start takes the host's current guest agent.
+	if err := m.installMacOSAgentDisk(ctx, stored); err != nil {
+		log.ErrorContext(ctx, "failed to refresh macOS agent disk", "instance_id", id, "error", err)
+		return nil, fmt.Errorf("refresh macOS agent disk: %w", err)
+	}
+	if err := m.installMacOSConfigDisk(ctx, stored); err != nil {
+		log.ErrorContext(ctx, "failed to write macOS config disk", "instance_id", id, "error", err)
+		return nil, err
 	}
 
 	// 3. Get image info (needed for buildHypervisorConfig).

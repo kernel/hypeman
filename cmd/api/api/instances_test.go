@@ -300,13 +300,17 @@ func (m *captureUpdateManager) UpdateInstance(ctx context.Context, id string, re
 		resolved := now.Add(*req.TTL)
 		expiresAt = &resolved
 	}
+	var autoStandby *autostandby.Policy
+	if req.AutoStandby != nil {
+		autoStandby = req.AutoStandby.Apply(nil)
+	}
 	return &instances.Instance{
 		StoredMetadata: instances.StoredMetadata{
 			Id:             id,
 			Name:           "updated-instance",
 			Image:          "docker.io/library/alpine:latest",
 			Env:            req.Env,
-			AutoStandby:    req.AutoStandby,
+			AutoStandby:    autoStandby,
 			HealthCheck:    req.HealthCheck,
 			RestartPolicy:  req.RestartPolicy,
 			CreatedAt:      now,
@@ -1443,9 +1447,11 @@ func TestUpdateInstance_MapsAutoStandbyPatch(t *testing.T) {
 	require.NotNil(t, mockMgr.lastReq)
 	require.NotNil(t, mockMgr.lastReq.AutoStandby)
 	assert.Equal(t, resolved.Id, mockMgr.lastID)
-	assert.True(t, mockMgr.lastReq.AutoStandby.Enabled)
-	assert.Equal(t, "10m", mockMgr.lastReq.AutoStandby.IdleTimeout)
-	assert.Equal(t, []uint16{22}, mockMgr.lastReq.AutoStandby.IgnoreDestinationPorts)
+	assert.Equal(t, &autostandby.PolicyUpdate{
+		Enabled:                &enabled,
+		IdleTimeout:            &idleTimeout,
+		IgnoreDestinationPorts: &[]uint16{22},
+	}, mockMgr.lastReq.AutoStandby)
 
 	instance := oapi.Instance(updated)
 	require.NotNil(t, instance.AutoStandby)

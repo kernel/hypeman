@@ -50,8 +50,43 @@ func TestLoadJWTVerificationSecretsRejectsInvalidEnv(t *testing.T) {
 	}
 }
 
-func TestValidateJWTVerificationSecretsRejectsEmptyEntry(t *testing.T) {
-	cfg := defaultConfig()
-	cfg.JwtVerificationSecrets = []string{"old", ""}
-	require.ErrorContains(t, cfg.Validate(), "entry 1 must not be empty")
+func TestValidateJWTVerificationSecretsRejectsUnusableEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		secrets []string
+		want    string
+	}{
+		{"empty", []string{"old", ""}, "entry 1 must not be empty"},
+		{"single published placeholder", []string{"dev-secret-change-me"}, "entry 0"},
+		{"placeholder after a real key", []string{"old", "secret"}, "entry 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.JwtVerificationSecrets = tc.secrets
+			err := cfg.Validate()
+			require.ErrorContains(t, err, tc.want)
+			assert.NotContains(t, err.Error(), "dev-secret-change-me")
+		})
+	}
+}
+
+func TestLoadJWTCallerDetails(t *testing.T) {
+	for _, tc := range []struct {
+		name, yaml, env string
+		want            bool
+	}{
+		{"off by default", "{}\n", "", false},
+		{"yaml", "jwt_caller_details: true\n", "", true},
+		{"environment", "{}\n", "true", true},
+		{"environment overrides yaml", "jwt_caller_details: true\n", "false", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.yaml), 0600))
+			t.Setenv("JWT_CALLER_DETAILS", tc.env)
+			cfg, err := Load(path)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.JwtCallerDetails)
+		})
+	}
 }

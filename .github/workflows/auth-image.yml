@@ -1,0 +1,72 @@
+name: Publish authorization server image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/auth-image.yml
+      - cmd/auth/**
+      - lib/authserver/**
+      - lib/oidcfederation/**
+      - lib/otel/**
+      - lib/scopes/**
+      - go.mod
+      - go.sum
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-auth-image
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: aws-publish
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4.4.0
+      - name: Isolate builder state
+        run: echo "BUILDX_CONFIG=$RUNNER_TEMP/auth-buildx" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3.12.0
+      - name: Configure publishing credentials
+        uses: aws-actions/configure-aws-credentials@v4.3.1
+        with:
+          role-to-assume: arn:aws:iam::613957054632:role/github-actions-hypeman-cloudformation-publisher
+          aws-region: us-east-1
+      - name: Publish and report the image digest
+        env:
+          REGISTRY: 613957054632.dkr.ecr.us-east-1.amazonaws.com
+          REPOSITORY: kernel/hypeman-auth
+        run: |
+          set -euo pipefail
+          IMAGE="$REGISTRY/$REPOSITORY"
+          TAG="sha-$GITHUB_SHA"
+          export DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/auth-docker.XXXXXX")"
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+
+          if ! aws ecr describe-images --repository-name "$REPOSITORY" \
+            --image-ids "imageTag=$TAG" > "$RUNNER_TEMP/auth-image.json" 2> "$RUNNER_TEMP/auth-image.err"; then
+            if ! grep -q ImageNotFoundException "$RUNNER_TEMP/auth-image.err"; then
+              cat "$RUNNER_TEMP/auth-image.err" >&2
+              exit 1
+            fi
+            aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+            docker buildx build --platform linux/amd64,linux/arm64 --provenance=false \
+              --output type=image,oci-mediatypes=true,push=true \
+              --tag "$IMAGE:$TAG" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --file cmd/auth/Dockerfile .
+            aws ecr describe-images --repository-name "$REPOSITORY" \
+              --image-ids "imageTag=$TAG" > "$RUNNER_TEMP/auth-image.json"
+          fi
+
+          DIGEST="$(jq -er '.imageDetails[0].imageDigest' "$RUNNER_TEMP/auth-image.json")"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "$IMAGE@$DIGEST"
+          printf '### Authorization server image\n\n`%s@%s`\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"

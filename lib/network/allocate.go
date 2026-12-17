@@ -50,6 +50,22 @@ func (m *manager) CreateAllocation(ctx context.Context, req AllocateRequest) (*N
 		return nil, err
 	}
 
+	// Addresses are reused. Drop what the host remembers about this one so the
+	// first packet to the new guest is resolved, not sent to the previous
+	// owner's MAC until that entry times out. Isolated networks pin the entry
+	// to the new guest's MAC when the TAP is created instead.
+	if !network.Isolated {
+		_, neighborSpanEnd := startNetworkStep(ctx, "network.forget_neighbor",
+			attribute.String("operation", "forget_neighbor"),
+			attribute.String("instance_id", req.InstanceID),
+		)
+		err = m.forgetNeighbor(network.Bridge, netConfig.IP)
+		neighborSpanEnd(err)
+		if err != nil {
+			log.WarnContext(ctx, "failed to forget neighbor entry for allocated address", "ip", netConfig.IP, "error", err)
+		}
+	}
+
 	// Create the TAP synchronously because the VMM restore depends on it.
 	tapCtx, tapSpanEnd := startNetworkStep(ctx, "network.create_tap",
 		attribute.String("operation", "create_tap"),
@@ -59,7 +75,7 @@ func (m *manager) CreateAllocation(ctx context.Context, req AllocateRequest) (*N
 		attribute.Bool("download_rate_limit", req.DownloadBps > 0),
 		attribute.Bool("upload_rate_limit", req.UploadBps > 0),
 	)
-	err = m.createTAPDevice(tapCtx, netConfig.TAPDevice, network.Bridge, network.Isolated)
+	err = m.createTAPDevice(tapCtx, netConfig.TAPDevice, network.Bridge, netConfig.MAC, netConfig.IP, network.Isolated)
 	tapSpanEnd(err)
 	if err != nil {
 		cleanupErr := m.deleteTAPDeviceForInstanceSerialized(ctx, req.InstanceID, netConfig.TAPDevice)
@@ -143,7 +159,7 @@ func (m *manager) RecreateAllocation(ctx context.Context, instanceID string, dow
 		attribute.Bool("download_rate_limit", downloadBps > 0),
 		attribute.Bool("upload_rate_limit", uploadBps > 0),
 	)
-	err = m.createTAPDevice(tapCtx, alloc.TAPDevice, network.Bridge, network.Isolated)
+	err = m.createTAPDevice(tapCtx, alloc.TAPDevice, network.Bridge, alloc.MAC, alloc.IP, network.Isolated)
 	tapSpanEnd(err)
 	if err != nil {
 		_ = m.deleteTAPDeviceForInstanceSerialized(ctx, instanceID, alloc.TAPDevice)
@@ -250,10 +266,79 @@ type rateLimitRequest struct {
 	downloadBps   int64
 	uploadBps     int64
 	uploadCeilBps int64
+	gen           uint64
 }
 
 func (m *manager) enqueueRateLimit(ctx context.Context, req rateLimitRequest) {
+	req.gen = m.nextRateLimitGen(req.instanceID)
 	go m.applyRateLimitAsync(ctx, req)
+}
+
+// nextRateLimitGen supersedes any queued async rate-limit request for the instance.
+// Generations are unique across instances so a request queued before its TAP
+// was released can't match a generation issued after the TAP is recreated.
+func (m *manager) nextRateLimitGen(instanceID string) uint64 {
+	m.rateLimitGenMu.Lock()
+	defer m.rateLimitGenMu.Unlock()
+	if m.rateLimitGens == nil {
+		m.rateLimitGens = make(map[string]uint64)
+	}
+	m.rateLimitGen++
+	m.rateLimitGens[instanceID] = m.rateLimitGen
+	return m.rateLimitGen
+}
+
+func (m *manager) rateLimitSuperseded(instanceID string, gen uint64) bool {
+	m.rateLimitGenMu.Lock()
+	defer m.rateLimitGenMu.Unlock()
+	return m.rateLimitGens[instanceID] != gen
+}
+
+func (m *manager) forgetRateLimitGen(instanceID string) {
+	m.rateLimitGenMu.Lock()
+	defer m.rateLimitGenMu.Unlock()
+	delete(m.rateLimitGens, instanceID)
+}
+
+// UpdateRateLimits replaces the download and upload limits on an instance's
+// existing TAP. A zero limit removes shaping in that direction.
+func (m *manager) UpdateRateLimits(ctx context.Context, instanceID string, downloadBps, uploadBps int64) error {
+	m.tcMu.Lock()
+	defer m.tcMu.Unlock()
+
+	tapName := GenerateTAPName(instanceID)
+	if !m.tapDeviceExists(tapName) {
+		return fmt.Errorf("TAP device %s not found", tapName)
+	}
+	// Any create-time limits still queued are now stale.
+	m.nextRateLimitGen(instanceID)
+
+	if downloadBps > 0 {
+		if err := m.applyDownloadRateLimit(ctx, tapName, downloadBps); err != nil {
+			return err
+		}
+	} else {
+		m.removeRateLimit(tapName)
+	}
+
+	classID, err := m.setUploadRateLimit(ctx, m.config.Network.BridgeName, tapName, uploadBps, uploadBps*int64(m.GetUploadBurstMultiplier()))
+	if err != nil {
+		return err
+	}
+	if classID != "" {
+		if err := m.saveClassID(instanceID, classID); err != nil {
+			return fmt.Errorf("save tc class id: %w", err)
+		}
+	} else {
+		m.clearClassID(instanceID)
+	}
+
+	logger.FromContext(ctx).InfoContext(ctx, "updated network rate limits",
+		"instance_id", instanceID,
+		"tap", tapName,
+		"download_bps", downloadBps,
+		"upload_bps", uploadBps)
+	return nil
 }
 
 func (m *manager) applyRateLimitAsync(ctx context.Context, req rateLimitRequest) {
@@ -269,6 +354,12 @@ func (m *manager) applyRateLimitAsync(ctx context.Context, req rateLimitRequest)
 	waitSpanEnd(nil)
 	defer m.tcMu.Unlock()
 
+	if m.rateLimitSuperseded(req.instanceID, req.gen) {
+		log.DebugContext(ctx, "skipping superseded async network rate limits",
+			"instance_id", req.instanceID,
+			"tap", req.tapName)
+		return
+	}
 	if !m.tapDeviceExists(req.tapName) {
 		log.DebugContext(ctx, "skipping async network rate limits for released TAP",
 			"instance_id", req.instanceID,
@@ -416,6 +507,7 @@ func (m *manager) deleteTAPDeviceForInstanceSerialized(ctx context.Context, inst
 		return err
 	}
 	m.clearClassID(instanceID)
+	m.forgetRateLimitGen(instanceID)
 	return nil
 }
 
@@ -700,4 +792,27 @@ func NewUniqueMAC(used []string) (string, error) {
 		usedMACs[strings.ToLower(strings.TrimSpace(mac))] = true
 	}
 	return allocateUniqueMACFromSet(usedMACs, generateMAC)
+}
+
+// ReserveIdentity allocates an IP and MAC without creating a TAP. Release the
+// reservation only once instance metadata is visible to ListAllocations, or on rollback.
+func (m *manager) ReserveIdentity(ctx context.Context, req AllocateRequest) (*NetworkConfig, func(), error) {
+	netConfig, err := m.EffectiveDefaultNetwork()
+	if err != nil {
+		return nil, nil, err
+	}
+	m.mu.Lock()
+	identity, err := m.reserveAllocationIdentityLocked(ctx, netConfig, req)
+	m.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	// Forget a deleted guest's neighbor entry for this address, as CreateAllocation
+	// does. Isolated networks pin the entry when the TAP is created.
+	if !netConfig.Isolated {
+		if err := m.forgetNeighbor(netConfig.Bridge, identity.IP); err != nil {
+			logger.FromContext(ctx).WarnContext(ctx, "failed to forget neighbor entry for reserved address", "ip", identity.IP, "error", err)
+		}
+	}
+	return identity, func() { m.forgetPendingAllocation(req.InstanceID) }, nil
 }

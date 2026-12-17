@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	_ "embed"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"runtime"
@@ -24,6 +26,7 @@ import (
 	"github.com/kernel/hypeman"
 	"github.com/kernel/hypeman/cmd/api/api"
 	"github.com/kernel/hypeman/cmd/api/config"
+	"github.com/kernel/hypeman/lib/accesstoken"
 	"github.com/kernel/hypeman/lib/devices"
 	"github.com/kernel/hypeman/lib/guest"
 	"github.com/kernel/hypeman/lib/hypervisor/qemu"
@@ -33,10 +36,12 @@ import (
 	"github.com/kernel/hypeman/lib/jwtauth"
 	loglib "github.com/kernel/hypeman/lib/logger"
 	mw "github.com/kernel/hypeman/lib/middleware"
+	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/oapi"
 	"github.com/kernel/hypeman/lib/ocicachegc"
 	"github.com/kernel/hypeman/lib/otel"
 	"github.com/kernel/hypeman/lib/paths"
+	"github.com/kernel/hypeman/lib/peertls"
 	"github.com/kernel/hypeman/lib/registry"
 	"github.com/kernel/hypeman/lib/scopes"
 	"github.com/kernel/hypeman/lib/tokenrevocation"
@@ -61,6 +66,31 @@ func timeoutNonStreamingRequests(timeout time.Duration) func(http.Handler) http.
 	}
 }
 
+// newPeerServer returns nil when no peering listener is configured, or when its
+// credentials cannot be loaded; the main API keeps serving either way. The server
+// terminates TLS itself and requires a peer client certificate.
+func newPeerServer(cfg config.PeeringConfig, routes func(chi.Router)) *http.Server {
+	if cfg.ListenAddress == "" {
+		return nil
+	}
+	creds, err := peertls.Load(cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.Peers)
+	if err != nil {
+		slog.Error("failed to load peering credentials; peering listener disabled", "error", err)
+		return nil
+	}
+	r := chi.NewRouter()
+	routes(r)
+	return &http.Server{
+		Addr:      cfg.ListenAddress,
+		Handler:   r,
+		TLSConfig: creds.ServerConfig(),
+		// HTTP/1.1 only: it moves multi-GiB export bodies markedly faster than HTTP/2.
+		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){},
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
 func main() {
 	if err := run(); err != nil {
 		slog.Error("application terminated", "error", err)
@@ -71,6 +101,25 @@ func main() {
 
 func metricsServerAddress(cfg *config.Config) string {
 	return net.JoinHostPort(cfg.Metrics.ListenAddress, strconv.Itoa(cfg.Metrics.Port))
+}
+
+// guestNetworks returns the networks guests get addresses from.
+func guestNetworks(cfg *config.Config) []netip.Prefix {
+	var prefixes []netip.Prefix
+	for _, subnet := range network.GuestSubnets(cfg) {
+		if prefix, err := netip.ParsePrefix(subnet); err == nil {
+			prefixes = append(prefixes, prefix.Masked())
+		}
+	}
+	return prefixes
+}
+
+// apiHostnames returns the public hostname of the API, if it has one.
+func apiHostnames(cfg config.APIConfig) []string {
+	if cfg.Hostname == "" {
+		return nil
+	}
+	return []string{cfg.Hostname}
 }
 
 func newMetricsServer(addr string, handler http.Handler) *http.Server {
@@ -176,6 +225,9 @@ func run() error {
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
+	if err := lockDataDir(cfg.DataDir); err != nil {
+		return fmt.Errorf("lock data directory %q: %w", cfg.DataDir, err)
+	}
 
 	// Configure GPU profile cache TTL
 	devices.SetGPUProfileCacheTTL(cfg.GPU.ProfileCacheTTL)
@@ -233,7 +285,7 @@ func run() error {
 	// Initialize app with wire
 	appInitializationStarted := time.Now()
 	slog.Info("initializing application dependencies")
-	app, cleanup, err := initializeApp()
+	app, cleanup, err := initializeApp(cfg)
 	if err != nil {
 		return fmt.Errorf("initialize application: %w", err)
 	}
@@ -274,6 +326,9 @@ func run() error {
 	}); ok {
 		reconciler.StartTAPGCReconciler(ctx)
 	}
+	if gc, ok := app.InstanceManager.(interface{ StartStandbyImportGC(context.Context) }); ok {
+		gc.StartStandbyImportGC(ctx)
+	}
 
 	// Log OTel status
 	if cfg.Otel.Enabled {
@@ -286,6 +341,23 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("initialize JWT verifier: %w", err)
 	}
+	accessTokens, err := accesstoken.New(app.Config.OAuth, accesstoken.NewFileKeyStore(paths.New(app.Config.DataDir).OAuthKeysDir(), logger), logger)
+	if err != nil {
+		return fmt.Errorf("initialize OAuth access tokens: %w", err)
+	}
+	if accessTokens.Enabled() {
+		logger.Info("accepting access tokens from authorization servers", "authorization_servers", len(app.Config.OAuth.AuthorizationServers), "audiences", app.Config.OAuth.Audiences)
+		jwtVerifier = jwtVerifier.WithAccessTokens(accessTokens)
+	}
+	callers, err := jwtauth.NewCallers(otelProvider.Meter, jwtauth.CallersConfig{
+		GuestNetworks: guestNetworks(app.Config),
+		Hostnames:     apiHostnames(app.Config.API),
+		Details:       app.Config.JwtCallerDetails,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize secret-signed token metrics: %w", err)
+	}
+	jwtVerifier = jwtVerifier.WithCallers(callers)
 	revokedTokens, err := tokenrevocation.New(app.Config.RevokedTokenHashes)
 	if err != nil {
 		return fmt.Errorf("invalid revoked_token_hashes: %w", err)
@@ -513,8 +585,9 @@ func run() error {
 			Options: openapi3filter.Options{
 				AuthenticationFunc: mw.OapiAuthenticationFunc(jwtVerifier, revokedTokens),
 			},
-			ErrorHandler: mw.OapiErrorHandler,
+			ErrorHandlerWithOpts: mw.OapiValidationErrorHandler,
 		}
+		r.Use(mw.DropUnauthenticatedBody(jwtVerifier, revokedTokens))
 		r.Use(nethttpmiddleware.OapiRequestValidatorWithOptions(spec, validatorOptions))
 
 		// Scoped permissions — enforce per-route scope requirements
@@ -530,7 +603,7 @@ func run() error {
 		// Mount API routes (authentication now handled by validation middleware)
 		oapi.HandlerWithOptions(strictHandler, oapi.ChiServerOptions{
 			BaseRouter:  r,
-			Middlewares: []oapi.MiddlewareFunc{api.NormalizeOptionalStandbyBody},
+			Middlewares: []oapi.MiddlewareFunc{api.NormalizeOptionalBody},
 		})
 	})
 
@@ -554,10 +627,26 @@ func run() error {
 	r.Get("/swagger", api.SwaggerUIHandler)
 
 	// Create HTTP server
+	// ReadHeaderTimeout and IdleTimeout bound sockets that never finish (or never
+	// start) a request; without them half-open connections are held forever.
+	// ReadTimeout is intentionally unset: it caps the whole request body read and
+	// would abort legitimate multi-gigabyte image pushes and streaming responses.
 	srv := &http.Server{
-		Addr:    net.JoinHostPort(app.Config.ListenAddress, app.Config.Port),
-		Handler: r,
+		Addr:              net.JoinHostPort(app.Config.ListenAddress, app.Config.Port),
+		Handler:           r,
+		ConnContext:       jwtauth.ConnContext,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
+
+	peerSrv := newPeerServer(cfg.Peering, func(r chi.Router) {
+		r.Use(middleware.RequestID, middleware.Recoverer, mw.InjectLogger(logger), mw.AccessLogger(accessLogger))
+		r.With(
+			mw.JwtAuth(jwtVerifier, revokedTokens),
+			scopes.RequireScope(scopes.InstanceExport),
+			mw.ResolveResource(app.ApiService.NewResolvers(), api.ResolverErrorResponder),
+		).Get("/instances/{id}/export", app.ApiService.StandbyExportHandler(accessLogger))
+	})
 
 	metricsAddr := metricsServerAddress(cfg)
 	if otelProvider.MetricsHandler == nil {
@@ -672,6 +761,17 @@ func run() error {
 		return nil
 	})
 
+	if peerSrv != nil {
+		// Peering is optional: if its listener fails, the rest of the API keeps serving.
+		grp.Go(func() error {
+			logger.Info("starting peering listener", "addr", peerSrv.Addr)
+			if err := peerSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("peering listener stopped; peer routes are unavailable", "addr", peerSrv.Addr, "error", err)
+			}
+			return nil
+		})
+	}
+
 	grp.Go(func() error {
 		logger.Info("starting metrics endpoint", "addr", metricsAddr, "path", "/metrics")
 		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -692,6 +792,24 @@ func run() error {
 		defer cancel()
 
 		var shutdownErrs []error
+
+		// Close the peering listener first. Dropping its connections cancels
+		// in-flight exports now, rather than letting them spend the shutdown
+		// budget the remaining steps need; a peer retries against the restarted host.
+		if peerSrv != nil {
+			if err := peerSrv.Close(); err != nil {
+				logger.Error("failed to close peering server", "error", err)
+				shutdownErrs = append(shutdownErrs, fmt.Errorf("close peering server: %w", err))
+			}
+		}
+		// Cancel running imports before the API server drains, so their long polls
+		// return the recorded status instead of holding up the drain.
+		if importer, ok := app.InstanceManager.(instances.StandbyImporter); ok {
+			if err := importer.ShutdownStandbyImports(shutdownCtx); err != nil {
+				logger.Error("failed to stop standby imports", "error", err)
+				shutdownErrs = append(shutdownErrs, fmt.Errorf("stop standby imports: %w", err))
+			}
+		}
 
 		if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("failed to shutdown http server", "error", err)

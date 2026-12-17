@@ -132,6 +132,11 @@ Any State → Stopped
 - If an instance is deleted, its schedule is retained so retention can continue cleaning existing scheduled snapshots.
 - Once the deleted instance has no scheduled snapshots left, the scheduler removes that schedule automatically.
 
+## Standby Transfer (standby_export.go, standby_import*.go)
+
+Moving a Firecracker standby instance between hosts is described in
+[lib/standbyarchive/README.md](../standbyarchive/README.md).
+
 ## WaitForState (wait.go, lifecycle_events.go)
 
 Waits for an instance to reach a target state using the shared lifecycle event bus with a polling fallback. State-changing manager methods publish lifecycle events after successful mutations, and `WaitForState` filters them by `instance_id`. A 5s polling fallback guards against missed or dropped events. Returns early on terminal (`Stopped`, `Standby`, `Shutdown`) or error (`Unknown`) states. Used by `GET /instances/{id}/wait`.

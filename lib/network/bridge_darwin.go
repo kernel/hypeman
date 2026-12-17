@@ -36,7 +36,7 @@ func (m *manager) setupBridgeHTB(ctx context.Context, bridgeName string, capacit
 
 // createTAPDevice is a no-op on macOS as we use NAT networking.
 // Virtualization.framework creates virtual network interfaces internally.
-func (m *manager) createTAPDevice(ctx context.Context, tapName, bridgeName string, isolated bool) error {
+func (m *manager) createTAPDevice(ctx context.Context, tapName, bridgeName, guestMAC, guestIP string, isolated bool) error {
 	// On macOS with vz, network devices are created by the VMM itself
 	return nil
 }
@@ -49,6 +49,12 @@ func (m *manager) addVMClass(ctx context.Context, bridgeName, tapName string, ra
 	return "", nil
 }
 
+func (m *manager) setUploadRateLimit(ctx context.Context, bridgeName, tapName string, rateBps, ceilBps int64) (string, error) {
+	return "", nil
+}
+
+func (m *manager) removeRateLimit(tapName string) {}
+
 // deleteTAPDevice is a no-op on macOS as we use NAT networking.
 func (m *manager) deleteTAPDevice(ctx context.Context, tapName string) error {
 	return nil
@@ -56,6 +62,11 @@ func (m *manager) deleteTAPDevice(ctx context.Context, tapName string) error {
 
 func (m *manager) tapDeviceExists(tapName string) bool {
 	return true
+}
+
+// forgetNeighbor is a no-op on macOS: vmnet owns the host side of the network.
+func (m *manager) forgetNeighbor(bridgeName, ip string) error {
+	return nil
 }
 
 // queryNetworkState returns the default vmnet shared-NAT network targeted by

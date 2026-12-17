@@ -30,7 +30,19 @@ func TestValidateUpdateInstanceRequest(t *testing.T) {
 		err := validateUpdateInstanceRequest(baseMeta, UpdateInstanceRequest{})
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrInvalidRequest)
-		assert.Contains(t, err.Error(), "env, auto_standby, health_check, restart_policy, ttl, and/or expires_at")
+		assert.Contains(t, err.Error(), "env, auto_standby, health_check, restart_policy, network, ttl, and/or expires_at")
+	})
+
+	t.Run("rejects bandwidth on an instance without network", func(t *testing.T) {
+		bw := int64(1_000_000)
+		err := validateUpdateInstanceRequest(baseMeta, UpdateInstanceRequest{NetworkBandwidthDownload: &bw})
+		require.ErrorIs(t, err, ErrInvalidRequest)
+	})
+
+	t.Run("rejects non-positive bandwidth", func(t *testing.T) {
+		zero := int64(0)
+		err := validateUpdateInstanceRequest(&metadata{StoredMetadata: StoredMetadata{NetworkEnabled: true}}, UpdateInstanceRequest{NetworkBandwidthUpload: &zero})
+		require.ErrorIs(t, err, ErrInvalidRequest)
 	})
 
 	t.Run("allows disabling expiration", func(t *testing.T) {
@@ -86,9 +98,9 @@ func TestValidateUpdateInstanceRequest(t *testing.T) {
 
 	t.Run("allows auto standby without env changes", func(t *testing.T) {
 		err := validateUpdateInstanceRequest(baseMeta, UpdateInstanceRequest{
-			AutoStandby: &autostandby.Policy{
-				Enabled:     true,
-				IdleTimeout: "5m",
+			AutoStandby: &autostandby.PolicyUpdate{
+				Enabled:     new(true),
+				IdleTimeout: new("5m"),
 			},
 		})
 		require.NoError(t, err)
@@ -350,9 +362,9 @@ func TestManagerUpdateInstanceAutoStandbyOnlyPublishesLifecycleUpdate(t *testing
 	defer unsubscribe()
 
 	updated, err := manager.UpdateInstance(context.Background(), id, UpdateInstanceRequest{
-		AutoStandby: &autostandby.Policy{
-			Enabled:     true,
-			IdleTimeout: "10m",
+		AutoStandby: &autostandby.PolicyUpdate{
+			Enabled:     new(true),
+			IdleTimeout: new("10m"),
 		},
 	})
 	require.NoError(t, err)
@@ -371,6 +383,47 @@ func TestManagerUpdateInstanceAutoStandbyOnlyPublishesLifecycleUpdate(t *testing
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for lifecycle update event")
 	}
+}
+
+// An auto-standby update changes only the fields it sets: disabling keeps the
+// idle timeout and ignored ports, so re-enabling needs only enabled, and an
+// empty list clears that list.
+func TestManagerUpdateInstanceAutoStandbyKeepsUnsetFields(t *testing.T) {
+	t.Parallel()
+
+	manager, _ := setupTestManager(t)
+	id := "inst-auto-standby-partial-update"
+	require.NoError(t, manager.ensureDirectories(id))
+	require.NoError(t, manager.saveMetadata(&metadata{
+		StoredMetadata: StoredMetadata{
+			Id:         id,
+			Name:       id,
+			CreatedAt:  time.Now(),
+			DataDir:    manager.paths.InstanceDir(id),
+			SocketPath: manager.paths.InstanceSocket(id, "cloud-hypervisor.sock"),
+			AutoStandby: &autostandby.Policy{
+				Enabled:                true,
+				IdleTimeout:            "5m0s",
+				IgnoreDestinationPorts: []uint16{9000},
+			},
+		},
+	}))
+
+	updated, err := manager.UpdateInstance(context.Background(), id, UpdateInstanceRequest{
+		AutoStandby: &autostandby.PolicyUpdate{Enabled: new(false)},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, &autostandby.Policy{
+		Enabled:                false,
+		IdleTimeout:            "5m0s",
+		IgnoreDestinationPorts: []uint16{9000},
+	}, updated.AutoStandby)
+
+	updated, err = manager.UpdateInstance(context.Background(), id, UpdateInstanceRequest{
+		AutoStandby: &autostandby.PolicyUpdate{Enabled: new(true), IgnoreDestinationPorts: &[]uint16{}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, &autostandby.Policy{Enabled: true, IdleTimeout: "5m0s"}, updated.AutoStandby)
 }
 
 func TestManagerUpdateInstanceHealthCheckOnlyPublishesLifecycleUpdate(t *testing.T) {

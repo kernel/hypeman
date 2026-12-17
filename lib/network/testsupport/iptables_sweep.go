@@ -28,7 +28,7 @@ const (
 // ruleCommentPattern matches the comments lib/network puts on hypeman's FORWARD
 // and nat rules when the bridge is one of the test-harness prefixes. Production
 // bridges come from config (default vmbr0) and never match.
-var ruleCommentPattern = regexp.MustCompile(`^hypeman-(?:fwd-in|fwd-out|nat)-((?:hm|ha|hi)[0-9a-f]+)$`)
+var ruleCommentPattern = regexp.MustCompile(`^hypeman-(?:fwd-in|fwd-out|fwd-isolate|nat)-((?:hm|ha|hi)[0-9a-f]+)$`)
 
 // rule is a test-owned iptables rule parsed from `iptables -S` output.
 type rule struct {

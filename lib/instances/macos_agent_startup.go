@@ -63,9 +63,11 @@ func macOSAgentStartupOverdue(stored *StoredMetadata, now time.Time) bool {
 }
 
 func (m *manager) stopOverdueMacOSAgentStartup(ctx context.Context, id string, log *slog.Logger) error {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	// Probe once more under the lock; a ready agent is persisted and spared.
 	m.persistBootMarkers(ctx, id)
@@ -83,7 +85,7 @@ func (m *manager) stopOverdueMacOSAgentStartup(ctx context.Context, id string, l
 		reason += ": " + last.(string)
 	}
 	log.WarnContext(ctx, "stopping macOS guest whose agent did not start", "instance_id", id, "reason", reason)
-	if _, err := m.stopInstance(ctx, id); err != nil {
+	if _, err := m.stopInstance(ctx, id, StopInstanceRequest{}); err != nil {
 		return err
 	}
 	meta, err = m.loadMetadata(id)

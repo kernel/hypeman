@@ -30,6 +30,10 @@ var (
 	// ErrInsufficientResources is returned when resources (CPU, memory, network, GPU) are not available
 	ErrInsufficientResources = errors.New("insufficient resources")
 
+	// ErrExportLimit is returned when the host is already running its maximum
+	// number of standby exports.
+	ErrExportLimit = errors.New("standby export limit reached")
+
 	// ErrNotSupported is returned when an operation is not supported for the instance hypervisor
 	ErrNotSupported = errors.New("operation not supported")
 

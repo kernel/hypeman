@@ -52,11 +52,13 @@ This keeps pull and push views aligned because both are sourced from the same OT
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `hypeman_jwt_validations_total` | counter | key_role | Successful signature and claims validations using `primary` or `fallback` keys |
+| `hypeman_secret_token_requests_total` | counter | kind, source, subject | Requests authenticated with a token signed with the server's secret, once each; bounded `subject` only with `jwt_caller_details` |
 
-This counts validation attempts, not authorized requests: registry auth may validate
-one token more than once before checking its type and repository scope. Revoked
-tokens are rejected before validation. No tokens, secrets, or key fingerprints are
-included in labels. See [JWT rotation](../../docs/jwt-rotation.md).
+`hypeman_jwt_validations_total` counts validation attempts, not authorized requests:
+registry auth may validate one token more than once before checking its type and
+repository scope. Revoked tokens are rejected before validation. No tokens,
+secrets, or key fingerprints are included in labels.
+See [JWT rotation](../../docs/jwt-rotation.md#monitor).
 
 ### Images
 | Metric | Type | Labels | Description |

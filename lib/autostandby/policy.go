@@ -14,26 +14,24 @@ func NormalizePolicy(policy *Policy) (*Policy, error) {
 		return nil, nil
 	}
 
-	if !policy.Enabled {
-		return &Policy{Enabled: false}, nil
-	}
+	// A disabled policy keeps its other fields, so re-enabling it later only
+	// needs to set enabled.
+	normalized := &Policy{Enabled: policy.Enabled}
 
 	idleTimeout := strings.TrimSpace(policy.IdleTimeout)
 	if idleTimeout == "" {
-		return nil, fmt.Errorf("auto_standby.idle_timeout is required when enabled")
-	}
-
-	parsedTimeout, err := time.ParseDuration(idleTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("auto_standby.idle_timeout must be a valid duration: %w", err)
-	}
-	if parsedTimeout <= 0 {
-		return nil, fmt.Errorf("auto_standby.idle_timeout must be positive")
-	}
-
-	normalized := &Policy{
-		Enabled:     true,
-		IdleTimeout: parsedTimeout.String(),
+		if policy.Enabled {
+			return nil, fmt.Errorf("auto_standby.idle_timeout is required when enabled")
+		}
+	} else {
+		parsedTimeout, err := time.ParseDuration(idleTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("auto_standby.idle_timeout must be a valid duration: %w", err)
+		}
+		if parsedTimeout <= 0 {
+			return nil, fmt.Errorf("auto_standby.idle_timeout must be positive")
+		}
+		normalized.IdleTimeout = parsedTimeout.String()
 	}
 
 	if len(policy.IgnoreSourceCIDRs) > 0 {

@@ -13,6 +13,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/kernel/hypeman/lib/jwtauth"
 	"github.com/kernel/hypeman/lib/logger"
+	"github.com/kernel/hypeman/lib/registrytoken"
 	"github.com/kernel/hypeman/lib/tokenrevocation"
 )
 
@@ -86,7 +87,7 @@ func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Validate the JWT
-		claims, err := h.validateJWT(r.Context(), token)
+		claims, secretSigned, err := h.validateJWT(r.Context(), token)
 		if err != nil {
 			log.DebugContext(r.Context(), "token validation failed", "error", err, "auth_method", authMethod)
 			h.writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid credentials")
@@ -105,6 +106,16 @@ func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"requested_repo", repo,
 					"requested_actions", actions)
 			}
+		}
+
+		if secretSigned {
+			kind := jwtauth.KindRegistry
+			if registrytoken.IsRegistryScoped(claims) {
+				kind = jwtauth.KindBuilder
+			}
+			sub, _ := claims["sub"].(string)
+			_, hasPermissions := claims["permissions"]
+			h.verifier.RecordSecretSigned(r, kind, sub, hasPermissions)
 		}
 
 		// Return the same token as a bearer token
@@ -172,20 +183,21 @@ func (h *TokenHandler) extractToken(r *http.Request) (string, string) {
 	return "", ""
 }
 
-// validateJWT parses and validates a JWT token.
-func (h *TokenHandler) validateJWT(ctx context.Context, tokenString string) (jwt.MapClaims, error) {
+// validateJWT parses and validates a JWT token, and reports whether it was
+// signed with the server's secret.
+func (h *TokenHandler) validateJWT(ctx context.Context, tokenString string) (jwt.MapClaims, bool, error) {
 	claims := jwt.MapClaims{}
 	token, err := h.verifier.ParseWithClaims(ctx, tokenString, claims)
 
 	if err != nil {
-		return nil, fmt.Errorf("parse token: %w", err)
+		return nil, false, fmt.Errorf("parse token: %w", err)
 	}
 
 	if !token.Valid {
-		return nil, fmt.Errorf("invalid token")
+		return nil, false, fmt.Errorf("invalid token")
 	}
 
-	return claims, nil
+	return claims, jwtauth.SecretSigned(token), nil
 }
 
 // isScopeAllowed checks if the requested scope is allowed by the token claims.

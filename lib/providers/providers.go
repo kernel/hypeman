@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -27,6 +28,7 @@ import (
 	"github.com/kernel/hypeman/lib/network"
 	hypemanotel "github.com/kernel/hypeman/lib/otel"
 	"github.com/kernel/hypeman/lib/paths"
+	"github.com/kernel/hypeman/lib/peertls"
 	"github.com/kernel/hypeman/lib/registry"
 	"github.com/kernel/hypeman/lib/resources"
 	"github.com/kernel/hypeman/lib/snapshot"
@@ -56,21 +58,6 @@ func ProvideLogger(p *paths.Paths) *slog.Logger {
 // ProvideContext provides a context with logger attached
 func ProvideContext(log *slog.Logger) context.Context {
 	return logger.AddToContext(context.Background(), log)
-}
-
-// ProvideConfig provides the application configuration.
-// Panics if configuration is invalid (prevents startup with bad config).
-// Config path can be specified via CONFIG_PATH env var or defaults to platform-specific locations.
-func ProvideConfig() *config.Config {
-	configPath := os.Getenv("CONFIG_PATH")
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		panic(fmt.Sprintf("failed to load configuration: %v", err))
-	}
-	if err := cfg.Validate(); err != nil {
-		panic(fmt.Sprintf("invalid configuration: %v", err))
-	}
-	return cfg
 }
 
 // ProvidePaths provides the paths abstraction
@@ -103,6 +90,7 @@ func ProvideDeviceManager(p *paths.Paths) devices.Manager {
 // ProvideInstanceManager provides the instance manager
 func ProvideInstanceManager(p *paths.Paths, cfg *config.Config, imageManager images.Manager, systemManager system.Manager, networkManager network.Manager, deviceManager devices.Manager, volumeManager volumes.Manager) (instances.Manager, error) {
 	firecracker.SetCustomBinaryPath(cfg.Hypervisor.FirecrackerBinaryPath)
+	firecracker.SetJailerConfig(firecracker.JailerConfig(cfg.Hypervisor.FirecrackerJailer))
 	if err := cloudhypervisor.SetDefaultVersion(cfg.Hypervisor.CloudHypervisorDefaultVersion); err != nil {
 		return nil, fmt.Errorf("invalid cloud-hypervisor default version: %w", err)
 	}
@@ -145,10 +133,29 @@ func ProvideInstanceManager(p *paths.Paths, cfg *config.Config, imageManager ima
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse network.macos_subnet_cidr %q: %w", cfg.Network.MacOSSubnetCIDR, err)
 	}
+	if err := instances.RecoverStandbyImports(p); err != nil {
+		slog.Warn("failed to recover interrupted standby imports", "error", err)
+	}
+	var standbyPullTLS *tls.Config
+	importPeers := cfg.Peering.Peers
+	if peering := cfg.Peering; len(peering.Peers) > 0 {
+		creds, err := peertls.Load(peering.CertFile, peering.KeyFile, peering.CAFile, peering.Peers)
+		if err != nil {
+			// Without a client certificate no peer accepts a pull, so imports are
+			// refused up front; the rest of the API is unaffected.
+			slog.Error("failed to load peering credentials; standby imports disabled", "error", err)
+			importPeers = nil
+		} else {
+			standbyPullTLS = creds.ClientConfig()
+		}
+	}
 	managerConfig := instances.ManagerConfig{
-		MacOSOnly:                cfg.MacOSOnly,
-		MacOSGuestSubnet:         macOSGuestSubnet,
-		LifecycleEventBufferSize: cfg.Instances.LifecycleEventBufferSize,
+		StandbyPullTLS:                standbyPullTLS,
+		StandbyImportPeers:            importPeers,
+		StandbyImportAllowCPUMismatch: cfg.Instances.StandbyImportAllowCPUMismatch,
+		MacOSOnly:                     cfg.MacOSOnly,
+		MacOSGuestSubnet:              macOSGuestSubnet,
+		LifecycleEventBufferSize:      cfg.Instances.LifecycleEventBufferSize,
 		MaxConcurrentRestoresByHypervisor: map[hypervisor.Type]int{
 			hypervisor.TypeFirecracker: cfg.Hypervisor.FirecrackerMaxConcurrentRestores,
 		},
@@ -369,6 +376,9 @@ func ProvideIngressManager(p *paths.Paths, cfg *config.Config, instanceManager i
 			Email:                 cfg.ACME.Email,
 			DNSProvider:           dnsProvider,
 			CA:                    cfg.ACME.CA,
+			FallbackCA:            cfg.ACME.FallbackCA,
+			FallbackEABKeyID:      cfg.ACME.FallbackEABKeyID,
+			FallbackEABMACKey:     cfg.ACME.FallbackEABMACKey,
 			DNSPropagationTimeout: cfg.ACME.DNSPropagationTimeout,
 			DNSResolvers:          cfg.ACME.DNSResolvers,
 			AllowedDomains:        cfg.ACME.AllowedDomains,

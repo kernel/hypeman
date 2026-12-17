@@ -10,12 +10,24 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kernel/hypeman/lib/images"
 )
 
 const alpineBaseImage = "alpine:3.22"
+
+// initrdBaseImage returns the initrd base image. Tests set HYPEMAN_TEST_REGISTRY
+// to pull it from the local mirror filled by cmd/test-prewarm instead of Docker Hub.
+func initrdBaseImage() string {
+	registry := strings.TrimSpace(os.Getenv("HYPEMAN_TEST_REGISTRY"))
+	registry = strings.TrimPrefix(strings.TrimPrefix(registry, "http://"), "https://")
+	if registry == "" {
+		return alpineBaseImage
+	}
+	return registry + "/library/" + alpineBaseImage
+}
 
 // buildInitrd builds initrd from Alpine base + embedded guest-agent + embedded init binary
 func (m *manager) buildInitrd(ctx context.Context, arch string) (string, error) {
@@ -36,13 +48,14 @@ func (m *manager) buildInitrd(ctx context.Context, arch string) (string, error) 
 	}
 
 	// Inspect Alpine base to get digest (always use Linux platform since this is for guest VMs)
-	digest, err := ociClient.InspectManifestForLinux(ctx, alpineBaseImage)
+	baseImage := initrdBaseImage()
+	digest, err := ociClient.InspectManifestForLinux(ctx, baseImage)
 	if err != nil {
 		return "", fmt.Errorf("inspect alpine manifest: %w", err)
 	}
 
 	// Pull and unpack Alpine base (always use Linux platform since this is for guest VMs)
-	if err := ociClient.PullAndUnpackForLinux(ctx, alpineBaseImage, digest, rootfsDir); err != nil {
+	if err := ociClient.PullAndUnpackForLinux(ctx, baseImage, digest, rootfsDir); err != nil {
 		return "", fmt.Errorf("pull alpine base: %w", err)
 	}
 

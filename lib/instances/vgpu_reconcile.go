@@ -128,9 +128,11 @@ func (m *manager) reconcileVGPUAssignments(ctx context.Context) (map[string]stru
 // lock. Lifecycle operations take the instance lock before the allocation
 // lock, so this path follows the same ordering.
 func (m *manager) releaseStaleVGPUAssignment(ctx context.Context, id string) {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	log := logger.FromContext(ctx)
 	meta, err := m.loadMetadata(id)
 	if err != nil {

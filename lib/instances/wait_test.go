@@ -57,10 +57,18 @@ func (s *stubManager) StandbyInstance(context.Context, string, StandbyInstanceRe
 	return nil, nil
 }
 func (s *stubManager) RestoreInstance(context.Context, string) (*Instance, error) { return nil, nil }
+func (s *stubManager) ExportStandby(context.Context, string, func(context.Context, StandbyStream) error) error {
+	return nil
+}
+func (s *stubManager) ResolveInstanceIdentity(context.Context, string) (*Instance, error) {
+	return nil, nil
+}
 func (s *stubManager) RestoreSnapshot(context.Context, string, string, RestoreSnapshotRequest) (*Instance, error) {
 	return nil, nil
 }
-func (s *stubManager) StopInstance(context.Context, string) (*Instance, error) { return nil, nil }
+func (s *stubManager) StopInstance(context.Context, string, StopInstanceRequest) (*Instance, error) {
+	return nil, nil
+}
 func (s *stubManager) StartInstance(context.Context, string, StartInstanceRequest) (*Instance, error) {
 	return nil, nil
 }

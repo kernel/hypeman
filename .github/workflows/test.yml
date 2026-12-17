@@ -2,10 +2,13 @@ name: Test
 
 on:
   push: {}
+  # Fork pull requests run here once a maintainer approves the workflow run.
+  # Branches in this repository are already tested on push.
+  pull_request: {}
   workflow_dispatch:
     inputs:
       pr_head_repo:
-        description: "Fork repository containing the PR commit"
+        description: "Repository containing the PR branch (must be this repository)"
         required: false
         type: string
       pr_head_sha:
@@ -28,25 +31,25 @@ concurrency:
   group: test-${{ (github.event_name == 'push' && github.ref != 'refs/heads/main') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
 
-# A slash-command dispatch supplies a fork repository and immutable commit SHA.
-# Normal push runs use the upstream repository and pushed ref.
-env:
-  TEST_PR_HEAD_REPO: ${{ inputs.pr_head_repo || github.repository }}
-  TEST_SOURCE_REPO: ${{ inputs.pr_head_repo || github.repository }}
-  TEST_SOURCE_REF: ${{ inputs.pr_head_sha || github.ref }}
-
 permissions:
   contents: read
 
+env:
+  DOCKERHUB_OIDC_CONNECTIONID: e87832ce-a4e3-4386-8b17-44a6085109f2
+  DOCKERHUB_OIDC_EXPIREIN: '3600'
+
 jobs:
   test:
+    # Test the commit selected by GitHub, not a dispatch-supplied checkout.
+    if: ${{ github.repository == 'kernel/hypeman' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) && (!inputs.pr_head_repo || inputs.pr_head_repo == github.repository) && (!inputs.pr_head_sha || inputs.pr_head_sha == github.sha) }}
     runs-on: [self-hosted, linux, x64, kvm]
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
           clean: false
-          repository: ${{ env.TEST_SOURCE_REPO }}
-          ref: ${{ env.TEST_SOURCE_REF }}
           persist-credentials: false
 
       - name: Clean workspace (preserve binary caches)
@@ -84,7 +87,7 @@ jobs:
           echo "swept $(wc -l < "$RUNNER_TEMP/net-sweep-dead") interfaces (DOWN, portless, older than 1h)"
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           # Not necessary to upload cache on self-hosted runner(s)
           # ~/go/pkg/mod and ~/.cache/go-build stay on disk between runs automatically.
@@ -166,13 +169,15 @@ jobs:
           done
           exit 1
 
-      # Slash-command runs are maintainer-approved and need authenticated pulls
-      # for images that are not covered by the prewarm cache.
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
+      - name: Create isolated Docker config
+        run: echo "DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/docker-config.XXXXXX")" >> "$GITHUB_ENV"
+
+      - name: Login to Docker Hub with OIDC
+        # Fork pull request runs get no OIDC token.
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4.7.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+          username: onkernel
 
       - name: Generate OpenAPI code
         run: make oapi-generate
@@ -182,7 +187,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for version in v49.0 v51.1; do
+          for version in v49.0 v51.1 v51.2; do
             for architecture in x86_64 aarch64; do
               if [ "$architecture" = "x86_64" ]; then
                 asset="cloud-hypervisor-static"
@@ -220,7 +225,6 @@ jobs:
 
       - name: Prewarm test cache
         env:
-          DOCKER_CONFIG: /home/debianuser/.docker
           GITHUB_TOKEN: ${{ github.token }}
           HYPEMAN_TEST_REGISTRY: 127.0.0.1:5001
         run: |
@@ -231,9 +235,16 @@ jobs:
           export HYPEMAN_TEST_PREWARM_DIR="/ci/prewarm/linux-amd64"
           mkdir -p "$HYPEMAN_TEST_PREWARM_DIR"
           sudo chown -R "$(id -u):$(id -g)" "$HYPEMAN_TEST_PREWARM_DIR"
+          go build -o "$RUNNER_TEMP/test-prewarm" ./cmd/test-prewarm
           for attempt in 1 2 3; do
-            if go run ./cmd/test-prewarm; then
+            status=0
+            "$RUNNER_TEMP/test-prewarm" || status=$?
+            if [ "$status" -eq 0 ]; then
               exit 0
+            fi
+            # 2: still rate limited after test-prewarm's own 30-minute backoff.
+            if [ "$status" -eq 2 ]; then
+              exit 1
             fi
             if [ "$attempt" -lt 3 ]; then
               echo "prewarm failed (attempt ${attempt}/3); retrying in 10 seconds..."
@@ -260,18 +271,18 @@ jobs:
         env:
           GO_TEST_TIMEOUT: 600s
           GITHUB_TOKEN: ${{ github.token }}
-          # Docker auth for tests running as root (sudo)
-          DOCKER_CONFIG: /home/debianuser/.docker
           # TLS/ACME testing (optional - tests will skip if not configured)
-          ACME_EMAIL: ${{ env.TEST_PR_HEAD_REPO == github.repository && secrets.ACME_EMAIL || '' }}
+          ACME_EMAIL: ${{ secrets.ACME_EMAIL }}
           ACME_DNS_PROVIDER: "cloudflare"
           ACME_CA: "https://acme-staging-v02.api.letsencrypt.org/directory"
-          CLOUDFLARE_API_TOKEN: ${{ env.TEST_PR_HEAD_REPO == github.repository && secrets.CLOUDFLARE_API_TOKEN || '' }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           TLS_TEST_DOMAIN: "test.hypeman-development.com"
           TLS_ALLOWED_DOMAINS: '*.hypeman-development.com'
           HYPEMAN_TEST_PREWARM_STRICT: "1"
           HYPEMAN_TEST_REFLINK_STRICT: "1"
           HYPEMAN_TEST_REGISTRY: 127.0.0.1:5001
+          # Run the firecracker instance tests under the jailer, the most restrictive mode.
+          HYPEMAN_TEST_FIRECRACKER_JAILER: "1"
           # Fast scratch filesystem provisioned on the runner. Must be reflink-capable
           # (the VM disk fork fast path uses FICLONE) and kept short to stay under the
           # 108-char AF_UNIX sun_path limit for VMM control sockets.
@@ -281,7 +292,7 @@ jobs:
           make test TEST_TIMEOUT=20m
 
   report-pr-test:
-    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.pr_number != '' }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.pr_number != '' && (needs.test.result == 'success' || needs.test.result == 'failure') }}
     needs: test
     runs-on: ubuntu-latest
     permissions:
@@ -321,22 +332,26 @@ jobs:
             --field target_url="$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID"
 
   test-darwin:
+    if: ${{ github.repository == 'kernel/hypeman' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) && (!inputs.pr_head_repo || inputs.pr_head_repo == github.repository) && (!inputs.pr_head_sha || inputs.pr_head_sha == github.sha) }}
     runs-on: [self-hosted, macos, arm64]
+    permissions:
+      contents: read
+      id-token: write
     concurrency:
       group: macos-ci-test-${{ inputs.pr_head_sha || github.ref }}
       cancel-in-progress: true
     env:
       DATA_DIR: /tmp/hypeman-ci-${{ github.run_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
-          repository: ${{ env.TEST_SOURCE_REPO }}
-          ref: ${{ env.TEST_SOURCE_REF }}
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
+      - name: Show macOS and SDK versions
+        run: sw_vers && xcrun --sdk macosx --show-sdk-version
       - name: Ensure Docker is running
         run: |
           if docker info >/dev/null 2>&1; then
@@ -364,11 +379,12 @@ jobs:
           done
 
           docker info
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
+      - name: Login to Docker Hub with OIDC
+        # Fork pull request runs get no OIDC token.
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4.7.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+          username: onkernel
       - name: Install dependencies
         run: |
           brew list e2fsprogs &>/dev/null || brew install e2fsprogs
@@ -436,16 +452,17 @@ jobs:
   e2e-install:
     runs-on: [self-hosted, macos, arm64]
     needs: test-darwin
+    permissions:
+      contents: read
+      id-token: write
     concurrency:
       group: macos-ci-e2e-${{ inputs.pr_head_sha || github.ref }}
       cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
-          repository: ${{ env.TEST_SOURCE_REPO }}
-          ref: ${{ env.TEST_SOURCE_REF }}
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v6.5.0
         with:
           go-version-file: go.mod
           cache: false
@@ -469,11 +486,12 @@ jobs:
           # Self-hosted runners retain Docker layers across jobs. Prune only
           # what is stale, and fall back to a full prune when host disk is low.
           bash scripts/docker-ci-cleanup.sh
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
+      - name: Login to Docker Hub with OIDC
+        # Fork pull request runs get no OIDC token.
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4.7.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+          username: onkernel
       - name: Build E2E install artifacts
         env:
           GITHUB_TOKEN: ${{ github.token }}

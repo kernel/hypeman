@@ -211,6 +211,43 @@ func TestLoadExpandsHomePathsFromEnv(t *testing.T) {
 	}
 }
 
+func TestLoadCleansDataDir(t *testing.T) {
+	t.Setenv("DATA_DIR", "/srv/link/../hypeman/")
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("{}\n"), 0600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if want := "/srv/hypeman"; cfg.DataDir != want {
+		t.Fatalf("expected data_dir to be cleaned to %q, got %q", want, cfg.DataDir)
+	}
+}
+
+func TestValidateRejectsEmptyDataDir(t *testing.T) {
+	clearPathEnvOverrides(t)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("data_dir: \"\"\n"), 0600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.DataDir != "" {
+		t.Fatalf("expected empty data_dir to stay empty, got %q", cfg.DataDir)
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "data_dir must not be empty") {
+		t.Fatalf("expected empty data_dir validation error, got %v", err)
+	}
+}
+
 func TestValidateRejectsInvalidMetricsPort(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Metrics.Port = 0
@@ -218,6 +255,41 @@ func TestValidateRejectsInvalidMetricsPort(t *testing.T) {
 	err := cfg.Validate()
 	if err == nil {
 		t.Fatalf("expected validation error for invalid metrics port")
+	}
+}
+
+func TestValidateFallbackEAB(t *testing.T) {
+	const zeroSSL = "https://acme.zerossl.com/v2/DV90"
+	tests := []struct {
+		name              string
+		ca, kid, mac      string
+		wantErrorContains string
+	}{
+		{name: "unset"},
+		{name: "fallback without EAB", ca: zeroSSL},
+		{name: "fallback with EAB", ca: zeroSSL, kid: "kid", mac: "mac"},
+		{name: "key ID only", ca: zeroSSL, kid: "kid", wantErrorContains: "must be set together"},
+		{name: "MAC key only", ca: zeroSSL, mac: "mac", wantErrorContains: "must be set together"},
+		{name: "EAB without fallback", kid: "kid", mac: "mac", wantErrorContains: "requires acme.fallback_ca"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.ACME.FallbackCA = tt.ca
+			cfg.ACME.FallbackEABKeyID = tt.kid
+			cfg.ACME.FallbackEABMACKey = tt.mac
+
+			err := cfg.Validate()
+			if tt.wantErrorContains == "" {
+				if err != nil {
+					t.Fatalf("unexpected validation error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErrorContains) {
+				t.Fatalf("expected error containing %q, got %v", tt.wantErrorContains, err)
+			}
+		})
 	}
 }
 

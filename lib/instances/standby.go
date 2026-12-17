@@ -252,6 +252,7 @@ func (m *manager) standbyInstance(
 	now := time.Now().UTC()
 	stored.StoppedAt = &now
 	stored.HypervisorProcessIdentity.Clear()
+	stored.SnapshotNetworkLimits = &NetworkLimits{Download: stored.NetworkBandwidthDownload, Upload: stored.NetworkBandwidthUpload}
 	stored.PendingStandbyCompression = nil
 	if compressionPolicy != nil {
 		stored.PendingStandbyCompression = &PendingStandbyCompression{

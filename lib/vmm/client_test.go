@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/kernel/hypeman/lib/paths"
@@ -38,6 +39,7 @@ func TestExtractBinary(t *testing.T) {
 func TestIsVersionSupported(t *testing.T) {
 	assert.True(t, IsVersionSupported(V49_0))
 	assert.True(t, IsVersionSupported(V51_1))
+	assert.True(t, IsVersionSupported(V51_2))
 	assert.False(t, IsVersionSupported("v1.0"))
 }
 
@@ -120,6 +122,7 @@ func TestMultipleVersions(t *testing.T) {
 	}{
 		{"v49.0", V49_0},
 		{"v51.1", V51_1},
+		{"v51.2", V51_2},
 	}
 
 	for _, tt := range tests {
@@ -191,4 +194,23 @@ func TestStartProcessCreatesLogFiles(t *testing.T) {
 
 	// Cleanup
 	client.ShutdownVMMWithResponse(ctx)
+}
+
+func TestStartProcessDoesNotInheritEnvironment(t *testing.T) {
+	t.Setenv("HYPEMAN_TEST_SECRET", "do-not-pass")
+	tmpDir := t.TempDir()
+	socketPath := filepath.Join(tmpDir, "test.sock")
+	ctx := context.Background()
+
+	pid, err := StartProcess(ctx, paths.New(tmpDir), V51_1, socketPath)
+	require.NoError(t, err)
+
+	client, err := NewVMM(socketPath)
+	require.NoError(t, err)
+	defer client.ShutdownVMMWithResponse(ctx)
+
+	environ, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "environ"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(environ), "HYPEMAN_TEST_SECRET")
+	assert.Contains(t, string(environ), "PATH=")
 }
