@@ -242,3 +242,9 @@ data_dir: /var/lib/hypeman
 #   ca_file: /etc/hypeman/peering/ca.pem
 #   peers:
 #     - "site-a-host-*.peer.example.internal"
+
+# Standby imports dial only peers matching peering.peers and need the peering
+# credentials. Only list peers trusted to supply VM snapshots, including memory
+# and disks.
+# instances:
+#   standby_import_allow_cpu_mismatch: false

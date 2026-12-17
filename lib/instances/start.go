@@ -65,6 +65,9 @@ func (m *manager) startInstance(
 	stored.HypervisorProcessIdentity.Clear()
 	rollbackMeta := *meta
 	rollbackMeta.Phases = meta.Phases.Clone()
+	// A cold boot allocates a fresh address and is no longer the imported standby copy.
+	stored.ImportID = ""
+	stored.PendingNetworkReconfigure = false
 
 	// 2a. Clear stale exit info from previous run and apply command overrides
 	stored.ExitCode = nil

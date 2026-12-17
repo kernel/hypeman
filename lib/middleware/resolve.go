@@ -75,6 +75,12 @@ func ResolveResource(resolvers Resolvers, errResponder ErrorResponder) func(http
 
 			switch {
 			case strings.HasPrefix(path, "/instances/"):
+				// An import's instance does not exist until the import succeeds, so the
+				// handler looks the import up by the raw ID.
+				if rctx := chi.RouteContext(ctx); rctx != nil && rctx.RoutePattern() == "/instances/{id}/import" {
+					next.ServeHTTP(w, r)
+					return
+				}
 				resolver = resolvers.Instance
 				if route := chi.RouteContext(ctx); resolvers.InstanceIdentity != nil && route != nil {
 					// Handlers for these patterns read only the instance ID. GET on

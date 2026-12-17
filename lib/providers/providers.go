@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -27,6 +28,7 @@ import (
 	"github.com/kernel/hypeman/lib/network"
 	hypemanotel "github.com/kernel/hypeman/lib/otel"
 	"github.com/kernel/hypeman/lib/paths"
+	"github.com/kernel/hypeman/lib/peertls"
 	"github.com/kernel/hypeman/lib/registry"
 	"github.com/kernel/hypeman/lib/resources"
 	"github.com/kernel/hypeman/lib/snapshot"
@@ -131,10 +133,29 @@ func ProvideInstanceManager(p *paths.Paths, cfg *config.Config, imageManager ima
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse network.macos_subnet_cidr %q: %w", cfg.Network.MacOSSubnetCIDR, err)
 	}
+	if err := instances.RecoverStandbyImports(p); err != nil {
+		slog.Warn("failed to recover interrupted standby imports", "error", err)
+	}
+	var standbyPullTLS *tls.Config
+	importPeers := cfg.Peering.Peers
+	if peering := cfg.Peering; len(peering.Peers) > 0 {
+		creds, err := peertls.Load(peering.CertFile, peering.KeyFile, peering.CAFile, peering.Peers)
+		if err != nil {
+			// Without a client certificate no peer accepts a pull, so imports are
+			// refused up front; the rest of the API is unaffected.
+			slog.Error("failed to load peering credentials; standby imports disabled", "error", err)
+			importPeers = nil
+		} else {
+			standbyPullTLS = creds.ClientConfig()
+		}
+	}
 	managerConfig := instances.ManagerConfig{
-		MacOSOnly:                cfg.MacOSOnly,
-		MacOSGuestSubnet:         macOSGuestSubnet,
-		LifecycleEventBufferSize: cfg.Instances.LifecycleEventBufferSize,
+		StandbyPullTLS:                standbyPullTLS,
+		StandbyImportPeers:            importPeers,
+		StandbyImportAllowCPUMismatch: cfg.Instances.StandbyImportAllowCPUMismatch,
+		MacOSOnly:                     cfg.MacOSOnly,
+		MacOSGuestSubnet:              macOSGuestSubnet,
+		LifecycleEventBufferSize:      cfg.Instances.LifecycleEventBufferSize,
 		MaxConcurrentRestoresByHypervisor: map[hypervisor.Type]int{
 			hypervisor.TypeFirecracker: cfg.Hypervisor.FirecrackerMaxConcurrentRestores,
 		},

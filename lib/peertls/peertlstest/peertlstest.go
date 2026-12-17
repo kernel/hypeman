@@ -44,7 +44,8 @@ func NewCA(t *testing.T, dir, name string) CA {
 	return CA{cert, key, file}
 }
 
-// Issue writes a certificate for host that is valid for both server and client use.
+// Issue writes a certificate for host that is valid for both server and client use,
+// and for 127.0.0.1. A host that is an IP address is also added as an IP SAN.
 func (ca CA) Issue(t *testing.T, dir, host string, serial int64) (certFile, keyFile string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -55,6 +56,9 @@ func (ca CA) Issue(t *testing.T, dir, host string, serial int64) (certFile, keyF
 		DNSNames: []string{host}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
 		KeyUsage:    x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
 	require.NoError(t, err)

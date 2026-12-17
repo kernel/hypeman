@@ -193,7 +193,8 @@ type PeeringConfig struct {
 
 // InstancesConfig holds instance-manager internal settings.
 type InstancesConfig struct {
-	LifecycleEventBufferSize int `koanf:"lifecycle_event_buffer_size"`
+	StandbyImportAllowCPUMismatch bool `koanf:"standby_import_allow_cpu_mismatch"`
+	LifecycleEventBufferSize      int  `koanf:"lifecycle_event_buffer_size"`
 }
 
 // AutoStandbyConfig holds auto-standby controller settings.

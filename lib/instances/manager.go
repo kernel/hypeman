@@ -2,8 +2,10 @@ package instances
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -90,6 +92,9 @@ type ResourceLimits struct {
 
 // ManagerConfig holds non-resource manager behavior settings.
 type ManagerConfig struct {
+	StandbyImportPeers                []string // peering.peers patterns; a source hostname must match one
+	StandbyImportAllowCPUMismatch     bool
+	StandbyPullTLS                    *tls.Config // client certificate and trusted peer CA for imports
 	MacOSOnly                         bool
 	MacOSGuestSubnet                  netip.Prefix // pool for macOS guest networks; zero uses DefaultMacOSGuestSubnet
 	LifecycleEventBufferSize          int
@@ -236,6 +241,11 @@ type manager struct {
 
 	vfioTermGrace time.Duration
 
+	standbyImportPeers            []string
+	standbyImportAllowCPUMismatch bool
+	standbyPullClient             *http.Client
+	imports                       standbyImports
+
 	// Hypervisor support
 	vmStarters               map[hypervisor.Type]hypervisor.VMStarter
 	defaultHypervisor        hypervisor.Type // Default hypervisor type when not specified in request
@@ -299,6 +309,11 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 		nativeCodecPaths:         make(map[string]string),
 		lifecycleEvents:          newLifecycleSubscribersWithBufferSize(managerConfig.LifecycleEventBufferSize),
 		guestAgentReadyProbe:     probeGuestAgentReady,
+
+		standbyImportPeers:            managerConfig.StandbyImportPeers,
+		standbyImportAllowCPUMismatch: managerConfig.StandbyImportAllowCPUMismatch,
+		standbyPullClient:             newStandbyPullClient(managerConfig.StandbyPullTLS),
+		imports:                       standbyImports{jobs: make(map[string]*standbyImportJob)},
 	}
 	m.deleteSnapshotFn = m.deleteSnapshot
 
