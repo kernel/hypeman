@@ -475,6 +475,12 @@ func (m *manager) buildImage(ctx context.Context, ref *ResolvedRef, credentials 
 		m.updateStatusByDigest(ref, StatusFailed, fmt.Errorf("create build dir: %w", err), buildID)
 		return
 	}
+	// Root unpacks real device nodes and image-chosen owners under buildDir, so
+	// keep other host users out of it.
+	if err := os.Chmod(buildDir, 0700); err != nil {
+		m.updateStatusByDigest(ref, StatusFailed, fmt.Errorf("restrict build dir: %w", err), buildID)
+		return
+	}
 
 	defer func() {
 		// Clean up build directory after completion
