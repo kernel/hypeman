@@ -303,7 +303,7 @@ func exportImageRootfs(ctx context.Context, rootfsDir, diskPath string, format E
 		return ExportRootfsWithContext(ctx, rootfsDir, diskPath, format)
 	}
 	if !mkfsErofsReadsTarMtimes() {
-		slog.WarnContext(ctx, "image file owners are not preserved with mkfs.erofs older than 1.8; every file will be owned by root")
+		slog.WarnContext(ctx, "mkfs.erofs 1.8 or newer not detected; image file owners are not preserved and every file will be owned by root")
 		return runMkfsErofs(ctx, diskPath, rootfsDir, nil, "--all-root")
 	}
 
@@ -322,8 +322,8 @@ var mkfsErofsVersion struct {
 
 // mkfsErofsReadsTarMtimes reports whether mkfs.erofs is 1.8 or newer.
 // --version was added in 1.8, so older releases exit with an error. Only a
-// probe that ran to completion is cached; a missing binary or a timeout is
-// retried on the next call.
+// parsed version or that error is cached; a missing binary, a timeout or
+// unrecognized output is logged and retried on the next call.
 var mkfsErofsReadsTarMtimes = func() bool {
 	mkfsErofsVersion.Lock()
 	defer mkfsErofsVersion.Unlock()
@@ -335,16 +335,27 @@ var mkfsErofsReadsTarMtimes = func() bool {
 	defer cancel()
 	output, err := exec.CommandContext(ctx, "mkfs.erofs", "--version").Output()
 	var exitErr *exec.ExitError
-	if ctx.Err() != nil || (err != nil && !errors.As(err, &exitErr)) {
+	switch {
+	case ctx.Err() != nil:
+		slog.Warn("mkfs.erofs --version timed out")
+		return false
+	case errors.As(err, &exitErr):
+		mkfsErofsVersion.probed = true
+		return false
+	case err != nil:
+		slog.Warn("mkfs.erofs --version failed", "error", err)
 		return false
 	}
 
-	mkfsErofsVersion.probed = true
-	if match := erofsVersionPattern.FindSubmatch(output); err == nil && match != nil {
-		major, _ := strconv.Atoi(string(match[1]))
-		minor, _ := strconv.Atoi(string(match[2]))
-		mkfsErofsVersion.readsTarMtimes = major > 1 || (major == 1 && minor >= 8)
+	match := erofsVersionPattern.FindSubmatch(output)
+	if match == nil {
+		slog.Warn("unrecognized mkfs.erofs --version output", "output", string(output))
+		return false
 	}
+	major, _ := strconv.Atoi(string(match[1]))
+	minor, _ := strconv.Atoi(string(match[2]))
+	mkfsErofsVersion.probed = true
+	mkfsErofsVersion.readsTarMtimes = major > 1 || (major == 1 && minor >= 8)
 	return mkfsErofsVersion.readsTarMtimes
 }
 
