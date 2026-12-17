@@ -49,7 +49,7 @@ func getJWTSecret() string {
 func main() {
 	userID := flag.String("user-id", "test-user", "User ID to include in the JWT token")
 	duration := flag.Duration("duration", 24*time.Hour, "Token validity duration (e.g., 24h, 720h, 8760h)")
-	scopesFlag := flag.String("scopes", "", "Comma-separated list of permission scopes (e.g., instance:read,instance:write). Empty means full access.")
+	scopesFlag := flag.String("scopes", "", "Comma-separated list of permission scopes (e.g., instance:read,instance:write). Empty grants regular scopes only.")
 	listScopes := flag.Bool("list-scopes", false, "List all available scopes and exit")
 	flag.Parse()
 
@@ -58,7 +58,7 @@ func main() {
 		for _, s := range scopes.AllScopes() {
 			fmt.Printf("  %s\n", s)
 		}
-		fmt.Println("  * (wildcard — grants all permissions)")
+		fmt.Println("  * (wildcard — grants regular scopes only)")
 		os.Exit(0)
 	}
 

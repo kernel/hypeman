@@ -227,3 +227,18 @@ data_dir: /var/lib/hypeman
 #   max_concurrent_pushes: 2     # concurrent outbound registry pushes
 #   push_timeout: 30m
 #   max_overlay_size: 100GB
+
+# Host-to-host peering, used by standby export. Peer routes are served only on
+# listen_address, which must be a private or loopback IP address. Hypeman
+# terminates TLS there and requires every client to present a certificate issued
+# by ca_file for a name matching one of peers; outbound, it dials only hostnames
+# matching peers. A "*" matches within the first label only, so adding a host
+# needs no config change on the others. Without listen_address nothing can be
+# exported. Certificate and key changes are picked up without a restart.
+# peering:
+#   listen_address: "10.0.0.5:4974"              # the only per-host value
+#   cert_file: /etc/hypeman/peering/host.crt     # issued for this host's peer name
+#   key_file: /etc/hypeman/peering/host.key
+#   ca_file: /etc/hypeman/peering/ca.pem
+#   peers:
+#     - "site-a-host-*.peer.example.internal"

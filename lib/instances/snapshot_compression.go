@@ -1087,7 +1087,6 @@ func runNativeDecompression(ctx context.Context, runtime nativeCodecRuntime, src
 }
 
 func runGoDecompression(ctx context.Context, compressedPath, tmpRawPath string, algorithm snapshotstore.SnapshotCompressionAlgorithm) error {
-
 	src, err := os.Open(compressedPath)
 	if err != nil {
 		return fmt.Errorf("open compressed snapshot: %w", err)
@@ -1098,13 +1097,18 @@ func runGoDecompression(ctx context.Context, compressedPath, tmpRawPath string, 
 	if err != nil {
 		return fmt.Errorf("create decompressed snapshot file: %w", err)
 	}
-	closed := false
-	defer func() {
-		if !closed {
-			dst.Close()
-		}
-	}()
+	if err := decodeSnapshotMemory(ctx, dst, src, algorithm); err != nil {
+		dst.Close()
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		return fmt.Errorf("close decompressed snapshot file: %w", err)
+	}
+	return nil
+}
 
+// decodeSnapshotMemory writes the decompressed contents of src to dst.
+func decodeSnapshotMemory(ctx context.Context, dst io.Writer, src io.Reader, algorithm snapshotstore.SnapshotCompressionAlgorithm) error {
 	var reader io.Reader
 	switch algorithm {
 	case snapshotstore.SnapshotCompressionAlgorithmZstd:
@@ -1119,15 +1123,7 @@ func runGoDecompression(ctx context.Context, compressedPath, tmpRawPath string, 
 	default:
 		return fmt.Errorf("%w: unsupported compression algorithm %q", ErrInvalidRequest, algorithm)
 	}
-
-	if err := copyWithContext(ctx, dst, reader); err != nil {
-		return err
-	}
-	closed = true
-	if err := dst.Close(); err != nil {
-		return fmt.Errorf("close decompressed snapshot file: %w", err)
-	}
-	return nil
+	return copyWithContext(ctx, dst, reader)
 }
 
 func runNativeDecompressionCommand(ctx context.Context, runtime nativeCodecRuntime, binaryPath, srcPath, dstPath string, algorithm snapshotstore.SnapshotCompressionAlgorithm) error {

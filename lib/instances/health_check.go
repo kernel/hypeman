@@ -38,9 +38,11 @@ func validateHealthCheckCompatibility(policy *healthcheck.Policy, networkEnabled
 
 // SetHealthCheckRuntime persists health check runtime status.
 func (m *manager) SetHealthCheckRuntime(_ context.Context, id string, runtime *healthcheck.Runtime) error {
-	lock := m.getInstanceLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := m.lockUnlessExporting(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	meta, err := m.loadMetadata(id)
 	if err != nil {

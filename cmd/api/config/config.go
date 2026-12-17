@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/kernel/hypeman/lib/accesstoken"
 	"github.com/kernel/hypeman/lib/jwtauth"
+	"github.com/kernel/hypeman/lib/peertls"
 	"github.com/kernel/hypeman/lib/snapshot"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/env"
@@ -176,6 +178,19 @@ type BuildersConfig struct {
 	IdleTTLDuration   time.Duration `koanf:"-"`        // parsed by Validate
 }
 
+// PeeringConfig configures the host-to-host channel used by features such as
+// standby transfer. Hypeman serves peer routes only on ListenAddress, a private
+// address, with TLS terminated in hypeman. Peers authenticate with certificates
+// issued by CAFile, and a peer's certificate name must match one of Peers, in
+// both directions. Without ListenAddress no peer route is served.
+type PeeringConfig struct {
+	ListenAddress string   `koanf:"listen_address"`
+	CertFile      string   `koanf:"cert_file"`
+	KeyFile       string   `koanf:"key_file"`
+	CAFile        string   `koanf:"ca_file"`
+	Peers         []string `koanf:"peers"`
+}
+
 // InstancesConfig holds instance-manager internal settings.
 type InstancesConfig struct {
 	LifecycleEventBufferSize int `koanf:"lifecycle_event_buffer_size"`
@@ -324,6 +339,7 @@ type Config struct {
 	Build            BuildConfig            `koanf:"build"`
 	Builders         BuildersConfig         `koanf:"builders"`
 	Instances        InstancesConfig        `koanf:"instances"`
+	Peering          PeeringConfig          `koanf:"peering"`
 	AutoStandby      AutoStandbyConfig      `koanf:"auto_standby"`
 	Registry         RegistryConfig         `koanf:"registry"`
 	Limits           LimitsConfig           `koanf:"limits"`
@@ -648,6 +664,38 @@ func expandHomePath(path string) string {
 	return filepath.Join(home, path[2:])
 }
 
+// sharedAddressSpace is RFC 6598 carrier-grade NAT space, which some providers
+// use for private networks.
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+func (t PeeringConfig) validate() error {
+	for i, pattern := range t.Peers {
+		if err := peertls.ValidatePattern(pattern); err != nil {
+			return fmt.Errorf("peering.peers[%d]: %w", i, err)
+		}
+	}
+	if t.ListenAddress == "" && len(t.Peers) == 0 {
+		return nil
+	}
+	if t.CertFile == "" || t.KeyFile == "" || t.CAFile == "" || len(t.Peers) == 0 {
+		return fmt.Errorf("peering.cert_file, key_file, ca_file and peers are all required to enable peering")
+	}
+	if t.ListenAddress == "" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(t.ListenAddress)
+	if err != nil {
+		return fmt.Errorf("peering.listen_address: %w", err)
+	}
+	// Exports carry guest memory and disks, so the listener must never be reachable
+	// from a public network, even through a wildcard bind.
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !(addr.IsPrivate() || addr.IsLoopback() || sharedAddressSpace.Contains(addr.Unmap())) {
+		return fmt.Errorf("peering.listen_address must be a private or loopback IP address, got %q", host)
+	}
+	return nil
+}
+
 // Validate checks configuration values for correctness.
 // Returns an error if any configuration value is invalid.
 func (c *Config) Validate() error {
@@ -797,6 +845,9 @@ func (c *Config) Validate() error {
 		if jc.UID <= 0 || jc.GID <= 0 {
 			return fmt.Errorf("hypervisor.firecracker_jailer.uid and gid must be > 0 when the jailer is enabled, got uid=%d gid=%d", jc.UID, jc.GID)
 		}
+	}
+	if err := c.Peering.validate(); err != nil {
+		return err
 	}
 	if c.Instances.LifecycleEventBufferSize <= 0 {
 		return fmt.Errorf("instances.lifecycle_event_buffer_size must be positive, got %d", c.Instances.LifecycleEventBufferSize)

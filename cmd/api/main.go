@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -40,6 +41,7 @@ import (
 	"github.com/kernel/hypeman/lib/ocicachegc"
 	"github.com/kernel/hypeman/lib/otel"
 	"github.com/kernel/hypeman/lib/paths"
+	"github.com/kernel/hypeman/lib/peertls"
 	"github.com/kernel/hypeman/lib/registry"
 	"github.com/kernel/hypeman/lib/scopes"
 	"github.com/kernel/hypeman/lib/tokenrevocation"
@@ -62,6 +64,29 @@ func timeoutNonStreamingRequests(timeout time.Duration) func(http.Handler) http.
 			timeoutHandler.ServeHTTP(w, r)
 		})
 	}
+}
+
+// newPeerServer returns nil when no peering listener is configured. The server
+// terminates TLS itself and requires a peer client certificate.
+func newPeerServer(cfg config.PeeringConfig, routes func(chi.Router)) (*http.Server, error) {
+	if cfg.ListenAddress == "" {
+		return nil, nil
+	}
+	creds, err := peertls.Load(cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.Peers)
+	if err != nil {
+		return nil, fmt.Errorf("load peering credentials: %w", err)
+	}
+	r := chi.NewRouter()
+	routes(r)
+	return &http.Server{
+		Addr:      cfg.ListenAddress,
+		Handler:   r,
+		TLSConfig: creds.ServerConfig(),
+		// HTTP/1.1 only: it moves multi-GiB export bodies markedly faster than HTTP/2.
+		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){},
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}, nil
 }
 
 func main() {
@@ -609,6 +634,18 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	peerSrv, err := newPeerServer(cfg.Peering, func(r chi.Router) {
+		r.Use(middleware.RequestID, middleware.Recoverer, mw.InjectLogger(logger), mw.AccessLogger(accessLogger))
+		r.With(
+			mw.JwtAuth(jwtVerifier, revokedTokens),
+			scopes.RequireScope(scopes.InstanceExport),
+			mw.ResolveResource(app.ApiService.NewResolvers(), api.ResolverErrorResponder),
+		).Get("/instances/{id}/export", app.ApiService.StandbyExportHandler(accessLogger))
+	})
+	if err != nil {
+		return err
+	}
+
 	metricsAddr := metricsServerAddress(cfg)
 	if otelProvider.MetricsHandler == nil {
 		return fmt.Errorf("metrics handler is not initialized")
@@ -722,6 +759,17 @@ func run() error {
 		return nil
 	})
 
+	if peerSrv != nil {
+		// Peering is optional: if its listener fails, the rest of the API keeps serving.
+		grp.Go(func() error {
+			logger.Info("starting peering listener", "addr", peerSrv.Addr)
+			if err := peerSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("peering listener stopped; peer routes are unavailable", "addr", peerSrv.Addr, "error", err)
+			}
+			return nil
+		})
+	}
+
 	grp.Go(func() error {
 		logger.Info("starting metrics endpoint", "addr", metricsAddr, "path", "/metrics")
 		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -742,6 +790,16 @@ func run() error {
 		defer cancel()
 
 		var shutdownErrs []error
+
+		// Close the peering listener first. Dropping its connections cancels
+		// in-flight exports now, rather than letting them spend the shutdown
+		// budget the remaining steps need; a peer retries against the restarted host.
+		if peerSrv != nil {
+			if err := peerSrv.Close(); err != nil {
+				logger.Error("failed to close peering server", "error", err)
+				shutdownErrs = append(shutdownErrs, fmt.Errorf("close peering server: %w", err))
+			}
+		}
 
 		if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("failed to shutdown http server", "error", err)

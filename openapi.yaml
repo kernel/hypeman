@@ -1558,6 +1558,10 @@ components:
           type: string
           description: Host CPU architecture
           example: arm64
+        cpu_model:
+          type: string
+          description: Whitespace-normalized CPU model when reported by the host
+          example: AMD EPYC 9334 32-Core Processor
 
     CapabilitiesDefaultRuntime:
       type: object
@@ -3036,6 +3040,65 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /instances/{id}/export:
+    get:
+      summary: Export a Firecracker standby instance
+      description: Served only on the peering listener (peering.listen_address, a private address), where hypeman terminates TLS and requires a client certificate issued by the peer CA for a name matching peering.peers; the main API answers 404. Requires the explicit instance:export permission. Returns a zstd-compressed sparse tar with manifest.json first, then the instance files, then checksums.json with each file's SHA-256. Waking the source cancels the stream. A completed export has X-Hypeman-Export-Status complete as a response trailer; other endings have no complete trailer.
+      tags: [instances]
+      operationId: exportInstance
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        200:
+          description: Firecracker standby archive
+          content:
+            application/zstd:
+              schema:
+                type: string
+                format: binary
+        403:
+          description: Missing explicit instance export permission
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        404:
+          description: Instance not found, or requested on the main API listener
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        409:
+          description: Instance is not exportable or the export was canceled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        500:
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        503:
+          description: The source host is already running its maximum number of exports; retry later
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        504:
+          description: The export made no progress for 5 minutes before streaming started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /instances/{id}/standby:
     post:
       summary: Put instance in standby (pause, snapshot, delete VMM)
@@ -3330,6 +3393,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        409:
+          description: The instance has an active standby export
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         500:
           description: Internal server error
           content:
@@ -3353,6 +3422,12 @@ paths:
           description: Snapshot schedule deleted
         404:
           description: Snapshot schedule not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        409:
+          description: The instance has an active standby export
           content:
             application/json:
               schema:

@@ -126,6 +126,14 @@ func (m *mockInstanceManager) RestoreSnapshot(ctx context.Context, id string, sn
 	return nil, instances.ErrNotSupported
 }
 
+func (m *mockInstanceManager) ExportStandby(context.Context, string, func(context.Context, instances.StandbyStream) error) error {
+	return instances.ErrNotSupported
+}
+
+func (m *mockInstanceManager) ResolveInstanceIdentity(context.Context, string) (*instances.Instance, error) {
+	return nil, instances.ErrNotSupported
+}
+
 func (m *mockInstanceManager) StopInstance(ctx context.Context, id string, _ instances.StopInstanceRequest) (*instances.Instance, error) {
 	if m.stopFunc != nil {
 		return m.stopFunc(ctx, id)
