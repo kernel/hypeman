@@ -526,10 +526,7 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 	} else {
 		forkMeta.VsockCID = generateVsockCID(forkID)
 	}
-	if forkMeta.NetworkEnabled {
-		forkMeta.IP = ""
-		forkMeta.MAC = ""
-	}
+	clearForkNetworkIdentity(&forkMeta, rec.Snapshot.Kind == SnapshotKindStandby)
 
 	if rec.Snapshot.Kind == SnapshotKindStandby {
 		netCfg := (*hypervisor.ForkNetworkConfig)(nil)

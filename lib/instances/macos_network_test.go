@@ -147,3 +147,21 @@ func TestDeleteStopsMacOSShimBeforeKilling(t *testing.T) {
 	require.NoError(t, m.stopHypervisorForDelete(context.Background(), inst(false)))
 	require.EqualValues(t, 1, calls.Load(), "other guests are killed as before")
 }
+
+func TestLegacyVmnetAddressOnStart(t *testing.T) {
+	now := time.Now()
+	m := macOSNetworkTestManager(t, "192.168.128.0/27", &now)
+	typ := hypervisor.Type("legacy-vmnet-start-test")
+	hypervisor.RegisterCapabilities(typ, hypervisor.Capabilities{RequiresPerGuestVmnet: true})
+	stored := &StoredMetadata{Id: "legacy-linux", HypervisorType: typ, NetworkEnabled: true, IP: "192.168.64.85", MAC: "02:00:00:00:00:01"}
+	cfg, err := m.applyVmnetNetwork(stored)
+	require.NoError(t, err)
+	require.Equal(t, "192.168.128.2", stored.IP)
+	require.Equal(t, stored.IP, cfg.IP)
+	require.NoError(t, m.assignMacOSAddress(stored))
+	require.Equal(t, "192.168.128.2", stored.IP)
+	mac := networkedMacOSGuest("legacy-mac")
+	mac.IP = "192.168.64.85"
+	require.NoError(t, m.assignMacOSAddress(mac))
+	require.Equal(t, "192.168.64.85", mac.IP)
+}
