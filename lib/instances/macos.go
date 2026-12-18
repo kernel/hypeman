@@ -280,7 +280,14 @@ func (s *StoredMetadata) usesLinuxNetwork() bool {
 // guest share a MAC and must not share a network.
 func (s *StoredMetadata) usesVmnetNetwork() bool {
 	caps, _ := hypervisor.CapabilitiesForType(s.HypervisorType)
-	return s.NetworkEnabled && (s.MacOS != nil || (caps.RequiresPerGuestVmnet && !s.SharedNAT))
+	return s.NetworkEnabled && (s.MacOS != nil || (caps.RequiresPerGuestVmnet && !onSharedNAT(s.SharedNAT, s.NetworkEgress)))
+}
+
+// onSharedNAT reports whether a vz Linux guest stays on VZ's shared NAT: a builder
+// whose registry is there, or a guest with an egress policy, since the egress proxy
+// listens on one gateway address for every guest.
+func onSharedNAT(sharedNAT bool, egress *NetworkEgressPolicy) bool {
+	return sharedNAT || egress != nil && egress.Enabled
 }
 
 // applyVmnetNetwork gives a vmnet-networked guest its MAC and, if it has none, an
