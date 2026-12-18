@@ -12,10 +12,13 @@ import (
 // both loopback addresses and the guest hostname. Images usually ship without
 // /etc/hosts because container runtimes write it at start. It runs after
 // switchRoot so absolute image symlinks resolve inside the guest root.
-func configureHosts() error {
-	hostname, err := os.Hostname()
-	if err != nil {
-		return fmt.Errorf("get hostname: %w", err)
+func configureHosts(hostname string) error {
+	if hostname == "" {
+		var err error
+		hostname, err = os.Hostname()
+		if err != nil {
+			return fmt.Errorf("get hostname: %w", err)
+		}
 	}
 	existing, err := os.ReadFile("/etc/hosts")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -28,8 +31,13 @@ func configureHosts() error {
 	if err := os.MkdirAll("/etc", 0755); err != nil {
 		return err
 	}
-	if err := os.WriteFile("/etc/hosts", []byte(merged), 0644); err != nil {
-		return fmt.Errorf("write /etc/hosts: %w", err)
+	f, err := os.OpenFile("/etc/hosts", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("open /etc/hosts: %w", err)
+	}
+	_, err = f.WriteString(merged[len(existing):])
+	if err := errors.Join(err, f.Close()); err != nil {
+		return fmt.Errorf("append to /etc/hosts: %w", err)
 	}
 	return nil
 }

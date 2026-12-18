@@ -34,7 +34,7 @@ func runExecMode(log *Logger, cfg *vmconfig.Config) {
 		dropToShell()
 	}
 
-	if err := configureHosts(); err != nil {
+	if err := configureHosts(""); err != nil {
 		log.Error("hypeman-init:hosts", "failed to configure /etc/hosts", err)
 	}
 

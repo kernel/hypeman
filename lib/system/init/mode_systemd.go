@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"syscall"
 
 	"al.essio.dev/pkg/shellescape"
@@ -47,7 +49,7 @@ func runSystemdMode(log *Logger, cfg *vmconfig.Config) {
 		dropToShell()
 	}
 
-	if err := configureHosts(); err != nil {
+	if err := configureHosts(systemdStaticHostname()); err != nil {
 		log.Error("hypeman-init:hosts", "failed to configure /etc/hosts", err)
 	}
 
@@ -76,6 +78,27 @@ func runSystemdMode(log *Logger, cfg *vmconfig.Config) {
 		log.Error("hypeman-init:systemd", fmt.Sprintf("exec %s failed", argv[0]), err)
 		dropToShell()
 	}
+}
+
+var staticHostnamePattern = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.?$`)
+
+// systemd can replace the running hostname when it reads /etc/hostname at boot.
+func systemdStaticHostname() string {
+	data, err := os.ReadFile("/etc/hostname")
+	if err != nil {
+		return ""
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" || strings.HasPrefix(name, "#") {
+			continue
+		}
+		if len(name) <= 64 && staticHostnamePattern.MatchString(name) {
+			return name
+		}
+		return ""
+	}
+	return ""
 }
 
 // injectAgentService creates the systemd service unit for the hypeman guest-agent.
