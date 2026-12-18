@@ -101,6 +101,10 @@ type Config struct {
 	// RegistryURL is the URL of the registry to push built images to
 	RegistryURL string
 
+	// BuilderSharedNAT keeps builder VMs on VZ's shared NAT on macOS, because
+	// RegistryURL is only reachable from there.
+	BuilderSharedNAT bool
+
 	// RegistryInsecure skips TLS verification for the registry (for self-signed certs)
 	RegistryInsecure bool
 
@@ -920,9 +924,7 @@ func (m *manager) executeBuild(ctx context.Context, id string, req CreateBuildRe
 		Size:           int64(policy.MemoryMB) * 1024 * 1024,
 		Vcpus:          policy.CPUs,
 		NetworkEnabled: networkEnabled,
-		// On macOS the builder reaches the registry at the shared NAT gateway
-		// (see builderRegistryURL), so it stays on the shared NAT.
-		SharedNAT: true,
+		SharedNAT:      m.config.BuilderSharedNAT,
 		Volumes: []instances.VolumeAttachment{
 			{
 				VolumeID:  sourceVolID,
