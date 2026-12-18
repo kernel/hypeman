@@ -5,11 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
+	"sync"
+	"time"
 
+	"github.com/opencontainers/umoci/oci/layer"
 	"github.com/u-root/u-root/pkg/cpio"
 )
 
@@ -244,6 +250,12 @@ func convertToExt4(ctx context.Context, rootfsDir, diskPath string) (int64, erro
 
 // convertToErofs converts a rootfs directory to an erofs disk image using mkfs.erofs
 func convertToErofs(ctx context.Context, rootfsDir, diskPath string) (int64, error) {
+	return runMkfsErofs(ctx, diskPath, rootfsDir, nil)
+}
+
+// runMkfsErofs builds an erofs disk at diskPath from sourceDir, or from a tar
+// on stdin when sourceDir is empty and options include --tar=f.
+func runMkfsErofs(ctx context.Context, diskPath, sourceDir string, stdin io.Reader, options ...string) (int64, error) {
 	// Ensure parent directory exists
 	if err := os.MkdirAll(filepath.Dir(diskPath), 0755); err != nil {
 		return 0, fmt.Errorf("create disk parent dir: %w", err)
@@ -252,7 +264,13 @@ func convertToErofs(ctx context.Context, rootfsDir, diskPath string) (int64, err
 	// Create erofs image with LZ4 fast compression
 	// -zlz4: LZ4 fast compression (~20-25% space savings, faster builds)
 	// erofs doesn't need pre-allocation, creates file directly
-	cmd := exec.CommandContext(ctx, "mkfs.erofs", "-zlz4", diskPath, rootfsDir)
+	args := append([]string{"-zlz4"}, options...)
+	args = append(args, diskPath)
+	if sourceDir != "" {
+		args = append(args, sourceDir)
+	}
+	cmd := exec.CommandContext(ctx, "mkfs.erofs", args...)
+	cmd.Stdin = stdin
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
@@ -264,7 +282,84 @@ func convertToErofs(ctx context.Context, rootfsDir, diskPath string) (int64, err
 		}
 		return 0, fmt.Errorf("mkfs.erofs failed: %w, output: %s", err, output)
 	}
+	return alignErofsDisk(diskPath)
+}
 
+// exportImageRootfs exports a rootfs unpacked by unpackLayers. As root the
+// directory carries the image's file owners and is exported as is. Otherwise
+// the owners are only in xattrs (see rootfsOnDiskFormat), so erofs is built
+// from a tar stream of the directory that restores them. umoci's tar
+// generator truncates mtimes to whole seconds and drops empty-valued xattrs,
+// so that path loses both. It needs mkfs.erofs 1.8 or newer: 1.7 leaves the
+// nanoseconds of every mtime uninitialized when reading a tar. With an older
+// mkfs.erofs every file is owned by root in the image. Other formats get the
+// current user as owner.
+func exportImageRootfs(ctx context.Context, rootfsDir, diskPath string, format ExportFormat) (int64, error) {
+	if os.Geteuid() == 0 {
+		return ExportRootfsWithContext(ctx, rootfsDir, diskPath, format)
+	}
+	if format != FormatErofs {
+		slog.WarnContext(ctx, "image file owners are not preserved; every file will be owned by the current user", "format", format)
+		return ExportRootfsWithContext(ctx, rootfsDir, diskPath, format)
+	}
+	if !mkfsErofsReadsTarMtimes() {
+		slog.WarnContext(ctx, "mkfs.erofs 1.8 or newer not detected; image file owners are not preserved and every file will be owned by root")
+		return runMkfsErofs(ctx, diskPath, rootfsDir, nil, "--all-root")
+	}
+
+	rootfsTar := layer.GenerateInsertLayer(rootfsDir, ".", false, &layer.RepackOptions{OnDiskFormat: rootfsOnDiskFormat()})
+	defer rootfsTar.Close()
+	return runMkfsErofs(ctx, diskPath, "", rootfsTar, "--tar=f")
+}
+
+var erofsVersionPattern = regexp.MustCompile(`\(erofs-utils\) (\d+)\.(\d+)`)
+
+var mkfsErofsVersion struct {
+	sync.Mutex
+	probed         bool
+	readsTarMtimes bool
+}
+
+// mkfsErofsReadsTarMtimes reports whether mkfs.erofs is 1.8 or newer.
+// --version was added in 1.8, so older releases exit with an error. Only a
+// parsed version or that error is cached; a missing binary, a timeout or
+// unrecognized output is logged and retried on the next call.
+var mkfsErofsReadsTarMtimes = func() bool {
+	mkfsErofsVersion.Lock()
+	defer mkfsErofsVersion.Unlock()
+	if mkfsErofsVersion.probed {
+		return mkfsErofsVersion.readsTarMtimes
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "mkfs.erofs", "--version").Output()
+	var exitErr *exec.ExitError
+	switch {
+	case ctx.Err() != nil:
+		slog.Warn("mkfs.erofs --version timed out")
+		return false
+	case errors.As(err, &exitErr):
+		mkfsErofsVersion.probed = true
+		return false
+	case err != nil:
+		slog.Warn("mkfs.erofs --version failed", "error", err)
+		return false
+	}
+
+	match := erofsVersionPattern.FindSubmatch(output)
+	if match == nil {
+		slog.Warn("unrecognized mkfs.erofs --version output", "output", string(output))
+		return false
+	}
+	major, _ := strconv.Atoi(string(match[1]))
+	minor, _ := strconv.Atoi(string(match[2]))
+	mkfsErofsVersion.probed = true
+	mkfsErofsVersion.readsTarMtimes = major > 1 || (major == 1 && minor >= 8)
+	return mkfsErofsVersion.readsTarMtimes
+}
+
+func alignErofsDisk(diskPath string) (int64, error) {
 	// Get actual disk size
 	stat, err := os.Stat(diskPath)
 	if err != nil {

@@ -128,11 +128,9 @@ func layerDigestHex(value string) (string, error) {
 	return digest.Encoded(), nil
 }
 
-// layerMapOptions preserves tar ownership when running as root. Otherwise
-// umoci's rootless mode skips chown and stands in empty files for device nodes.
-// Unlike unpackLayers in oci.go, which maps container root to the current
-// user, this deliberately leaves ownership untouched as root: artifacts must
-// keep the layer's on-disk ownership for later stacking.
+// layerMapOptions preserves tar ownership when running as root, which
+// artifacts need for later stacking. Otherwise umoci's rootless mode skips
+// chown and stands in empty files for device nodes.
 func layerMapOptions() layer.MapOptions {
 	return layer.MapOptions{Rootless: os.Geteuid() != 0}
 }
