@@ -20,10 +20,12 @@ func TestMacOSStarterConfig(t *testing.T) {
 	require.Equal(t, "/vm/vz-guest-stopped", shim.StopReceiptPath)
 	require.Empty(t, buildShimConfigFromVMConfig(hypervisor.VMConfig{}, "/vm/vz.sock").StopReceiptPath, "Linux guests write no receipt")
 	networked := cfg
-	networked.Networks = []hypervisor.NetworkConfig{{MAC: "02:00:00:00:00:01", IP: "192.168.128.10", Netmask: "255.255.255.248"}}
+	networked.Networks = []hypervisor.NetworkConfig{{MAC: "02:00:00:00:00:01", IP: "192.168.128.10", Netmask: "255.255.255.248", Vmnet: true}}
 	require.Equal(t, []shimconfig.NetworkConfig{{MAC: "02:00:00:00:00:01", IPv4Subnet: "192.168.128.8/29", IPv4Address: "192.168.128.10"}}, buildShimConfigFromVMConfig(networked, "/vm/vz.sock").Networks)
 	linux := hypervisor.VMConfig{Networks: networked.Networks}
-	require.Empty(t, buildShimConfigFromVMConfig(linux, "/vm/vz.sock").Networks[0].IPv4Address, "Linux guests keep the shared NAT")
+	require.Equal(t, "192.168.128.8/29", buildShimConfigFromVMConfig(linux, "/vm/vz.sock").Networks[0].IPv4Subnet, "Linux guests get their own vmnet network")
+	linux.Networks = []hypervisor.NetworkConfig{{MAC: "02:00:00:00:00:01", IP: "192.168.64.10", Netmask: "255.255.255.0"}}
+	require.Empty(t, buildShimConfigFromVMConfig(linux, "/vm/vz.sock").Networks[0].IPv4Address, "shared NAT guests get no vmnet network")
 	for _, resources := range []struct {
 		cpus   int
 		memory int64

@@ -12,7 +12,7 @@
 # Key differences from Linux (see config.example.yaml):
 # - hypervisor.default: Use "vz" (Virtualization.framework) instead of cloud-hypervisor/qemu
 # - data_dir: Uses macOS conventions (~/Library/Application Support)
-# - Network settings: network.bridge_name, subnet_cidr, etc. are IGNORED (Hypeman targets VZ's default 192.168.64.0/24 shared NAT)
+# - Network settings: network.bridge_name, subnet_cidr, etc. are IGNORED (each guest gets its own vmnet network from network.macos_subnet_cidr)
 # - Rate limiting: Not supported on macOS (no tc/HTB equivalent)
 # - GPU passthrough: Not supported on macOS
 # =============================================================================
@@ -68,18 +68,18 @@ hypervisor:
 # =============================================================================
 # Network Configuration (DIFFERENT ON MACOS)
 # =============================================================================
-# On macOS with VZ, Hypeman targets Virtualization.framework's default shared NAT:
-# - Hypeman statically allocates VM addresses from 192.168.64.0/24
-# - The expected host gateway is 192.168.64.1
-# - A host-level vmnet Shared_Net_Address override is not currently supported
-# - Other vmnet clients can receive DHCP leases in the same subnet; avoid running
-#   overlapping VM workloads when static-address collisions are possible
+# On macOS with VZ, each networked guest, Linux or macOS, gets its own vmnet
+# network (macOS 26 and later):
+# - A /29 from network.macos_subnet_cidr; the host is its first address, which is
+#   also the guest's gateway and DNS server, and the guest gets the second
+# - The guest keeps its address through stop and standby; a fork gets its own
+# - Linux guests started on VZ's shared NAT (192.168.64.0/24) by an older hypeman
+#   move to a pool address at their next start or restore
+# - Builder VMs stay on the shared NAT and reach the registry at 192.168.64.1
+# - Keep the pool clear of the shared NAT subnet and of networks the host uses
 # - No TAP devices, user-created bridges, or iptables rules are needed
 # - The following settings are IGNORED on macOS because VZ owns the network:
 #   network.bridge_name, subnet_cidr, subnet_gateway, uplink_interface
-# - macOS guests do not use the shared NAT. Each gets its own vmnet network, a /29
-#   from network.macos_subnet_cidr, and keeps its address through stop and standby.
-#   Keep the pool clear of the shared NAT subnet and of networks the host uses.
 network:
   dns_server: 8.8.8.8
   macos_subnet_cidr: 192.168.128.0/20
