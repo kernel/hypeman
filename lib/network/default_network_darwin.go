@@ -17,9 +17,9 @@ func (m *manager) platformDefaultNetwork() (*Network, error) {
 	return newDefaultNetwork(vzNATBridge, vzNATSubnet, vzNATGateway), nil
 }
 
-// GuestSubnets returns the subnets guests get addresses from: the macOS guest
-// pool, and the shared NAT network Linux guests use unless only macOS guests
-// run.
+// GuestSubnets returns the subnets guests get addresses from: the guest pool, and
+// the shared NAT network, where Linux guests started by an older hypeman may still
+// run, unless only macOS guests run.
 func GuestSubnets(cfg *config.Config) []string {
 	if cfg.MacOSOnly {
 		return []string{cfg.Network.MacOSSubnetCIDR}

@@ -7,9 +7,9 @@ Manages the default virtual network for instances.
 | Platform | Network Model | Implementation |
 |----------|---------------|----------------|
 | Linux | Bridge + TAP | Linux bridge with TAP devices per VM, iptables NAT |
-| macOS | NAT | Virtualization.framework shared NAT (default: 192.168.64.0/24) |
+| macOS | vmnet | A vmnet network per guest, a /29 from `network.macos_subnet_cidr` (default: 192.168.128.0/20) |
 
-On macOS, the network manager skips bridge/TAP creation because VZ provides the NAT network. Hypeman currently targets vmnet's default shared subnet, statically allocating guest addresses from `192.168.64.0/24` with gateway `192.168.64.1`; Linux bridge/subnet configuration does not override those values. Host-level `Shared_Net_Address` overrides are not currently supported. Other vmnet clients may receive DHCP leases in the same subnet, so concurrent tools such as Colima, Docker, or UTM can create an address-collision risk that Hypeman's allocator cannot detect.
+On macOS, the network manager allocates nothing: the instances package gives each networked guest its own vmnet network, a /29 from `network.macos_subnet_cidr`, and the guest's vz-shim creates it. A VZ machine state restores only with the NIC MAC it was saved with, so a fork keeps its source's MAC and is kept apart from it by its own network. Linux bridge/subnet configuration does not apply.
 
 ---
 
@@ -113,7 +113,7 @@ Hypeman provides a single default network that all instances can optionally conn
 
 - Initialized on the first `Initialize()` call
 - Linux creates it from bridge/subnet configuration
-- macOS targets VZ's default `192.168.64.0/24` shared NAT network regardless of Linux bridge/subnet configuration
+- macOS guests use per-guest vmnet networks instead (see Platform Support)
 - Named "default" (only network in the system)
 - Linux isolates guests from each other on the bridge:
   - each TAP is a `bridge_slave isolated` port, so guests cannot forward frames to each other
