@@ -9,7 +9,7 @@ Manages the default virtual network for instances.
 | Linux | Bridge + TAP | Linux bridge with TAP devices per VM, iptables NAT |
 | macOS | vmnet | A vmnet network per guest, a /29 from `network.macos_subnet_cidr` (default: 192.168.128.0/20) |
 
-On macOS, the network manager allocates nothing: the instances package gives each networked guest its own vmnet network, a /29 from `network.macos_subnet_cidr`, and the guest's vz-shim creates it. A VZ machine state restores only with the NIC MAC it was saved with, so a fork keeps its source's MAC and is kept apart from it by its own network. Linux bridge/subnet configuration does not apply.
+On macOS, the network manager allocates nothing: the instances package gives each networked guest its own vmnet network, a /29 from `network.macos_subnet_cidr`, and the guest's vz-shim creates it. A VZ machine state restores only with the NIC MAC it was saved with, so a fork keeps its source's MAC and is kept apart from it by its own network. Builder VMs stay on VZ's shared NAT (`192.168.64.0/24`, gateway `192.168.64.1`), where they reach the registry. Linux bridge/subnet configuration does not apply.
 
 ---
 

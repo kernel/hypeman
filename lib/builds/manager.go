@@ -920,6 +920,9 @@ func (m *manager) executeBuild(ctx context.Context, id string, req CreateBuildRe
 		Size:           int64(policy.MemoryMB) * 1024 * 1024,
 		Vcpus:          policy.CPUs,
 		NetworkEnabled: networkEnabled,
+		// On macOS the builder reaches the registry at the shared NAT gateway
+		// (see builderRegistryURL), so it stays on the shared NAT.
+		SharedNAT: true,
 		Volumes: []instances.VolumeAttachment{
 			{
 				VolumeID:  sourceVolID,

@@ -280,7 +280,7 @@ func (s *StoredMetadata) usesLinuxNetwork() bool {
 // guest share a MAC and must not share a network.
 func (s *StoredMetadata) usesVmnetNetwork() bool {
 	caps, _ := hypervisor.CapabilitiesForType(s.HypervisorType)
-	return s.NetworkEnabled && (s.MacOS != nil || caps.RequiresPerGuestVmnet)
+	return s.NetworkEnabled && (s.MacOS != nil || (caps.RequiresPerGuestVmnet && !s.SharedNAT))
 }
 
 // applyVmnetNetwork gives a vmnet-networked guest its MAC and, if it has none, an
@@ -338,7 +338,7 @@ func (m *manager) macOSVMConfig(inst *Instance) hypervisor.VMConfig {
 		MacOS: &hypervisor.MacOSPlatform{HardwareModelData: inst.MacOS.HardwareModel, MachineIdentifierData: inst.MacOS.MachineIdentifier, AuxStoragePath: filepath.Join(inst.DataDir, macOSAuxStorageFile)},
 		Disks: macOSDisks(m.paths, &inst.StoredMetadata)}
 	if inst.NetworkEnabled {
-		c.Networks = []hypervisor.NetworkConfig{{MAC: inst.MAC, IP: inst.IP, Netmask: macOSGuestNetmask}}
+		c.Networks = []hypervisor.NetworkConfig{{MAC: inst.MAC, IP: inst.IP, Netmask: macOSGuestNetmask, Vmnet: true}}
 	}
 	return c
 }
