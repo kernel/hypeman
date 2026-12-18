@@ -265,7 +265,7 @@ func (m *manager) createInstance(
 	// 7. Determine network based on NetworkEnabled flag
 	networkName := ""
 	caps, _ := hypervisor.CapabilitiesForType(hvType)
-	if req.NetworkEnabled && imageInfo.MacOS == nil && !caps.RequiresPerGuestVmnet {
+	if req.NetworkEnabled && imageInfo.MacOS == nil && (!caps.RequiresPerGuestVmnet || req.SharedNAT) {
 		networkName = "default"
 	}
 
@@ -383,6 +383,7 @@ func (m *manager) createInstance(
 		Cmd:                      req.Cmd,
 		SkipKernelHeaders:        req.SkipKernelHeaders,
 		SkipGuestAgent:           req.SkipGuestAgent,
+		SharedNAT:                req.SharedNAT,
 		EnableRosetta:            enableRosetta,
 		SnapshotPolicy:           cloneSnapshotPolicy(req.SnapshotPolicy),
 		AutoStandby:              cloneAutoStandbyPolicy(req.AutoStandby),
@@ -988,6 +989,7 @@ func (m *manager) buildHypervisorConfig(ctx context.Context, inst *Instance, ima
 			IP:          netConfig.IP,
 			MAC:         netConfig.MAC,
 			Netmask:     netConfig.Netmask,
+			Vmnet:       inst.usesVmnetNetwork(),
 			DownloadBps: inst.NetworkBandwidthDownload,
 			UploadBps:   inst.NetworkBandwidthUpload,
 		})

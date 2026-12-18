@@ -183,6 +183,10 @@ type StoredMetadata struct {
 	// the image platform differs from the host; not a user-facing field.
 	EnableRosetta bool
 
+	// SharedNAT keeps a networked vz Linux guest on VZ's shared NAT instead of its
+	// own vmnet network. Internal only; set for builder VMs.
+	SharedNAT bool
+
 	// Snapshot policy defaults for this instance.
 	SnapshotPolicy *SnapshotPolicy
 
@@ -301,6 +305,7 @@ type CreateInstanceRequest struct {
 	ExpiresAt                *time.Time                  // Optional absolute expiration time; mutually exclusive with TTL
 	AllowSystemVolumeMounts  bool                        // Internal only: permits attaching reserved system volumes. Never populated from API requests.
 	SystemVolumeMountPaths   []string                    // Internal only: exact system paths reserved volumes may mount at.
+	SharedNAT                bool                        // Internal only: keeps a vz Linux guest on VZ's shared NAT. Never populated from API requests.
 }
 
 // StartInstanceRequest is the domain request for starting a stopped instance
