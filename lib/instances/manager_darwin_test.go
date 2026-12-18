@@ -81,8 +81,7 @@ var vzTestGuestPoolSeq atomic.Uint32
 
 // nextVZTestGuestPool gives each test manager its own /26 from the upper half of the
 // default pool, so parallel tests never ask vmnet for the same subnet, and they stay
-// clear of a hypeman on the same host, which assigns from the bottom. Hosts may allow
-// guest egress only from the default pool.
+// clear of a hypeman on the same host, which assigns from the bottom.
 func nextVZTestGuestPool() netip.Prefix {
 	offset := (vzTestGuestPoolSeq.Add(1) - 1) % 32 * 64
 	return netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 136 + byte(offset/256), byte(offset % 256)}), 26)
