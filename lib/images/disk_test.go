@@ -54,18 +54,36 @@ func exportOwnersImage(t *testing.T) string {
 			writeTarEntry(t, tw, &entry.header, entry.content)
 		}
 	})
-	layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(layerTar)), nil
-	})
+	client := ociClientWithImage(t, "owners", layerTar)
+	rootfsDir := filepath.Join(t.TempDir(), "rootfs")
+	require.NoError(t, client.unpackLayers(context.Background(), "owners", rootfsDir))
+	diskPath := filepath.Join(t.TempDir(), "rootfs.erofs")
+	_, err := exportImageRootfs(context.Background(), rootfsDir, diskPath, FormatErofs)
 	require.NoError(t, err)
-	img, err := mutate.AppendLayers(empty.Image, layer)
-	require.NoError(t, err)
-	diffID, err := layer.DiffID()
-	require.NoError(t, err)
-	img, err = mutate.ConfigFile(img, &gcr.ConfigFile{
+	return diskPath
+}
+
+// ociClientWithImage stores an image made of the given gzipped layer tars,
+// lowest first, in a new OCI cache under tag.
+func ociClientWithImage(t *testing.T, tag string, layerTars ...[]byte) *ociClient {
+	t.Helper()
+	img := empty.Image
+	var diffIDs []gcr.Hash
+	for _, layerTar := range layerTars {
+		layer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(layerTar)), nil
+		})
+		require.NoError(t, err)
+		img, err = mutate.AppendLayers(img, layer)
+		require.NoError(t, err)
+		diffID, err := layer.DiffID()
+		require.NoError(t, err)
+		diffIDs = append(diffIDs, diffID)
+	}
+	img, err := mutate.ConfigFile(img, &gcr.ConfigFile{
 		Architecture: "amd64",
 		OS:           "linux",
-		RootFS:       gcr.RootFS{Type: "layers", DiffIDs: []gcr.Hash{diffID}},
+		RootFS:       gcr.RootFS{Type: "layers", DiffIDs: diffIDs},
 	})
 	require.NoError(t, err)
 
@@ -73,17 +91,11 @@ func exportOwnersImage(t *testing.T) string {
 	layoutPath, err := layout.Write(cacheDir, empty.Index)
 	require.NoError(t, err)
 	require.NoError(t, layoutPath.AppendImage(img, layout.WithAnnotations(map[string]string{
-		"org.opencontainers.image.ref.name": "owners",
+		"org.opencontainers.image.ref.name": tag,
 	})))
 	client, err := newOCIClient(cacheDir)
 	require.NoError(t, err)
-
-	rootfsDir := filepath.Join(t.TempDir(), "rootfs")
-	require.NoError(t, client.unpackLayers(context.Background(), "owners", rootfsDir))
-	diskPath := filepath.Join(t.TempDir(), "rootfs.erofs")
-	_, err = exportImageRootfs(context.Background(), rootfsDir, diskPath, FormatErofs)
-	require.NoError(t, err)
-	return diskPath
+	return client
 }
 
 func dumpErofsInode(t *testing.T, diskPath, path string) []byte {
