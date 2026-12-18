@@ -28,6 +28,8 @@ type guestServer struct {
 	execLifecycle bool
 	// drainGrace bounds how long a cancelled exec may take to finish; zero means defaultDrainGrace.
 	drainGrace time.Duration
+	// standbyHold reads the guest's standby hold file; nil reports no hold.
+	standbyHold *standbyHold
 }
 
 func main() {
@@ -71,7 +73,11 @@ func main() {
 
 	// Create gRPC server
 	grpcServer := grpc.NewServer()
-	pb.RegisterGuestServiceServer(grpcServer, &guestServer{gpuReporter: reporter, execLifecycle: runtime.GOOS == "darwin"})
+	pb.RegisterGuestServiceServer(grpcServer, &guestServer{
+		gpuReporter:   reporter,
+		execLifecycle: runtime.GOOS == "darwin",
+		standbyHold:   newStandbyHold(standbyHoldPath),
+	})
 
 	// Serve gRPC over vsock
 	if err := grpcServer.Serve(l); err != nil {

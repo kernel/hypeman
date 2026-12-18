@@ -30,6 +30,10 @@ service GuestService {
   // GetAgentInfo reports the agent's protocol version and optional capabilities.
   // Agents that predate it answer Unimplemented, which the host treats as protocol 0.
   rpc GetAgentInfo(GetAgentInfoRequest) returns (GetAgentInfoResponse);
+
+  // GetStandbyHold reports whether a program in the guest is holding the VM out
+  // of auto-standby through the append-only hold file.
+  rpc GetStandbyHold(GetStandbyHoldRequest) returns (GetStandbyHoldResponse);
 }
 
 // ExecRequest represents messages from client to server
@@ -211,4 +215,16 @@ message GetAgentInfoResponse {
   // Build version, for diagnostics only
   string version = 2;
   repeated AgentCapability capabilities = 3;
+}
+
+// GetStandbyHoldRequest asks whether the guest holds the VM out of auto-standby
+message GetStandbyHoldRequest {}
+
+// GetStandbyHoldResponse reports the guest's standby hold
+message GetStandbyHoldResponse {
+  // True while holds are outstanding: each "+" in the hold file adds one, and
+  // each "-" removes one if any remain
+  bool holding = 1;
+  // The number of outstanding holds, for diagnostics
+  int64 count = 2;
 }
