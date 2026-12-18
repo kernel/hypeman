@@ -35,7 +35,7 @@ func TestBuilderRegistryURLUsesDarwinEffectiveGateway(t *testing.T) {
 	for registryURL, want := range map[string]bool{
 		"192.168.64.1:4973":            true,
 		"http://192.168.64.1:4973":     true,
-		"10.102.0.1:4973":              false,
+		"10.0.0.1:4973":                false,
 		"registry.example.com:443":     false,
 		"https://registry.example.com": false,
 	} {
