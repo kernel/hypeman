@@ -54,6 +54,11 @@ func main() {
 		dropToShell()
 	}
 
+	// Loopback is needed even without a network, e.g. for services on localhost.
+	if err := runIP("link", "set", "lo", "up"); err != nil {
+		log.Error("hypeman-init:network", "failed to bring up loopback", err)
+	}
+
 	runNetworkSetup := func() {
 		if !cfg.NetworkEnabled {
 			return

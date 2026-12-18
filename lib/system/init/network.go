@@ -11,11 +11,6 @@ import (
 // configureNetwork sets up networking in the guest VM.
 // This is done from the initrd before the root switch so it works for both exec and systemd modes.
 func configureNetwork(log *Logger, cfg *vmconfig.Config) error {
-	// Bring up loopback interface
-	if err := runIP("link", "set", "lo", "up"); err != nil {
-		return fmt.Errorf("bring up lo: %w", err)
-	}
-
 	// Add IP address to eth0
 	addr := fmt.Sprintf("%s/%d", cfg.GuestIP, cfg.GuestCIDR)
 	if err := runIP("addr", "add", addr, "dev", "eth0"); err != nil {
