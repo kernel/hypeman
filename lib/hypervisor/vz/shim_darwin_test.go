@@ -16,13 +16,14 @@ import (
 	"testing"
 
 	"github.com/kernel/hypeman/lib/hypervisor/vz/shimconfig"
+	"github.com/kernel/hypeman/lib/paths"
 	"github.com/stretchr/testify/require"
 )
 
 // runShim runs the embedded shim with args and returns its stderr and exit code.
 func runShim(t *testing.T, args ...string) (string, int) {
 	t.Helper()
-	bin, err := extractShim()
+	bin, err := extractShim(paths.New(t.TempDir()))
 	require.NoError(t, err)
 	var stderr bytes.Buffer
 	cmd := exec.Command(bin, args...)
@@ -42,6 +43,20 @@ func runShimConfig(t *testing.T, config shimconfig.ShimConfig) (string, int) {
 	data, err := json.Marshal(config)
 	require.NoError(t, err)
 	return runShim(t, "-config", string(data))
+}
+
+func TestExtractShimRecreatesDeletedBinary(t *testing.T) {
+	p := paths.New(t.TempDir())
+	first, err := extractShim(p)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(first))
+
+	second, err := extractShim(p)
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+	entitlements, err := exec.Command("codesign", "--display", "--entitlements", "-", second).CombinedOutput()
+	require.NoError(t, err, string(entitlements))
+	require.Contains(t, string(entitlements), "com.apple.security.virtualization", "the embedded shim must be signed at build time")
 }
 
 func TestShimRejectsMissingOrInvalidConfig(t *testing.T) {

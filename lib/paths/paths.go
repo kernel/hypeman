@@ -110,6 +110,12 @@ func (p *Paths) SystemBinary(version, arch string) string {
 	return filepath.Join(p.dataDir, "system", "binaries", version, arch, "cloud-hypervisor")
 }
 
+// SystemVZShim returns the path to an extracted Virtualization.framework shim,
+// keyed by the digest of the embedded binary.
+func (p *Paths) SystemVZShim(digest, arch string) string {
+	return filepath.Join(p.dataDir, "system", "binaries", "vz-shim", digest, arch, "vz-shim")
+}
+
 // FirecrackerBinary returns the path to a firecracker VMM binary.
 func (p *Paths) FirecrackerBinary(version, arch string) string {
 	return filepath.Join(p.dataDir, "system", "binaries", "firecracker", version, arch, "firecracker")
