@@ -661,8 +661,8 @@ func cloneStoredMetadataWithoutPendingStandbyCompression(src StoredMetadata) Sto
 // clearForkNetworkIdentity clears a fork's inherited network identity. A stopped fork
 // gets a new one on start, and a standby fork's restore allocates one. A vz machine
 // state restores only with the NIC MAC it was saved with, so a vmnet standby fork
-// keeps the MAC and gets its own vmnet network instead, even if its source was on
-// the shared NAT, where the two would share a MAC.
+// keeps the MAC and gets its own vmnet network instead. A builder's fork gets one too;
+// a fork of a guest with an egress policy stays on the shared NAT like its source.
 func clearForkNetworkIdentity(fork *StoredMetadata, fromStandby bool) {
 	fork.SharedNAT = false
 	if !fork.NetworkEnabled {

@@ -265,7 +265,7 @@ func (m *manager) createInstance(
 	// 7. Determine network based on NetworkEnabled flag
 	networkName := ""
 	caps, _ := hypervisor.CapabilitiesForType(hvType)
-	if req.NetworkEnabled && imageInfo.MacOS == nil && (!caps.RequiresPerGuestVmnet || req.SharedNAT) {
+	if req.NetworkEnabled && imageInfo.MacOS == nil && (!caps.RequiresPerGuestVmnet || onSharedNAT(req.SharedNAT, req.NetworkEgress)) {
 		networkName = "default"
 	}
 
