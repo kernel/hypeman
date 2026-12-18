@@ -2,7 +2,8 @@
 
 This spike supports **offline local image import and the normal instance API's
 create/list/get/start/stop/delete path**. It is not production macOS support.
-Linux guests retain the existing defaults and boot path.
+Linux guests retain the existing defaults and boot path. Networked Linux guests on VZ
+get their own vmnet network the same way macOS guests do (see below).
 
 ## Import
 
