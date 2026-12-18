@@ -135,6 +135,10 @@ func (m *manager) restoreInstance(
 			m.unregisterEgressProxyInstance(ctx, id)
 			proxyRegistered = false
 		}
+		if stored.usesVmnetNetwork() {
+			m.forgetMacOSAddress(id)
+			return
+		}
 		if allocatedNet != nil {
 			if err := m.networkManager.ReleaseAllocation(ctx, allocatedNet); err != nil {
 				log.WarnContext(ctx, "failed to release allocated network", "instance_id", id, "error", err)
@@ -147,8 +151,35 @@ func (m *manager) restoreInstance(
 		}
 	}
 
-	// 4. Recreate or allocate network if network enabled. A macOS guest keeps the MAC
-	// in its saved configuration, and vmnet supplies the address, so no TAP is allocated.
+	// 4. Recreate or allocate network if network enabled. A vmnet guest keeps the MAC
+	// in its saved configuration and its own vmnet network, so no TAP is allocated. A
+	// Linux vz fork has no address yet, and a Linux vz guest saved on the shared NAT
+	// has one outside the pool: either gets a pool address, its snapshot config is
+	// pointed at the new network, and its guest is reconfigured after resume.
+	if stored.usesVmnetNetwork() && stored.MacOS == nil && (stored.IP == "" || m.hasLegacyVmnetAddress(stored)) {
+		netConfig, err := m.applyVmnetNetwork(stored)
+		if err != nil {
+			return nil, fmt.Errorf("assign vmnet guest network: %w", err)
+		}
+		if _, err := starter.PrepareFork(ctx, hypervisor.ForkPrepareRequest{
+			SnapshotConfigPath: m.paths.InstanceSnapshotConfig(id),
+			VsockCID:           stored.VsockCID,
+			VsockSocket:        stored.VsockSocket,
+			Network:            &hypervisor.ForkNetworkConfig{IP: netConfig.IP, MAC: netConfig.MAC, Netmask: netConfig.Netmask},
+		}); err != nil {
+			releaseNetwork()
+			return nil, fmt.Errorf("rewrite snapshot config: %w", err)
+		}
+		allocatedNet = &network.Allocation{
+			InstanceID:   id,
+			InstanceName: stored.Name,
+			IP:           netConfig.IP,
+			MAC:          netConfig.MAC,
+			Gateway:      netConfig.Gateway,
+			Netmask:      netConfig.Netmask,
+			DNS:          netConfig.DNS,
+		}
+	}
 	if stored.usesLinuxNetwork() {
 		networkCtx, networkSpanEnd := m.startLifecycleStep(ctx, "restore_network",
 			attribute.String("instance_id", id),
@@ -530,12 +561,44 @@ func reconfigureGuestNetwork(ctx context.Context, stored *StoredMetadata, alloc 
 		WaitForAgent:  120 * time.Second,
 	})
 	if err != nil {
-		if status.Code(err) == codes.Unimplemented {
-			return reconfigureGuestNetworkWithExec(ctx, dialer, alloc)
+		if status.Code(err) != codes.Unimplemented {
+			return fmt.Errorf("reconfigure guest network: %w", err)
 		}
-		return fmt.Errorf("reconfigure guest network: %w", err)
+		if err := reconfigureGuestNetworkWithExec(ctx, dialer, alloc); err != nil {
+			return err
+		}
 	}
 
+	// A vmnet guest moves to a network whose DNS is its own host address; TAP guests
+	// keep the source's DNS.
+	if stored.usesVmnetNetwork() && alloc.DNS != "" {
+		return writeGuestResolver(ctx, dialer, alloc.DNS)
+	}
+	return nil
+}
+
+// writeGuestResolver points the guest's /etc/resolv.conf at dns, as init does at boot.
+// It copies the file through the guest agent, so the guest needs no shell.
+func writeGuestResolver(ctx context.Context, dialer hypervisor.VsockDialer, dns string) error {
+	ip := net.ParseIP(dns)
+	if ip == nil {
+		return fmt.Errorf("invalid network allocation DNS %q", dns)
+	}
+	f, err := os.CreateTemp("", "hypeman-resolv-*.conf")
+	if err != nil {
+		return fmt.Errorf("create resolv.conf: %w", err)
+	}
+	defer os.Remove(f.Name())
+	_, err = fmt.Fprintf(f, "nameserver %s\n", ip)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("write resolv.conf: %w", err)
+	}
+	if err := guest.CopyToInstance(ctx, dialer, guest.CopyToInstanceOptions{SrcPath: f.Name(), DstPath: "/etc/resolv.conf", Mode: 0o644}); err != nil {
+		return fmt.Errorf("copy resolv.conf to guest: %w", err)
+	}
 	return nil
 }
 

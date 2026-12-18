@@ -67,7 +67,7 @@ func TestVZRunningSnapshotRoundTrip(t *testing.T) {
 		Size:           2 * 1024 * 1024 * 1024,
 		OverlaySize:    10 * 1024 * 1024 * 1024,
 		Vcpus:          1,
-		NetworkEnabled: false,
+		NetworkEnabled: true,
 		Hypervisor:     hypervisor.TypeVZ,
 		Cmd:            []string{"sleep", "infinity"},
 	})
@@ -146,4 +146,6 @@ func TestVZRunningSnapshotRoundTrip(t *testing.T) {
 	require.NoError(t, err, "exec should succeed on the restored fork")
 	require.Equal(t, 0, code)
 	assert.Equal(t, marker, strings.TrimSpace(forkOut), "restored fork must carry the source's guest state from the running-source snapshot")
+	assert.Equal(t, srcInst.MAC, forkInst.MAC, "a vz machine state restores only with its saved NIC MAC")
+	requireVZGatewayReachable(t, ctx, forkInst)
 }
