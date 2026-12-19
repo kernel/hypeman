@@ -688,6 +688,9 @@ func (m *manager) runBuild(ctx context.Context, id string, req CreateBuildReques
 		if !errors.Is(err, errBuildCompleted) {
 			msg := fmt.Sprintf("set build status to building: %v", err)
 			m.updateBuildComplete(id, StatusFailed, nil, &msg, nil, nil)
+			if m.metrics != nil {
+				m.metrics.RecordBuild(ctx, "failed", time.Since(start))
+			}
 		}
 		return
 	}
@@ -1672,11 +1675,7 @@ func (m *manager) interruptedBuilder(ctx context.Context, id string) (*string, e
 func deleteForRecovery(remove func(context.Context, string) error, id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryCleanupTimeout)
 	defer cancel()
-	err := remove(ctx, id)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return err
+	return remove(ctx, id)
 }
 
 func (m *manager) prepareRecovery(meta *buildMetadata) error {

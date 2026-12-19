@@ -40,6 +40,19 @@ func TestQueuedBuildHasNoRegistryToken(t *testing.T) {
 }
 
 func TestRecoveryCleansUpBeforeQueueing(t *testing.T) {
+	testRecoveryCleanup(t, 0, nil)
+}
+
+func TestRecoveryFinishesCleanupAfterLateDelete(t *testing.T) {
+	for _, result := range []error{nil, instances.ErrNotFound} {
+		synctest.Test(t, func(t *testing.T) {
+			testRecoveryCleanup(t, recoveryCleanupTimeout+time.Second, result)
+		})
+	}
+}
+
+func testRecoveryCleanup(t *testing.T, delay time.Duration, result error) {
+	t.Helper()
 	m, vm, vols, dir := setupTestManager(t)
 	defer os.RemoveAll(dir)
 	m.queue = NewBuildQueue(1)
@@ -56,7 +69,8 @@ func TestRecoveryCleansUpBeforeQueueing(t *testing.T) {
 	vm.deleteFunc = func(_ context.Context, id string) error {
 		require.Equal(t, old, id)
 		require.Len(t, vols.volumes, 2)
-		return nil
+		time.Sleep(delay)
+		return result
 	}
 	m.RecoverPendingBuilds()
 	require.Equal(t, 1, vm.deleteCallCount)

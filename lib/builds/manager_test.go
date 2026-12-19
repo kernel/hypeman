@@ -21,6 +21,8 @@ import (
 	"github.com/kernel/hypeman/lib/volumes"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // mockInstanceManager implements instances.Manager for testing
@@ -707,6 +709,13 @@ func TestRunBuildInitialStatusWriteFails(t *testing.T) {
 	defer os.RemoveAll(dir)
 	prepareBuildOnDisk(t, m, "job", CreateBuildRequest{})
 
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	defer provider.Shutdown(t.Context())
+	metrics, err := NewMetrics(provider.Meter("test"))
+	require.NoError(t, err)
+	m.metrics = metrics
+
 	// Block the first atomic write, then clear the obstruction when the error
 	// is logged so the completion write can succeed.
 	tmp := m.paths.BuildMetadata("job") + ".tmp"
@@ -726,6 +735,23 @@ func TestRunBuildInitialStatusWriteFails(t *testing.T) {
 	require.NotNil(t, b.CompletedAt)
 	require.NotNil(t, b.Error)
 	require.Contains(t, *b.Error, "write temp metadata")
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &rm))
+	require.Len(t, rm.ScopeMetrics, 1)
+	for _, metric := range rm.ScopeMetrics[0].Metrics {
+		if metric.Name != "hypeman_builds_total" {
+			continue
+		}
+		points := metric.Data.(metricdata.Sum[int64]).DataPoints
+		require.Len(t, points, 1)
+		status, ok := points[0].Attributes.Value("status")
+		require.True(t, ok)
+		require.Equal(t, "failed", status.AsString())
+		require.Equal(t, int64(1), points[0].Value)
+		return
+	}
+	t.Fatal("missing build counter")
 }
 
 func TestCancelBuild_QueuedBuild(t *testing.T) {
