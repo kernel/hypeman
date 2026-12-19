@@ -21,6 +21,7 @@ import (
 	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/providers"
 	"github.com/kernel/hypeman/lib/registry"
+	"github.com/kernel/hypeman/lib/registrytoken"
 	"github.com/kernel/hypeman/lib/resources"
 	"github.com/kernel/hypeman/lib/system"
 	"github.com/kernel/hypeman/lib/vm_metrics"
@@ -49,6 +50,7 @@ type application struct {
 	VGPUSentinelController *instances.VGPUSentinelController
 	VMMetricsManager       *vm_metrics.Manager
 	Registry               *registry.Registry
+	RegistryGrants         *registrytoken.GrantStore
 	ApiService             *api.ApiService
 }
 
@@ -66,6 +68,7 @@ func initializeApp(cfg *config.Config) (*application, func(), error) {
 		providers.ProvideVolumeManager,
 		providers.ProvideBuilderManager,
 		providers.ProvideIngressManager,
+		registrytoken.NewGrantStore,
 		providers.ProvideBuildManager,
 		providers.ProvidePushManager,
 		providers.ProvideResourceManager,

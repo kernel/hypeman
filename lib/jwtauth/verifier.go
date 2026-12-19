@@ -12,6 +12,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/kernel/hypeman/lib/accesstoken"
+	"github.com/kernel/hypeman/lib/registrytoken"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
@@ -19,10 +20,12 @@ import (
 // Verifier accepts the signing key and additional verification-only keys.
 // It is immutable and safe for concurrent use.
 type Verifier struct {
-	keys         [][]byte
-	validations  metric.Int64Counter
-	accessTokens *accesstoken.Verifier
-	callers      *Callers
+	keys          [][]byte
+	validations   metric.Int64Counter
+	accessTokens  *accesstoken.Verifier
+	callers       *Callers
+	grants        *registrytoken.GrantStore
+	grantRequests metric.Int64Counter
 }
 
 // WithAccessTokens returns a Verifier that also accepts the access tokens
@@ -69,12 +72,35 @@ func NewVerifier(signingSecret string, verificationSecrets []string, meter metri
 	if err != nil {
 		return nil, err
 	}
-	return &Verifier{keys: keys, validations: validations}, nil
+	grantRequests, err := meter.Int64Counter("hypeman_registry_grant_requests_total",
+		metric.WithDescription("Registry and token endpoint requests authenticated with a local build grant"))
+	if err != nil {
+		return nil, err
+	}
+	return &Verifier{keys: keys, validations: validations, grantRequests: grantRequests}, nil
+}
+
+// WithRegistryGrants enables grant lookup for registry handlers only.
+func (v *Verifier) WithRegistryGrants(grants *registrytoken.GrantStore) *Verifier {
+	out := *v
+	out.grants = grants
+	return &out
+}
+
+func (v *Verifier) RegistryGrant(token string) (registrytoken.Grant, bool) {
+	return v.grants.Lookup(token)
+}
+
+func (v *Verifier) RecordRegistryGrant(ctx context.Context) {
+	v.grantRequests.Add(ctx, 1)
 }
 
 // ParseWithClaims preserves JWT claim validation and only tries another key on
 // a signature mismatch. Callers still enforce revocation and authorization.
 func (v *Verifier) ParseWithClaims(ctx context.Context, tokenString string, claims jwt.Claims) (*jwt.Token, error) {
+	if registrytoken.IsGrant(tokenString) {
+		return nil, errors.New("not a JWT")
+	}
 	// A token that declares itself an access token is never checked against
 	// the HMAC keys, and no other token is checked against an authorization
 	// server's keys.

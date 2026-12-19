@@ -513,11 +513,8 @@ func run() error {
 		mw.ResolveResource(app.ApiService.NewResolvers(), api.ResolverErrorResponder),
 	).Get("/instances/{id}/cp", app.ApiService.CpHandler)
 
-	// Create builder VM resolver for secure token authentication
-	// This validates that token requests from builder VMs are for their authorized repos only
-	// Create token handler for Docker Registry Token Authentication
-	// All clients must provide explicit credentials (Basic or Bearer auth with JWT)
-	tokenHandler := registry.NewTokenHandler(jwtVerifier, revokedTokens)
+	registryVerifier := jwtVerifier.WithRegistryGrants(app.RegistryGrants)
+	tokenHandler := registry.NewTokenHandler(registryVerifier, revokedTokens)
 
 	// OCI Distribution registry endpoints for image push (outside OpenAPI spec)
 	r.Route("/v2", func(r chi.Router) {
@@ -529,7 +526,7 @@ func run() error {
 		}
 		r.Use(mw.InjectLogger(logger))
 		r.Use(mw.AccessLogger(accessLogger))
-		r.Use(mw.JwtAuth(jwtVerifier, revokedTokens))
+		r.Use(mw.JwtAuth(registryVerifier, revokedTokens))
 
 		// Token endpoint for Docker Registry Token Authentication
 		// This is called by clients (like BuildKit) after receiving a 401 with WWW-Authenticate

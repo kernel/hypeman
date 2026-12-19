@@ -201,7 +201,7 @@ func TestImageAvailabilityAfterBuildComplete(t *testing.T) {
 
 // Concurrent access test to verify thread safety of status updates
 func TestConcurrentStatusUpdates(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer removeAll(tempDir)
 
 	ctx := context.Background()

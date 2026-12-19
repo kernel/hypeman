@@ -22,6 +22,7 @@ import (
 	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/providers"
 	"github.com/kernel/hypeman/lib/registry"
+	"github.com/kernel/hypeman/lib/registrytoken"
 	"github.com/kernel/hypeman/lib/resources"
 	"github.com/kernel/hypeman/lib/system"
 	"github.com/kernel/hypeman/lib/vm_metrics"
@@ -63,7 +64,8 @@ func initializeApp(cfg *config.Config) (*application, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	buildsManager, err := providers.ProvideBuildManager(paths, cfg, instancesManager, volumesManager, buildersManager, manager, networkManager, logger)
+	grantStore := registrytoken.NewGrantStore()
+	buildsManager, err := providers.ProvideBuildManager(paths, cfg, instancesManager, volumesManager, buildersManager, manager, networkManager, grantStore, logger)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -115,6 +117,7 @@ func initializeApp(cfg *config.Config) (*application, func(), error) {
 		VGPUSentinelController: vgpuSentinelController,
 		VMMetricsManager:       vm_metricsManager,
 		Registry:               registry,
+		RegistryGrants:         grantStore,
 		ApiService:             apiService,
 	}
 	return mainApplication, func() {
@@ -145,5 +148,6 @@ type application struct {
 	VGPUSentinelController *instances.VGPUSentinelController
 	VMMetricsManager       *vm_metrics.Manager
 	Registry               *registry.Registry
+	RegistryGrants         *registrytoken.GrantStore
 	ApiService             *api.ApiService
 }

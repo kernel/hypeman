@@ -158,7 +158,7 @@ sequenceDiagram
     Registry-->>Client: 401 WWW-Authenticate: Bearer realm="/v2/token"
     
     Client->>Token: GET /v2/token?scope=repository:builds/xxx:push (Basic auth)
-    Token->>Token: Validate JWT, check scope
+    Token->>Token: Validate credential
     Token-->>Client: {"token": "bearer-token"}
     
     Client->>Registry: GET /v2/builds/xxx/manifests/latest (Bearer token)
@@ -167,19 +167,21 @@ sequenceDiagram
 
 ### Authentication Methods
 
-1. **Bearer Token**: Pass JWT directly in `Authorization: Bearer <token>` header
-2. **Basic Auth**: Pass JWT as username or password in `Authorization: Basic base64(jwt:)` or `base64(:jwt)` header (BuildKit uses identitytoken format)
+1. **Bearer Token**: Pass the credential directly in `Authorization: Bearer <token>` header
+2. **Basic Auth**: Pass the credential as username or password in `Authorization: Basic base64(token:)` or `base64(:token)` header (BuildKit uses identitytoken format)
 
 ### Token Endpoint (`/v2/token`)
 
 The token endpoint handles the OAuth2-style token exchange:
 
-- **With credentials**: Validates the JWT and returns a bearer token if the requested scope is allowed
+- **With credentials**: Returns the validated credential as a bearer token. The requested scope is advisory: registry routes enforce it. A read outside the allowed repositories returns 502 so BuildKit can fall back to the upstream registry.
 - **Without credentials**: Returns 401 with `WWW-Authenticate: Basic` challenge
 
 ### Registry Tokens
 
-Builder VMs receive scoped JWT tokens with:
+Builders and the base-image mirror use opaque grants valid only in the issuing server process. The server counts authenticated requests (including `/v2/token`) in `hypeman_registry_grant_requests_total`, separately from JWT validations. Grants cannot authenticate API requests.
+
+External publishers can still present scoped JWTs with:
 
 ```json
 {
@@ -205,7 +207,7 @@ Or with per-repo permissions:
 
 ## Limitations
 
-- **BuildKit credential format**: BuildKit sends the `identitytoken` from `config.json` as the password in Basic auth (empty username). The token endpoint handles both formats: JWT as username (`jwt:`) and JWT as password (`:jwt`).
+- **BuildKit credential format**: BuildKit sends the `identitytoken` from `config.json` as the password in Basic auth (empty username). The token endpoint handles both formats: token as username (`token:`) and token as password (`:token`).
 
 ## Design Decisions
 

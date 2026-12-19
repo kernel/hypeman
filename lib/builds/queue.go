@@ -1,6 +1,9 @@
 package builds
 
-import "sync"
+import (
+	"maps"
+	"sync"
+)
 
 // QueuedBuild represents a build waiting to be executed
 type QueuedBuild struct {
@@ -238,6 +241,17 @@ func (q *BuildQueue) Cancel(buildID string, persist func() error) (bool, error) 
 	}
 
 	return false, nil
+}
+
+// buildIDs snapshots the jobs already owned by this process before recovery scans disk.
+func (q *BuildQueue) buildIDs() map[string]bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	ids := maps.Clone(q.active)
+	for _, build := range q.pending {
+		ids[build.BuildID] = true
+	}
+	return ids
 }
 
 // IsActive returns true if the build is actively running

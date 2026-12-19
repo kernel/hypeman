@@ -9,6 +9,8 @@ import (
 	"github.com/kernel/hypeman/lib/images"
 )
 
+type mirrorImageFunc func(context.Context, string, images.MirrorRequest, *authn.AuthConfig) (*images.MirrorResult, error)
+
 // mirrorBaseImagesForBuild extracts base image references from the build's
 // Dockerfile and mirrors each one to the local registry. BuildKit is configured
 // with our registry as a mirror for docker.io, so pre-cached images will be
@@ -40,12 +42,7 @@ func (m *manager) mirrorBaseImagesForBuild(ctx context.Context, id string, req C
 
 	m.logger.Info("mirroring base images to local registry", "id", id, "images", refs)
 
-	// Generate a scoped registry token that grants push access to the base
-	// image repos. The local registry requires JWT auth for all operations;
-	// go-containerregistry uses this via the Docker token auth flow (Basic
-	// auth username = JWT → /v2/token validates and returns bearer token).
-	// Build repo permissions. The Docker token scope uses the repo name without
-	// the tag (e.g. "onkernel/nodejs22-base", not "onkernel/nodejs22-base:0.1.1").
+	// Registry permissions use repository names without tags or digests.
 	seen := make(map[string]bool)
 	var repoPerms []RepoPermission
 	for _, ref := range refs {
@@ -61,19 +58,16 @@ func (m *manager) mirrorBaseImagesForBuild(ctx context.Context, id string, req C
 			repoPerms = append(repoPerms, RepoPermission{Repo: repo, Scope: "push"})
 		}
 	}
-	registryToken, err := m.tokenGenerator.GenerateToken(id, repoPerms, 10*time.Minute)
+	registryToken, err := m.issueGrant(id, repoPerms, 10*time.Minute)
 	if err != nil {
-		m.logger.Warn("failed to generate registry token for mirroring",
-			"id", id, "error", err)
-		return nil
+		return err
 	}
-	// go-containerregistry's basicTransport only sends Basic auth when BOTH
-	// Username and Password are non-empty. The password value doesn't matter —
-	// our token handler extracts the JWT from the username field only.
+	defer m.config.RegistryGrants.RevokeBuild(id)
+	// go-containerregistry sends Basic auth only if both fields are nonempty.
 	authConfig := &authn.AuthConfig{Username: registryToken, Password: "x"}
 
 	for _, ref := range refs {
-		result, err := images.MirrorBaseImage(ctx, m.config.RegistryURL, images.MirrorRequest{
+		result, err := m.mirrorImage(ctx, m.config.RegistryURL, images.MirrorRequest{
 			SourceImage: ref,
 		}, authConfig)
 		if err != nil {

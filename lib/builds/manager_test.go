@@ -2,7 +2,6 @@ package builds
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -195,6 +194,7 @@ func (m *mockInstanceManager) SubscribeLifecycleEvents(consumer instances.Lifecy
 
 // mockVolumeManager implements volumes.Manager for testing
 type mockVolumeManager struct {
+	paths                 *paths.Paths
 	volumes               map[string]*volumes.Volume
 	createFunc            func(ctx context.Context, req volumes.CreateVolumeRequest) (*volumes.Volume, error)
 	createFromArchiveFunc func(ctx context.Context, req volumes.CreateVolumeFromArchiveRequest, archive io.Reader) (*volumes.Volume, error)
@@ -203,8 +203,9 @@ type mockVolumeManager struct {
 	deleteCallCount       int
 }
 
-func newMockVolumeManager() *mockVolumeManager {
+func newMockVolumeManager(p *paths.Paths) *mockVolumeManager {
 	return &mockVolumeManager{
+		paths:   p,
 		volumes: make(map[string]*volumes.Volume),
 	}
 }
@@ -225,6 +226,9 @@ func (m *mockVolumeManager) CreateVolume(ctx context.Context, req volumes.Create
 	id := "vol-" + req.Name
 	if req.Id != nil {
 		id = *req.Id
+	}
+	if err := os.MkdirAll(m.paths.VolumeDir(id), 0755); err != nil {
+		return nil, err
 	}
 	vol := &volumes.Volume{
 		Id:   id,
@@ -453,6 +457,15 @@ func setupTestManager(t *testing.T) (*manager, *mockInstanceManager, *mockVolume
 	return mgr, instanceMgr, volumeMgr, tempDir
 }
 
+// Hold metadata-only tests in the queue so they never pull external images.
+func setupQueuedTestManager(t *testing.T) (*manager, string) {
+	t.Helper()
+	mgr, _, _, dir := setupTestManager(t)
+	mgr.queue = NewBuildQueue(1)
+	mgr.queue.active["occupied"] = true
+	return mgr, dir
+}
+
 // setupTestManagerWithImageMgr returns the image manager for tests that need it
 func setupTestManagerWithImageMgr(t *testing.T) (*manager, *mockInstanceManager, *mockVolumeManager, *mockImageManager, string) {
 	t.Helper()
@@ -469,7 +482,7 @@ func setupTestManagerWithImageMgr(t *testing.T) (*manager, *mockInstanceManager,
 
 	// Create mocks
 	instanceMgr := newMockInstanceManager()
-	volumeMgr := newMockVolumeManager()
+	volumeMgr := newMockVolumeManager(p)
 	imageMgr := newMockImageManager()
 	secretProvider := &mockSecretProvider{}
 
@@ -479,7 +492,6 @@ func setupTestManagerWithImageMgr(t *testing.T) (*manager, *mockInstanceManager,
 		BuilderImage:        "test/builder:latest",
 		RegistryURL:         "localhost:5000",
 		DefaultTimeout:      300,
-		RegistrySecret:      "test-secret-key",
 	}
 
 	// Create a discard logger for tests
@@ -491,20 +503,9 @@ func setupTestManagerWithImageMgr(t *testing.T) (*manager, *mockInstanceManager,
 	builderMgr, err := builders.NewManager(p, builders.Config{}, volumeMgr, instanceMgr, logger, nil)
 	require.NoError(t, err)
 
-	// Create manager (without calling NewManager to avoid RecoverPendingBuilds)
-	mgr := &manager{
-		config:            config,
-		paths:             p,
-		queue:             NewBuildQueue(config.MaxConcurrentBuilds),
-		instanceManager:   instanceMgr,
-		volumeManager:     volumeMgr,
-		builderManager:    builderMgr,
-		imageManager:      imageMgr,
-		secretProvider:    secretProvider,
-		tokenGenerator:    NewRegistryTokenGenerator(config.RegistrySecret),
-		logger:            logger,
-		statusSubscribers: make(map[string][]chan BuildEvent),
-	}
+	buildMgr, err := NewManager(p, config, instanceMgr, volumeMgr, builderMgr, imageMgr, secretProvider, logger, nil)
+	require.NoError(t, err)
+	mgr := buildMgr.(*manager)
 	mgr.builderReady.Store(true)
 
 	return mgr, instanceMgr, volumeMgr, imageMgr, tempDir
@@ -567,7 +568,7 @@ func TestEnsureBuilderImageOnlyMarksReadyAfterSuccess(t *testing.T) {
 }
 
 func TestCreateBuild_Success(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer os.RemoveAll(tempDir)
 
 	ctx := context.Background()
@@ -609,7 +610,7 @@ func TestCreateBuild_Success(t *testing.T) {
 }
 
 func TestCreateBuild_WithBuildPolicy(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer os.RemoveAll(tempDir)
 
 	ctx := context.Background()
@@ -629,7 +630,7 @@ func TestCreateBuild_WithBuildPolicy(t *testing.T) {
 }
 
 func TestGetBuild_Found(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer os.RemoveAll(tempDir)
 
 	ctx := context.Background()
@@ -674,7 +675,7 @@ func TestListBuilds_Empty(t *testing.T) {
 }
 
 func TestListBuilds_WithBuilds(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer os.RemoveAll(tempDir)
 
 	ctx := context.Background()
@@ -756,14 +757,12 @@ func TestCancelBuild_AlreadyCompleted(t *testing.T) {
 	// Create manager
 	config := Config{
 		MaxConcurrentBuilds: 2,
-		RegistrySecret:      "test-secret",
 	}
 	mgr := &manager{
-		config:         config,
-		paths:          p,
-		queue:          NewBuildQueue(config.MaxConcurrentBuilds),
-		tokenGenerator: NewRegistryTokenGenerator(config.RegistrySecret),
-		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		config: config,
+		paths:  p,
+		queue:  NewBuildQueue(config.MaxConcurrentBuilds),
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 
 	// Try to cancel - should fail because it's already completed
@@ -812,7 +811,7 @@ func TestGCFinishedBuilds(t *testing.T) {
 }
 
 func TestGetBuildLogs_Empty(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer os.RemoveAll(tempDir)
 
 	ctx := context.Background()
@@ -832,7 +831,7 @@ func TestGetBuildLogs_Empty(t *testing.T) {
 }
 
 func TestGetBuildLogs_WithLogs(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer os.RemoveAll(tempDir)
 
 	ctx := context.Background()
@@ -958,33 +957,6 @@ func TestUpdateStatus_WithError(t *testing.T) {
 	assert.Contains(t, *readMeta.Error, "out of memory")
 }
 
-func TestRegistryTokenGeneration(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
-	defer os.RemoveAll(tempDir)
-
-	ctx := context.Background()
-
-	// Create a build with cache scope
-	req := CreateBuildRequest{
-		CacheScope: "my-cache",
-		Dockerfile: "FROM alpine",
-	}
-	build, err := mgr.CreateBuild(ctx, req, []byte("source"))
-	require.NoError(t, err)
-
-	// Read the build config and verify token was generated
-	configPath := filepath.Join(tempDir, "builds", build.ID, "config.json")
-	data, err := os.ReadFile(configPath)
-	require.NoError(t, err)
-
-	var config BuildConfig
-	err = json.Unmarshal(data, &config)
-	require.NoError(t, err)
-
-	assert.NotEmpty(t, config.RegistryToken)
-	assert.Equal(t, "localhost:5000", config.RegistryURL)
-}
-
 func TestStart(t *testing.T) {
 	mgr, _, _, tempDir := setupTestManager(t)
 	defer os.RemoveAll(tempDir)
@@ -998,7 +970,7 @@ func TestStart(t *testing.T) {
 }
 
 func TestCreateBuild_MultipleConcurrent(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer os.RemoveAll(tempDir)
 
 	ctx := context.Background()
@@ -1053,7 +1025,7 @@ func TestStreamBuildEvents_NotFound(t *testing.T) {
 }
 
 func TestStreamBuildEvents_ExistingLogs(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer os.RemoveAll(tempDir)
 
 	ctx := context.Background()
@@ -1091,7 +1063,7 @@ func TestStreamBuildEvents_ExistingLogs(t *testing.T) {
 }
 
 func TestStreamBuildEvents_NoLogs(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer os.RemoveAll(tempDir)
 
 	ctx := context.Background()
@@ -1115,7 +1087,7 @@ func TestStreamBuildEvents_NoLogs(t *testing.T) {
 }
 
 func TestStreamBuildEvents_WithStatusUpdate(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer os.RemoveAll(tempDir)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1177,7 +1149,7 @@ eventLoop:
 }
 
 func TestStreamBuildEvents_ContextCancellation(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer os.RemoveAll(tempDir)
 
 	ctx, cancel := context.WithCancel(context.Background())

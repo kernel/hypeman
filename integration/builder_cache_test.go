@@ -113,7 +113,6 @@ func TestBuilderPersistentCacheReuse(t *testing.T) {
 			DockerSocket:        builderIntegrationDockerSocket(t),
 			RegistryURL:         registryURL,
 			RegistryCACert:      registryCA,
-			RegistrySecret:      "builder-cache-integration-test",
 			DefaultTimeout:      600,
 		},
 		instanceManager,

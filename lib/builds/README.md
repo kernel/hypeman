@@ -28,7 +28,7 @@ The build system provides source-to-image builds inside ephemeral Cloud Hypervis
 │  │                                              │               ││
 │  │                                              ▼               ││
 │  │                                     Push to Registry         ││
-│  │                                     (JWT token auth)         ││
+│  │                                     (registry grant)         ││
 │  └─────────────────────────────────────────────────────────────┘│
 └─────────────────────────────────────────────────────────────────┘
                               │
@@ -113,23 +113,11 @@ key, _ := gen.GenerateCacheKey("my-tenant", "myapp", lockfileHashes)
 // key.ExportCacheArg() → "type=registry,ref=localhost:4973/cache/my-tenant/myapp/abc123,mode=max"
 ```
 
-### Registry Token System (`registry_token.go`)
+### Registry grants (`lib/registrytoken`)
 
-JWT-based authentication for builder VMs to push images:
+The build manager and registry handlers share an in-memory grant store. A queued job has no grant. At dispatch the manager puts a random, opaque credential in `registry_token` on the guest config disk, not in the retained job config. The local registry checks the grant on each request. It expires after the build timeout (minimum 30 minutes), and is revoked when the builder exits or the build is cancelled. The base-image mirror gets a separate push grant for the duration of mirroring, capped at 10 minutes.
 
-```go
-generator := NewRegistryTokenGenerator(jwtSecret)
-token, _ := generator.GeneratePushToken(buildID, []string{"builds/abc123", "cache/tenant-x"}, 30*time.Minute)
-// Token grants push access only to specified repositories
-// Validated by middleware on /v2/* registry endpoints
-```
-
-| Field | Description |
-|-------|-------------|
-| `BuildID` | Build job identifier for audit |
-| `Repositories` | Allowed repository paths |
-| `Scope` | Access scope: `push` or `pull` |
-| `ExpiresAt` | Token expiry (matches build timeout) |
+Restarting the server invalidates all grants. Before re-queueing an interrupted job, recovery removes its previous builder instance and temporary source and config volumes. If cleanup fails or the job needed borrowed upstream credentials, the job fails instead.
 
 ### Metrics (`metrics.go`)
 
@@ -223,12 +211,7 @@ REGISTRY_URL=10.102.0.1:8083  # Gateway IP accessible from VM network
 
 ### Registry Authentication
 
-Builder VMs authenticate to the registry using short-lived JWT tokens:
-
-1. **Token Generation**: The build manager generates a scoped token for each build
-2. **Token Scope**: Grants push access only to `builds/{build_id}` and `cache/{cache_scope}`
-3. **Token TTL**: Matches build timeout (minimum 30 minutes)
-4. **Authentication**: Builder agent sends token via Basic auth (`token:` format)
+The builder uses Docker Basic or Bearer authentication. Its grant allows pushes to `builds/{build_id}` and the requested tenant cache, and pulls from base-image repositories and the requested global cache. Admin builds can push to the requested global cache instead of the tenant cache. The server handles any final re-tagging.
 
 ### Borrowed upstream credentials
 
@@ -291,7 +274,7 @@ queued → building → pushing → ready
 3. **Network Control**: `network_mode: isolated` or `egress` with optional domain allowlist
 4. **Secret Handling**: Secrets fetched via vsock, never written to disk in guest
 5. **Cache Isolation**: Per-tenant cache scopes prevent cross-tenant cache poisoning
-6. **Registry Auth**: Short-lived JWT tokens scoped to specific repositories (builds/{id}, cache/{scope})
+6. **Registry Auth**: Short-lived grants scoped to specific repositories (builds/{id}, cache/{scope})
 
 ## Builder Images
 
@@ -406,7 +389,7 @@ go test ./lib/builds/... -v
 # Test specific components
 go test ./lib/builds/queue_test.go ./lib/builds/queue.go ./lib/builds/types.go -v
 go test ./lib/builds/cache_test.go ./lib/builds/cache.go ./lib/builds/types.go ./lib/builds/errors.go -v
-go test ./lib/builds/registry_token_test.go ./lib/builds/registry_token.go -v
+go test -tags containers_image_openpgp ./lib/builds ./lib/registry ./lib/registrytoken -run Grant -v
 ```
 
 ### E2E Testing
@@ -476,7 +459,7 @@ go test ./lib/builds/registry_token_test.go ./lib/builds/registry_token.go -v
 | `no cgroup mount found` | Cgroups not mounted in VM | Update init script to mount cgroups |
 | `http: server gave HTTP response to HTTPS client` | BuildKit using HTTPS for HTTP registry | Add `registry.insecure=true` to output flags |
 | `connection refused` to localhost:4973 | Registry URL not accessible from VM | Use gateway IP (10.102.0.1) instead of localhost |
-| `401 Unauthorized` | Registry auth issue | Check registry_token in config.json; verify middleware handles Basic auth |
+| `401 Unauthorized` | Registry auth issue | Check grant expiry and Basic auth; verify the registry runs in the same process |
 | `No space left on device` | Instance memory too small for image | Use at least 1GB RAM for Node.js images |
 | `can't enable NoProcessSandbox without Rootless` | Wrong BUILDKITD_FLAGS | Use empty flags or remove the flag |
 
@@ -507,7 +490,6 @@ Expected format:
 {
   "job_id": "abc123",
   "registry_url": "10.102.0.1:8083",
-  "registry_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
   "cache_scope": "my-tenant",
   "source_path": "/src",
   "dockerfile": "FROM node:20-alpine\nWORKDIR /app\n...",
@@ -516,4 +498,4 @@ Expected format:
 }
 ```
 
-Note: `registry_token` is a short-lived JWT granting push access to `builds/abc123` and `cache/my-tenant`.
+Only the guest copy includes `registry_token`.
