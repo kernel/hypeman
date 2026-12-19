@@ -18,6 +18,7 @@ import (
 	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/oapi"
 	"github.com/kernel/hypeman/lib/paths"
+	"github.com/kernel/hypeman/lib/registrytoken"
 	"github.com/kernel/hypeman/lib/resources"
 	"github.com/kernel/hypeman/lib/system"
 	"github.com/kernel/hypeman/lib/volumes"
@@ -53,6 +54,7 @@ func newTestService(t *testing.T) *ApiService {
 		t.Fatalf("failed to create builders manager: %v", err)
 	}
 	buildMgr, err := builds.NewManager(p, builds.Config{
+		RegistryGrants:      registrytoken.NewGrantStore(),
 		MaxConcurrentBuilds: 2,
 		RegistryURL:         "localhost:5000",
 		DefaultTimeout:      300,

@@ -32,6 +32,7 @@ import (
 	"github.com/kernel/hypeman/lib/network"
 	"github.com/kernel/hypeman/lib/paths"
 	"github.com/kernel/hypeman/lib/registry"
+	"github.com/kernel/hypeman/lib/registrytoken"
 	"github.com/kernel/hypeman/lib/system"
 	"github.com/kernel/hypeman/lib/volumes"
 	"github.com/stretchr/testify/assert"
@@ -109,6 +110,7 @@ func TestBuilderPersistentCacheReuse(t *testing.T) {
 	buildManager, err := builds.NewManager(
 		p,
 		builds.Config{
+			RegistryGrants:      registrytoken.NewGrantStore(),
 			MaxConcurrentBuilds: 1,
 			DockerSocket:        builderIntegrationDockerSocket(t),
 			RegistryURL:         registryURL,

@@ -37,6 +37,7 @@ const (
 	releaseBuildMaxAttempts   = 5
 	releaseBuildRetryDelay    = time.Second
 	builderImageRetryInterval = 5 * time.Second
+	recoveryCleanupTimeout    = 2 * time.Minute
 )
 
 //go:embed images/generic/Dockerfile
@@ -160,6 +161,7 @@ type manager struct {
 	logger          *slog.Logger
 	metrics         *Metrics
 	createMu        sync.Mutex
+	recovering      map[string]bool // guarded by createMu; recovery owns cleanup for these builds
 	builderReady    atomic.Bool
 	// pendingRecovered is set once RecoverPendingBuilds has re-enqueued
 	// persisted pending builds; until then BuilderHasBuilds also scans
@@ -187,7 +189,7 @@ func NewManager(
 		logger = slog.Default()
 	}
 	if config.RegistryGrants == nil {
-		config.RegistryGrants = registrytoken.NewGrantStore()
+		return nil, errors.New("registry grant store is required")
 	}
 	if config.Retention <= 0 {
 		config.Retention = DefaultConfig().Retention
@@ -683,6 +685,10 @@ func (m *manager) runBuild(ctx context.Context, id string, req CreateBuildReques
 
 	// Update status to building
 	if _, err := m.updateStatus(id, StatusBuilding, nil); err != nil {
+		if !errors.Is(err, errBuildCompleted) {
+			msg := fmt.Sprintf("set build status to building: %v", err)
+			m.updateBuildComplete(id, StatusFailed, nil, &msg, nil, nil)
+		}
 		return
 	}
 
@@ -1142,6 +1148,8 @@ func (m *manager) recordBuilderInstance(id, instanceID string) error {
 	return writeMetadata(m.paths, meta)
 }
 
+var errBuildCompleted = errors.New("build already completed")
+
 // updateStatus updates the build status
 func (m *manager) updateStatus(id string, status string, err error) (*buildMetadata, error) {
 	m.statusMu.Lock()
@@ -1153,9 +1161,13 @@ func (m *manager) updateStatus(id string, status string, err error) (*buildMetad
 	}
 
 	if meta.Status == StatusReady || meta.Status == StatusFailed || meta.Status == StatusCancelled {
-		return nil, fmt.Errorf("build already completed with status: %s", meta.Status)
+		return nil, fmt.Errorf("%w with status: %s", errBuildCompleted, meta.Status)
 	}
 	meta.Status = status
+	if status == StatusQueued {
+		meta.BuilderInstance = nil
+		meta.StartedAt = nil
+	}
 	if status == StatusCancelled {
 		m.config.RegistryGrants.RevokeBuild(id)
 		now := time.Now()
@@ -1336,6 +1348,12 @@ func (m *manager) CancelBuild(ctx context.Context, id string) error {
 func (m *manager) markCancelled(id string) (*string, error) {
 	m.createMu.Lock()
 	defer m.createMu.Unlock()
+	if m.recovering[id] {
+		// The job is not in the queue yet. Recovery will finish deleting its
+		// resources even if cancellation wins the status transition.
+		_, err := m.updateStatus(id, StatusCancelled, nil)
+		return nil, err
+	}
 	meta, err := readMetadata(m.paths, id)
 	if err != nil {
 		return nil, err
@@ -1360,7 +1378,7 @@ func (m *manager) markCancelled(id string) (*string, error) {
 		}
 		return cancelled.BuilderInstance, nil
 	case StatusReady, StatusFailed, StatusCancelled:
-		return nil, fmt.Errorf("build already completed with status: %s", meta.Status)
+		return nil, fmt.Errorf("%w with status: %s", errBuildCompleted, meta.Status)
 	default:
 		return nil, fmt.Errorf("unknown build status: %s", meta.Status)
 	}
@@ -1547,45 +1565,78 @@ func (m *manager) StreamBuildEvents(ctx context.Context, id string, follow bool)
 
 // RecoverPendingBuilds recovers builds that were interrupted on restart
 func (m *manager) RecoverPendingBuilds() {
-	// Builds can be submitted while the builder image is being prepared.
-	// Exclude those jobs before touching any of their live instances or volumes.
-	m.createMu.Lock()
-	defer m.createMu.Unlock()
-	live := m.queue.buildIDs()
-	pending, err := listPendingBuilds(m.paths)
-	if err != nil {
-		m.logger.Error("list pending builds for recovery", "error", err)
+	pending, ok := m.recoverySnapshot()
+	if !ok {
 		return
 	}
-
 	recovered := 0
 	for _, meta := range pending {
-		if live[meta.ID] {
-			continue
-		}
 		m.logger.Info("recovering build", "id", meta.ID, "status", meta.Status)
-		if err := m.prepareRecovery(meta); err != nil {
-			errMsg := fmt.Sprintf("recover build: %v", err)
-			m.logger.Error("build recovery failed", "id", meta.ID, "error", err)
-			m.updateBuildComplete(meta.ID, StatusFailed, nil, &errMsg, nil, nil)
-			continue
+		if m.recoverBuild(meta) {
+			recovered++
 		}
-		recovered++
-		req := *meta.Request
-		m.queue.EnqueueSerial(meta.ID, req, req.BuilderID, func() {
-			policy := DefaultBuildPolicy()
-			if req.BuildPolicy != nil {
-				policy = *req.BuildPolicy
-				policy.ApplyDefaults()
-			}
-			m.runBuild(context.Background(), meta.ID, req, &policy)
-		})
 	}
-
 	if recovered > 0 {
 		m.logger.Info("recovered pending builds", "count", recovered)
 	}
 	m.pendingRecovered.Store(true)
+}
+
+func (m *manager) recoverySnapshot() ([]*buildMetadata, bool) {
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+	if len(m.recovering) != 0 {
+		return nil, false
+	}
+	// Builds can be submitted while the builder image is being prepared.
+	// Exclude those jobs before touching any of their live instances or volumes.
+	live := m.queue.buildIDs()
+	pending, err := listPendingBuilds(m.paths)
+	if err != nil {
+		m.logger.Error("list pending builds for recovery", "error", err)
+		return nil, false
+	}
+	m.recovering = make(map[string]bool)
+	interrupted := pending[:0]
+	for _, meta := range pending {
+		if !live[meta.ID] {
+			m.recovering[meta.ID] = true
+			interrupted = append(interrupted, meta)
+		}
+	}
+	return interrupted, true
+}
+
+func (m *manager) recoverBuild(meta *buildMetadata) bool {
+	err := m.prepareRecovery(meta)
+
+	// Cancellation sees either a recovering job or a queued one. updateStatus
+	// re-reads the status under statusMu in case the job was cancelled during cleanup.
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+	delete(m.recovering, meta.ID)
+	if err == nil {
+		_, err = m.updateStatus(meta.ID, StatusQueued, nil)
+	}
+	if errors.Is(err, errBuildCompleted) {
+		return false
+	}
+	if err != nil {
+		errMsg := fmt.Sprintf("recover build: %v", err)
+		m.logger.Error("build recovery failed", "id", meta.ID, "error", err)
+		m.updateBuildComplete(meta.ID, StatusFailed, nil, &errMsg, nil, nil)
+		return false
+	}
+	req := *meta.Request
+	m.queue.EnqueueSerial(meta.ID, req, req.BuilderID, func() {
+		policy := DefaultBuildPolicy()
+		if req.BuildPolicy != nil {
+			policy = *req.BuildPolicy
+			policy.ApplyDefaults()
+		}
+		m.runBuild(context.Background(), meta.ID, req, &policy)
+	})
+	return true
 }
 
 // A crash can leave a builder running before its ID is saved. Only trust an
@@ -1618,22 +1669,33 @@ func (m *manager) interruptedBuilder(ctx context.Context, id string) (*string, e
 	return &inst.Id, nil
 }
 
+func deleteForRecovery(remove func(context.Context, string) error, id string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), recoveryCleanupTimeout)
+	defer cancel()
+	err := remove(ctx, id)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
 func (m *manager) prepareRecovery(meta *buildMetadata) error {
-	ctx := context.Background()
 	if meta.BuilderInstance == nil && meta.Status != StatusQueued {
+		ctx, cancel := context.WithTimeout(context.Background(), recoveryCleanupTimeout)
 		id, err := m.interruptedBuilder(ctx, meta.ID)
+		cancel()
 		if err != nil {
 			return fmt.Errorf("identify interrupted builder: %w", err)
 		}
 		meta.BuilderInstance = id
 	}
 	if meta.BuilderInstance != nil {
-		if err := m.instanceManager.DeleteInstance(ctx, *meta.BuilderInstance); err != nil && !errors.Is(err, instances.ErrNotFound) {
+		if err := deleteForRecovery(m.instanceManager.DeleteInstance, *meta.BuilderInstance); err != nil && !errors.Is(err, instances.ErrNotFound) {
 			return fmt.Errorf("delete interrupted builder: %w", err)
 		}
 	}
 	for _, volumeID := range []string{"build-source-" + meta.ID, "build-config-" + meta.ID} {
-		if err := m.volumeManager.DeleteVolume(ctx, volumeID); err != nil && !errors.Is(err, volumes.ErrNotFound) {
+		if err := deleteForRecovery(m.volumeManager.DeleteVolume, volumeID); err != nil && !errors.Is(err, volumes.ErrNotFound) {
 			return fmt.Errorf("delete interrupted volume %s: %w", volumeID, err)
 		}
 	}
@@ -1643,10 +1705,7 @@ func (m *manager) prepareRecovery(meta *buildMetadata) error {
 	if meta.Request.RequiresRegistryCredentials {
 		return errRegistryCredentialsUnavailable
 	}
-	meta.BuilderInstance = nil
-	meta.StartedAt = nil
-	meta.Status = StatusQueued
-	return writeMetadata(m.paths, meta)
+	return nil
 }
 
 func (m *manager) buildRepoAccess(buildID string, req *CreateBuildRequest) []RepoPermission {

@@ -16,6 +16,7 @@ import (
 	"github.com/kernel/hypeman/lib/images"
 	"github.com/kernel/hypeman/lib/instances"
 	"github.com/kernel/hypeman/lib/paths"
+	"github.com/kernel/hypeman/lib/registrytoken"
 	"github.com/kernel/hypeman/lib/resources"
 	"github.com/kernel/hypeman/lib/volumes"
 	"github.com/stretchr/testify/assert"
@@ -488,6 +489,7 @@ func setupTestManagerWithImageMgr(t *testing.T) (*manager, *mockInstanceManager,
 
 	// Create config
 	config := Config{
+		RegistryGrants:      registrytoken.NewGrantStore(),
 		MaxConcurrentBuilds: 2,
 		BuilderImage:        "test/builder:latest",
 		RegistryURL:         "localhost:5000",
@@ -693,6 +695,37 @@ func TestListBuilds_WithBuilds(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Len(t, builds, 3)
+}
+
+func TestNewManagerRequiresRegistryGrants(t *testing.T) {
+	_, err := NewManager(paths.New(t.TempDir()), DefaultConfig(), nil, nil, nil, nil, nil, nil, nil)
+	require.ErrorContains(t, err, "registry grant store")
+}
+
+func TestRunBuildInitialStatusWriteFails(t *testing.T) {
+	m, _, _, dir := setupTestManager(t)
+	defer os.RemoveAll(dir)
+	prepareBuildOnDisk(t, m, "job", CreateBuildRequest{})
+
+	// Block the first atomic write, then clear the obstruction when the error
+	// is logged so the completion write can succeed.
+	tmp := m.paths.BuildMetadata("job") + ".tmp"
+	require.NoError(t, os.Mkdir(tmp, 0700))
+	m.logger = slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.LevelKey && a.Value.Any() == slog.LevelError {
+				require.NoError(t, os.Remove(tmp))
+			}
+			return a
+		},
+	}))
+	m.runBuild(t.Context(), "job", CreateBuildRequest{}, &BuildPolicy{})
+	b, err := m.GetBuild(t.Context(), "job")
+	require.NoError(t, err)
+	require.Equal(t, StatusFailed, b.Status)
+	require.NotNil(t, b.CompletedAt)
+	require.NotNil(t, b.Error)
+	require.Contains(t, *b.Error, "write temp metadata")
 }
 
 func TestCancelBuild_QueuedBuild(t *testing.T) {

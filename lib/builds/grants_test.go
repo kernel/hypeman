@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -66,6 +67,91 @@ func TestRecoveryCleansUpBeforeQueueing(t *testing.T) {
 	require.Nil(t, b.BuilderInstanceID)
 	require.Equal(t, StatusQueued, b.Status)
 	require.NoError(t, m.CancelBuild(context.Background(), "job"))
+}
+
+func TestRecoveryAllowsSubmissionAndCancellationDuringDelete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, vm, vols, dir := setupTestManager(t)
+		defer os.RemoveAll(dir)
+		m.queue = NewBuildQueue(1)
+		m.queue.active["occupied"] = true
+		old := "previous"
+		require.NoError(t, writeMetadata(m.paths, &buildMetadata{
+			ID: "job", Status: StatusBuilding, BuilderInstance: &old, Request: &CreateBuildRequest{},
+		}))
+		require.NoError(t, writeMetadata(m.paths, &buildMetadata{
+			ID: "waiting", Status: StatusQueued, Request: &CreateBuildRequest{}, CreatedAt: time.Now(),
+		}))
+		for _, id := range []string{"build-source-job", "build-config-job"} {
+			vols.volumes[id] = &volumes.Volume{Id: id}
+		}
+		deleting := make(chan struct{})
+		resume := make(chan struct{})
+		vm.deleteFunc = func(ctx context.Context, id string) error {
+			close(deleting)
+			select {
+			case <-resume:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		go m.RecoverPendingBuilds()
+		<-deleting
+		b, err := m.CreateBuild(t.Context(), CreateBuildRequest{Dockerfile: "FROM scratch"}, []byte("source"))
+		require.NoError(t, err)
+		require.NoError(t, m.CancelBuild(t.Context(), b.ID))
+		require.NoError(t, m.CancelBuild(t.Context(), "job"))
+		require.NoError(t, m.CancelBuild(t.Context(), "waiting"))
+		close(resume)
+		synctest.Wait()
+		require.Equal(t, 1, vm.deleteCallCount)
+		require.Empty(t, vols.volumes)
+		require.Zero(t, m.queue.PendingCount())
+		for _, id := range []string{"job", "waiting", b.ID} {
+			got, err := m.GetBuild(t.Context(), id)
+			require.NoError(t, err)
+			require.Equal(t, StatusCancelled, got.Status)
+		}
+	})
+}
+
+func TestRecoveryDeleteTimeoutContinuesWithNextBuild(t *testing.T) {
+	for _, stalled := range []string{"builder", "build-source-job", "build-config-job"} {
+		t.Run(stalled, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, vm, vols, dir := setupTestManager(t)
+				defer os.RemoveAll(dir)
+				m.queue = NewBuildQueue(1)
+				m.queue.active["occupied"] = true
+				old := "builder"
+				require.NoError(t, writeMetadata(m.paths, &buildMetadata{
+					ID: "job", Status: StatusPushing, BuilderInstance: &old, Request: &CreateBuildRequest{},
+				}))
+				prepareBuildOnDisk(t, m, "next", CreateBuildRequest{})
+				remove := func(ctx context.Context, id string) error {
+					deadline, ok := ctx.Deadline()
+					require.True(t, ok)
+					require.Equal(t, 2*time.Minute, time.Until(deadline))
+					if id == stalled {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					time.Sleep(time.Second)
+					return nil
+				}
+				vm.deleteFunc, vols.deleteFunc = remove, remove
+				m.RecoverPendingBuilds()
+				b, err := m.GetBuild(t.Context(), "job")
+				require.NoError(t, err)
+				require.Equal(t, StatusFailed, b.Status)
+				require.NotNil(t, b.Error)
+				require.Contains(t, *b.Error, context.DeadlineExceeded.Error())
+				require.NotNil(t, m.queue.GetPosition("next"))
+				require.Equal(t, 1, m.queue.PendingCount())
+			})
+		})
+	}
 }
 
 func TestRecoveryBeforeBuilderIDWasSaved(t *testing.T) {
