@@ -23,8 +23,15 @@ func normalizeRule(out RuleSpec, issuer IssuerSpec) (RuleSpec, error) {
 		n := DefaultTokenTTL
 		out.Authorization.MaxTokenTTLSeconds = &n
 	}
-	if n := *out.Authorization.MaxTokenTTLSeconds; n < 1 || n > MaxTokenTTL {
-		return out, fmt.Errorf("%w: token lifetime must be between 1 and %d seconds", ErrInvalid, MaxTokenTTL)
+	limit := MaxTokenTTL
+	if out.Authorization.AllowExceedAssertionExpiry {
+		if issuer.TokenValidation.ReplayProtection != ReplaySingleUse {
+			return out, fmt.Errorf("%w: allow_exceed_assertion_expiry requires single_use replay protection", ErrInvalid)
+		}
+		limit = extendedMaxTTL
+	}
+	if n := *out.Authorization.MaxTokenTTLSeconds; n < 1 || n > limit {
+		return out, fmt.Errorf("%w: token lifetime must be between 1 and %d seconds", ErrInvalid, limit)
 	}
 	if len(out.Authorization.Audiences) == 0 {
 		return out, fmt.Errorf("%w: authorization.audiences is required", ErrInvalid)
@@ -90,4 +97,23 @@ func AccessExpiry(now, assertionExpiry time.Time, ttlSeconds int) (time.Time, er
 		return time.Time{}, ErrAssertion
 	}
 	return expiry, nil
+}
+
+// AccessExpiry applies the rule's lifetime at issuance. Even when the access
+// token may outlive the assertion, the assertion must still be valid now.
+func (r Rule) AccessExpiry(now, assertionExpiry time.Time) (time.Time, error) {
+	ttl := r.Authorization.MaxTokenTTLSeconds
+	if ttl == nil {
+		return time.Time{}, ErrInvalid
+	}
+	if !r.Authorization.AllowExceedAssertionExpiry {
+		return AccessExpiry(now, assertionExpiry, *ttl)
+	}
+	if r.IssuerSpec.TokenValidation.ReplayProtection != ReplaySingleUse || *ttl < 1 || *ttl > extendedMaxTTL {
+		return time.Time{}, ErrInvalid
+	}
+	if assertionExpiry.IsZero() || !assertionExpiry.After(now) {
+		return time.Time{}, ErrAssertion
+	}
+	return now.Add(time.Duration(*ttl) * time.Second).Truncate(time.Second), nil
 }

@@ -186,8 +186,7 @@ func (s *Server) exchange(ctx context.Context, ruleName, raw, audience string) (
 	if !slices.Contains(audiences, audience) {
 		return fail(outcome, "rejected", "audience not allowed by the rule", ErrTarget)
 	}
-	ttl := *rule.Authorization.MaxTokenTTLSeconds
-	if _, err := oidcfederation.AccessExpiry(s.now(), assertion.ExpiresAt, ttl); err != nil {
+	if _, err := rule.AccessExpiry(s.now(), assertion.ExpiresAt); err != nil {
 		return fail(outcome, "rejected", "identity token expires too soon", ErrGrant)
 	}
 	// Everything above leaves a refused identity token usable. Once recorded it is spent.
@@ -204,7 +203,7 @@ func (s *Server) exchange(ctx context.Context, ruleName, raw, audience string) (
 	// Recording can take a while. The token's lifetime starts now, so that a
 	// token is never returned already expired.
 	now := s.now()
-	expiry, err := oidcfederation.AccessExpiry(now, assertion.ExpiresAt, ttl)
+	expiry, err := rule.AccessExpiry(now, assertion.ExpiresAt)
 	if err != nil {
 		return fail(outcome, "rejected", "identity token expired while it was being recorded", ErrGrant)
 	}

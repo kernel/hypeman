@@ -1,10 +1,12 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/kernel/hypeman/lib/oidcfederation"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,6 +63,28 @@ func TestLoadFile(t *testing.T) {
 	require.Equal(t, "12", rule.Match.RepositoryID)
 	require.Equal(t, []string{"https://hypeman.example.test"}, rule.Authorization.Audiences)
 	require.Equal(t, "/actor", rule.Authorization.SubjectClaim)
+}
+
+func TestLongerAccessTokenLifetime(t *testing.T) {
+	cfg, err := load(t, fileConfig+`
+        allow_exceed_assertion_expiry: true
+        max_token_ttl_seconds: 900
+`)
+	require.NoError(t, err)
+	require.True(t, cfg.OIDC.FederationRules[0].Authorization.AllowExceedAssertionExpiry)
+
+	// The same rule can be supplied as OIDC JSON instead of YAML.
+	document, err := json.Marshal(cfg.OIDC)
+	require.NoError(t, err)
+	t.Setenv("OIDC", string(document))
+	cfg, err = Load("")
+	require.NoError(t, err)
+	registry, err := oidcfederation.Compile(cfg.OIDC)
+	require.NoError(t, err)
+	rule, ok := registry.Rule("ci")
+	require.True(t, ok)
+	require.True(t, rule.Authorization.AllowExceedAssertionExpiry)
+	require.Equal(t, 900, *rule.Authorization.MaxTokenTTLSeconds)
 }
 
 // A deployment without a file is configured by the environment alone, and
@@ -131,17 +155,19 @@ func TestValuesAreNotConvertedBetweenTypes(t *testing.T) {
 	rule := func(match, authorization string) string {
 		return `{"issuers":[{"name":"idp","issuer_url":"https://idp.example.test"}],"federation_rules":[{"name":"ci","issuer":"idp","expected_audience":"https://auth.example.test","match":{"type":"custom_oidc",` + match + `},"authorization":{"audiences":["prod"],"permissions":["instance:read"]` + authorization + `}}]}`
 	}
-	t.Setenv("OIDC", rule(`"subject":"9007199254740993"`, `,"max_token_ttl_seconds":120`))
+	t.Setenv("OIDC", rule(`"subject":"9007199254740993"`, `,"max_token_ttl_seconds":120,"allow_exceed_assertion_expiry":false`))
 	cfg, err := Load("")
 	require.NoError(t, err)
 	require.Equal(t, "9007199254740993", cfg.OIDC.FederationRules[0].Match.Subject)
 	require.Equal(t, 120, *cfg.OIDC.FederationRules[0].Authorization.MaxTokenTTLSeconds)
+	require.False(t, cfg.OIDC.FederationRules[0].Authorization.AllowExceedAssertionExpiry)
 
 	for _, document := range []string{
 		rule(`"subject":9007199254740993`, ""),
 		rule(`"subject":"build","claims":{"/account":9007199254740993}`, ""),
 		rule(`"subject":"build","claims":{"/verified":true}`, ""),
 		rule(`"subject":"build"`, `,"max_token_ttl_seconds":"120"`),
+		rule(`"subject":"build"`, `,"allow_exceed_assertion_expiry":"true"`),
 	} {
 		t.Setenv("OIDC", document)
 		_, err := Load("")

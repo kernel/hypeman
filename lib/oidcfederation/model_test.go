@@ -269,11 +269,51 @@ func TestRulePermissionsAreExplicit(t *testing.T) {
 		_, err := Compile(cfg)
 		require.ErrorIs(t, err, ErrInvalid, name)
 	}
-	for _, ttl := range []int{0, MaxTokenTTL + 1} {
+}
+
+func TestRuleTokenLifetimeBounds(t *testing.T) {
+	for _, tc := range []struct {
+		extend bool
+		limit  int
+	}{{false, 600}, {true, 900}} {
 		cfg := githubConfig()
-		cfg.FederationRules[0].Authorization.MaxTokenTTLSeconds = &ttl
+		auth := &cfg.FederationRules[0].Authorization
+		auth.AllowExceedAssertionExpiry = tc.extend
+		auth.MaxTokenTTLSeconds = &tc.limit
 		_, err := Compile(cfg)
-		require.ErrorIs(t, err, ErrInvalid, ttl)
+		require.NoError(t, err)
+		for _, ttl := range []int{-1, 0, tc.limit + 1} {
+			auth.MaxTokenTTLSeconds = &ttl
+			_, err := Compile(cfg)
+			require.ErrorIs(t, err, ErrInvalid, ttl)
+		}
+	}
+}
+
+func TestExtendedLifetimeRequiresSingleUse(t *testing.T) {
+	cfg := githubConfig()
+	cfg.Issuers[0] = IssuerSpec{Name: "idp", IssuerURL: "https://idp.example.test", PresetType: "kubernetes"}
+	spec := &cfg.FederationRules[0]
+	spec.Issuer = "idp"
+	spec.Match = Match{Type: "kubernetes", Namespace: "ci", ServiceAccount: "runner"}
+	spec.Authorization.AllowExceedAssertionExpiry = true
+	for _, policy := range []string{"", ReplayAllowReuse} {
+		cfg.Issuers[0].TokenValidation.ReplayProtection = policy
+		_, err := Compile(cfg)
+		require.ErrorIs(t, err, ErrInvalid, "Kubernetes defaults to reuse")
+	}
+	cfg.Issuers[0].TokenValidation.ReplayProtection = ReplaySingleUse
+	registry, err := Compile(cfg)
+	require.NoError(t, err)
+	rule, ok := registry.Rule("ci")
+	require.True(t, ok)
+	now := time.Unix(1000, 500_000_000)
+	expiry, err := rule.AccessExpiry(now, now.Add(time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, time.Unix(1300, 0), expiry)
+	for _, invalid := range []time.Time{{}, now, now.Add(-time.Second)} {
+		_, err := rule.AccessExpiry(now, invalid)
+		require.ErrorIs(t, err, ErrAssertion)
 	}
 }
 
