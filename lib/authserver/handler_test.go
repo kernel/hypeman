@@ -7,7 +7,9 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -93,6 +95,39 @@ func TestTokenEndpoint(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	f.server.Handler().ServeHTTP(recorder, request)
 	require.Equal(t, http.StatusMethodNotAllowed, recorder.Code)
+}
+
+func TestAccessTokenCanOutliveSingleUseAssertion(t *testing.T) {
+	f := newFixture(t, withExtendedRule)
+	now := time.Now().Unix()
+	identity := f.identity(t, func(c jwt.MapClaims) {
+		c["iat"], c["exp"] = now, now+300
+	})
+	response := postToken(f.server, url.Values{
+		"grant_type": {GrantTypeJWTBearer}, "assertion": {identity}, "federation_rule_id": {"extended"},
+	}, nil)
+	require.Equal(t, http.StatusOK, response.Code)
+	var body tokenResponse
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+	require.Equal(t, 900, body.ExpiresIn)
+	require.Equal(t, "instance:read instance:write", body.Scope)
+	verified, err := f.resource(t, f.server, testAudience).Verify(t.Context(), body.AccessToken)
+	require.NoError(t, err)
+	require.Equal(t, int64(900), verified.ExpiresAt.Unix()-verified.IssuedAt.Unix())
+	require.Equal(t, []string{testAudience}, verified.Audience)
+	require.Equal(t, []string{"instance:read", "instance:write"}, verified.Permissions)
+	require.Len(t, f.spent.spent, 1)
+	for _, recorded := range f.spent.spent {
+		require.Equal(t, now+300, recorded.Unix())
+	}
+
+	// The other rule on this issuer still clips its default lifetime.
+	short := f.identity(t, func(c jwt.MapClaims) { c["exp"] = now + 60 })
+	token, err := f.server.Exchange(t.Context(), "ci", short, "")
+	require.NoError(t, err)
+	verified, err = f.resource(t, f.server, testAudience).Verify(t.Context(), token.AccessToken)
+	require.NoError(t, err)
+	require.Equal(t, now+60, verified.ExpiresAt.Unix())
 }
 
 // A Hypeman server finds the key set through the metadata, and the key set

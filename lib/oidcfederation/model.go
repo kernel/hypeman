@@ -17,6 +17,7 @@ const (
 	GoogleIssuer      = "https://accounts.google.com"
 	DefaultTokenTTL   = 300
 	MaxTokenTTL       = 600
+	extendedMaxTTL    = 900
 	MaxAssertionBytes = 16 << 10
 	// Azure managed identity tokens live slightly over 24 hours (exp minus iat
 	// is about 86700 seconds), so the cap leaves room above a full day.
@@ -87,6 +88,8 @@ type RuleAuthorization struct {
 	Audiences          []string `koanf:"audiences" json:"audiences"`
 	Permissions        []string `koanf:"permissions" json:"permissions"`
 	MaxTokenTTLSeconds *int     `koanf:"max_token_ttl_seconds" json:"max_token_ttl_seconds,omitempty"`
+	// AllowExceedAssertionExpiry permits a token to outlive a single-use assertion.
+	AllowExceedAssertionExpiry bool `koanf:"allow_exceed_assertion_expiry" json:"allow_exceed_assertion_expiry,omitempty"`
 	// SubjectClaim is an optional JSON Pointer to the identity token claim
 	// that names the caller, such as /email. Its value is added to the
 	// issued token's subject, which otherwise names only the rule.
