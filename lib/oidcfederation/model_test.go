@@ -411,18 +411,23 @@ func TestJSONPointerStringClaims(t *testing.T) {
 
 func TestExpiryClipsToTheAssertion(t *testing.T) {
 	now := time.Unix(1000, 0)
+	ttl := DefaultTokenTTL
+	rule := Rule{RuleSpec: RuleSpec{Authorization: RuleAuthorization{MaxTokenTTLSeconds: &ttl}}}
 	for _, test := range []struct{ assertion, expected int64 }{
 		{2000, 1300},
 		{1010, 1010},
 	} {
-		expiry, err := AccessExpiry(now, time.Unix(test.assertion, 0), DefaultTokenTTL)
+		expiry, err := rule.AccessExpiry(now, time.Unix(test.assertion, 0))
 		require.NoError(t, err)
 		require.Equal(t, test.expected, expiry.Unix())
 	}
-	_, err := AccessExpiry(now, now, DefaultTokenTTL)
+	for _, assertion := range []time.Time{now, now.Add(-time.Second), {}, now.Add(500 * time.Millisecond)} {
+		_, err := rule.AccessExpiry(now.Add(700*time.Millisecond), assertion)
+		require.ErrorIs(t, err, ErrAssertion)
+	}
+	// A rule that was never compiled has no lifetime and issues nothing.
+	_, err := Rule{}.AccessExpiry(now, now.Add(time.Hour))
 	require.ErrorIs(t, err, ErrAssertion)
-	_, err = AccessExpiry(now, now.Add(time.Hour), MaxTokenTTL+1)
-	require.ErrorIs(t, err, ErrInvalid)
 }
 
 // Google sends email_verified as a boolean and project numbers as numbers. A
