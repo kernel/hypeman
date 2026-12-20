@@ -69,11 +69,18 @@ Their checks are described in [`lib/oidcfederation`](../lib/oidcfederation/READM
 |---|---|
 | `audiences` | The audiences a token may be issued for, each a name some Hypeman server lists in its `oauth.audiences`. Required. |
 | `permissions` | The token's scope. Required, and never `*`. |
-| `max_token_ttl_seconds` | Default 300, at most 600. A token never outlives the identity token it was issued for. |
+| `max_token_ttl_seconds` | Default 300. Range 1–600, or 1–900 with `allow_exceed_assertion_expiry`. |
+| `allow_exceed_assertion_expiry` | Default `false`: the access token expires no later than the identity token. `true` gives it the full configured lifetime and requires an issuer with `token_validation.replay_protection` of `single_use`. |
 | `subject_claim` | Optional JSON Pointer to the identity token claim that names the caller, such as `/email`. The token's subject is then `federation:<rule>:<value>`; without it, `federation:<rule>`. |
 
 `expected_audience` is the audience the workload asks its identity provider for. Use the
 authorization server's own URL.
+
+For example, a rule with `allow_exceed_assertion_expiry: true` and `max_token_ttl_seconds: 900`
+can issue a 15-minute access token for a 5-minute identity token. The identity token must still
+be unexpired both before and after the server records it as spent. The 15 minutes start at
+issuance, even if the identity token has only a second left. Enable this only for workloads you
+trust with that longer period of access.
 
 ## Get a token
 
@@ -109,9 +116,11 @@ key set at `/.well-known/jwks.json`. `/healthz` answers 204.
 
 Identity tokens from GitHub Actions and AWS, and by default from Entra and custom issuers, are
 accepted once. The server records each one in the table `public.hypeman_auth_spent_assertions` by
-a single insert on the primary key: two instances given the same identity token cannot both issue
-for it. The record holds a hash of the issuer and token ID and the expiry, nothing else, and is
-deleted a day after the identity token expired.
+a single insert on the primary key. The same identity token can be exchanged only once, even
+across different rules and instances. The record holds a hash of the issuer and token ID and the
+identity token's expiry, not the access token's. It is deleted a day after the identity token expired.
+The access token itself is a reusable bearer token. Changing a rule does not revoke tokens already
+issued under it.
 
 Every instance must use the same database, as the same role. The schema is a set of numbered SQL
 files built into the server. At start the server applies the ones the database has no record of,
@@ -135,13 +144,15 @@ A token's `kid` is the thumbprint of the key that signed it, so keys need no nam
 1. Add the new key's public half to `published_keys` and restart.
 2. Make the new key the `signing_key`, move the old key's public half to `published_keys`, and
    restart.
-3. Once every token the old key signed has expired, remove it from `published_keys` and restart.
+3. Keep the old public key published for the longest access token lifetime plus 30 seconds of
+   verifier leeway after the last instance stops signing with it (15 minutes 30 seconds for a
+   900-second rule). Then remove it from `published_keys` and restart.
 
 A Hypeman server keeps a key set for five minutes and fetches it again when a request needs it
 after that, so it learns of a published or removed key at its first fetch after those five
 minutes, and of a key ID it does not know at once, or within a minute if it has just fetched.
-Leave that long between the steps. The key set is served with `Cache-Control: no-cache`; do not
-put a cache in front of it.
+Allow five minutes between steps 1 and 2. The key set is served with `Cache-Control: no-cache`;
+do not put a cache in front of it.
 
 For a compromised key, do steps 2 and 3 at once: replace `signing_key` and leave the old key out
 of `published_keys`. Each Hypeman server stops trusting the old key at its next successful fetch.

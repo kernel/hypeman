@@ -247,6 +247,15 @@ func (c *ociClient) pullAndExportWithPlatform(ctx context.Context, imageRef, dig
 }
 
 func (c *ociClient) pullAndExportWithPlatformAuth(ctx context.Context, imageRef, digest, exportDir string, platform gcr.Platform, credentials *authn.AuthConfig) (*pullResult, error) {
+	result, err := c.pullImage(ctx, imageRef, digest, platform, credentials)
+	if err != nil {
+		return result, err
+	}
+	return result, c.unpackImage(ctx, result, exportDir)
+}
+
+// pullImage puts the image in the OCI cache and reads its metadata.
+func (c *ociClient) pullImage(ctx context.Context, imageRef, digest string, platform gcr.Platform, credentials *authn.AuthConfig) (*pullResult, error) {
 	// Use a shared OCI layout for all images to enable automatic layer caching
 	// The cacheDir itself is the OCI layout root with shared blobs/sha256/ directory
 	// The digest is ALWAYS known at this point (from inspectManifest or digest reference)
@@ -282,8 +291,7 @@ func (c *ociClient) pullAndExportWithPlatformAuth(ctx context.Context, imageRef,
 		return result, fmt.Errorf("extract metadata: %w", err)
 	}
 	// Reject malformed darwin artifacts before any layer is unpacked.
-	machine := isMacOSMachine(bundle.Meta)
-	if machine {
+	if isMacOSMachine(bundle.Meta) {
 		if err := validateMacOSMachine(bundle.Meta); err != nil {
 			return result, err
 		}
@@ -292,19 +300,21 @@ func (c *ociClient) pullAndExportWithPlatformAuth(ctx context.Context, imageRef,
 	result.Manifest = bundle.Model
 	result.LayerCount = bundle.LayerCount
 	result.CompressedBytes = bundle.CompressedBytes
+	return result, nil
+}
 
-	// Unpack layers to the export directory
+// unpackImage unpacks the layers of a pulled image to exportDir.
+func (c *ociClient) unpackImage(ctx context.Context, result *pullResult, exportDir string) error {
 	unpack := c.unpackLayers
-	if machine {
+	if isMacOSMachine(result.Metadata) {
 		unpack = c.unpackMachineLayers
 	}
 	if err := result.measure("layer_unpack", func() error {
-		return unpack(ctx, layoutTag, exportDir)
+		return unpack(ctx, digestToLayoutTag(result.Digest), exportDir)
 	}); err != nil {
-		return result, fmt.Errorf("unpack layers: %w", err)
+		return fmt.Errorf("unpack layers: %w", err)
 	}
-
-	return result, nil
+	return nil
 }
 
 func (c *ociClient) pullToOCILayout(ctx context.Context, imageRef, layoutTag string) error {

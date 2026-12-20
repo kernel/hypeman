@@ -41,7 +41,11 @@ Access tokens follow the JWT format of [RFC 9068](https://www.rfc-editor.org/rfc
 | `scope` | Optional. Space-separated permissions such as `instance:read image:read`, or `*` for all of them. |
 | `jti` | The token's ID. Required. |
 
-A token is at most 16 KB. Its lifetime is the authorization server's to choose.
+A token is at most 16 KB. Its lifetime is the authorization server's to choose. An access token
+can be used more than once, even when the identity token exchanged for it was single-use.
+With `hypeman-auth`, a [rule](authorization-server.md#issuers-and-rules) can explicitly let the
+access token outlive that identity token for up to 900 seconds from issuance. Hypeman checks the
+access token's own `exp` with 30 seconds of leeway; it does not check the original identity token.
 
 A token without a `scope` has no permissions. This differs from a token signed with `jwt_secret`,
 where a missing `permissions` claim means full access. The registry under `/v2` checks an access
@@ -63,6 +67,10 @@ with ES256, ES384 or ES512 also revokes the second token string that carries the
 | `inline` | The public JWKs listed in `jwks.keys`. Nothing is fetched. |
 
 `jwks.ca_cert_pem` replaces the system roots for the fetch.
+
+During [normal key rotation](authorization-server.md#rotate-the-signing-key), make the new public
+key available before it signs and keep the old one available until its last tokens expire, including
+the 30 seconds of leeway. For `inline`, update the key list and restart at each change.
 
 Fetched keys are handled so that requests do not wait on the authorization server:
 

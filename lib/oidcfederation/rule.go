@@ -23,8 +23,15 @@ func normalizeRule(out RuleSpec, issuer IssuerSpec) (RuleSpec, error) {
 		n := DefaultTokenTTL
 		out.Authorization.MaxTokenTTLSeconds = &n
 	}
-	if n := *out.Authorization.MaxTokenTTLSeconds; n < 1 || n > MaxTokenTTL {
-		return out, fmt.Errorf("%w: token lifetime must be between 1 and %d seconds", ErrInvalid, MaxTokenTTL)
+	limit := MaxTokenTTL
+	if out.Authorization.AllowExceedAssertionExpiry {
+		if issuer.TokenValidation.ReplayProtection != ReplaySingleUse {
+			return out, fmt.Errorf("%w: allow_exceed_assertion_expiry requires single_use replay protection", ErrInvalid)
+		}
+		limit = extendedMaxTTL
+	}
+	if n := *out.Authorization.MaxTokenTTLSeconds; n < 1 || n > limit {
+		return out, fmt.Errorf("%w: token lifetime must be between 1 and %d seconds", ErrInvalid, limit)
 	}
 	if len(out.Authorization.Audiences) == 0 {
 		return out, fmt.Errorf("%w: authorization.audiences is required", ErrInvalid)
@@ -77,16 +84,21 @@ func cloneClaims(claims map[string]string) map[string]string {
 	return out
 }
 
-// AccessExpiry clips an issued token's lifetime to the assertion's own expiry.
-func AccessExpiry(now, assertionExpiry time.Time, ttlSeconds int) (time.Time, error) {
-	if ttlSeconds < 1 || ttlSeconds > MaxTokenTTL {
-		return time.Time{}, ErrInvalid
+// AccessExpiry returns when a token issued now under the rule expires. The
+// rule's lifetime and its permission to outlive the assertion were validated
+// when the registry was compiled, so the only thing that can be wrong here is
+// the assertion: it must still be valid now. Unless the rule lets the token
+// outlive the assertion, the lifetime is clipped to the assertion's own expiry.
+func (r Rule) AccessExpiry(now, assertionExpiry time.Time) (time.Time, error) {
+	var ttl int
+	if n := r.Authorization.MaxTokenTTLSeconds; n != nil {
+		ttl = *n
 	}
-	expiry := now.Add(time.Duration(ttlSeconds) * time.Second).Truncate(time.Second)
-	if !assertionExpiry.IsZero() && assertionExpiry.Before(expiry) {
+	expiry := now.Add(time.Duration(ttl) * time.Second).Truncate(time.Second)
+	if !r.Authorization.AllowExceedAssertionExpiry && assertionExpiry.Before(expiry) {
 		expiry = assertionExpiry.Truncate(time.Second)
 	}
-	if assertionExpiry.IsZero() || !expiry.After(now) {
+	if assertionExpiry.IsZero() || !assertionExpiry.After(now) || !expiry.After(now) {
 		return time.Time{}, ErrAssertion
 	}
 	return expiry, nil

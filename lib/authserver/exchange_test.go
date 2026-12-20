@@ -82,6 +82,15 @@ func newFixture(t *testing.T, alter func(*oidcfederation.Config)) *fixture {
 	return f
 }
 
+func withExtendedRule(c *oidcfederation.Config) {
+	rule := c.FederationRules[0]
+	rule.Name = "extended"
+	ttl := 900
+	rule.Authorization.MaxTokenTTLSeconds = &ttl
+	rule.Authorization.AllowExceedAssertionExpiry = true
+	c.FederationRules = append(c.FederationRules, rule)
+}
+
 // start returns another instance of the server on the same configuration.
 func (f *fixture) start(t *testing.T, spent SpentStore) *Server {
 	t.Helper()
@@ -160,7 +169,7 @@ func TestExchangeIssuesATokenAHypemanServerAccepts(t *testing.T) {
 // An identity token from a single-use issuer buys one access token, from
 // whichever instance of the server it reaches.
 func TestIdentityTokenIsSpentAcrossInstances(t *testing.T) {
-	f := newFixture(t, nil)
+	f := newFixture(t, withExtendedRule)
 	other := f.start(t, f.spent)
 	identity := f.identity(t, nil)
 	_, err := f.server.Exchange(context.Background(), "ci", identity, "")
@@ -172,15 +181,20 @@ func TestIdentityTokenIsSpentAcrossInstances(t *testing.T) {
 	_, err = other.Exchange(context.Background(), "ci", f.identity(t, nil), "")
 	require.NoError(t, err)
 
-	// Raced, exactly one exchange of a token succeeds.
+	// Raced across both rules and both instances, only one exchange succeeds.
 	raced := f.identity(t, nil)
+	start := make(chan struct{})
 	results := make(chan error, 16)
 	for i := range cap(results) {
 		go func() {
-			_, err := []*Server{f.server, other}[i%2].Exchange(context.Background(), "ci", raced, "")
+			server := []*Server{f.server, other}[i%2]
+			rule := []string{"ci", "extended"}[(i/2)%2]
+			<-start
+			_, err := server.Exchange(context.Background(), rule, raced, "")
 			results <- err
 		}()
 	}
+	close(start)
 	issued := 0
 	for range cap(results) {
 		if err := <-results; err == nil {
@@ -299,6 +313,43 @@ func TestTokenLifetimeIsClippedToTheIdentityToken(t *testing.T) {
 	f.server.now = func() time.Time { clock = clock.Add(20 * time.Minute); return clock }
 	_, err = f.server.Exchange(context.Background(), "ci", f.identity(t, nil), "")
 	require.ErrorIs(t, err, ErrGrant)
+}
+
+func TestExtendedRuleStillRequiresALiveSingleUseAssertion(t *testing.T) {
+	f := newFixture(t, withExtendedRule)
+	now := time.Now().Truncate(time.Second)
+	expiry := now.Add(60 * time.Second)
+	identity := f.identity(t, func(c jwt.MapClaims) { c["exp"] = expiry.Unix() })
+
+	_, err := f.server.Exchange(t.Context(), "extended", identity, "other")
+	require.ErrorIs(t, err, ErrTarget)
+	_, err = f.server.Exchange(t.Context(), "extended", f.identity(t, func(c jwt.MapClaims) { delete(c, "exp") }), "")
+	require.ErrorIs(t, err, ErrGrant)
+	_, err = f.server.Exchange(t.Context(), "extended", f.identity(t, func(c jwt.MapClaims) { delete(c, "jti") }), "")
+	require.ErrorIs(t, err, ErrGrant)
+	require.Empty(t, f.spent.spent)
+
+	f.spent.err = errors.New("connection refused")
+	_, err = f.server.Exchange(t.Context(), "extended", identity, "")
+	require.ErrorIs(t, err, ErrUnavailable)
+	f.spent.err = nil
+
+	// The assertion passed verification but expired before the insert.
+	f.server.now = func() time.Time { return expiry }
+	_, err = f.server.Exchange(t.Context(), "extended", identity, "")
+	require.ErrorIs(t, err, ErrGrant)
+	require.Empty(t, f.spent.spent)
+
+	// Expiry during the insert spends the assertion without issuing a token.
+	f.server.now = func() time.Time {
+		if len(f.spent.spent) != 0 {
+			return expiry
+		}
+		return now
+	}
+	_, err = f.server.Exchange(t.Context(), "extended", identity, "")
+	require.ErrorIs(t, err, ErrGrant)
+	require.Len(t, f.spent.spent, 1)
 }
 
 // The subject names the rule, and the caller too when the rule says which
