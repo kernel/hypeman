@@ -258,3 +258,45 @@ func TestRegistryClaimPredicates(t *testing.T) {
 		})
 	}
 }
+
+func TestRegistryTokenGenerator_RejectsEmptySecret(t *testing.T) {
+	emptyKeyToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, Claims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   "builder-job",
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		},
+		BuildID:    "job",
+		RepoAccess: []RepoPermission{{Repo: "builds/job", Scope: "push"}},
+	}).SignedString([]byte(""))
+	require.NoError(t, err)
+
+	unsignedToken, err := jwt.NewWithClaims(jwt.SigningMethodNone, Claims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   "builder-job",
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		},
+		BuildID:    "job",
+		RepoAccess: []RepoPermission{{Repo: "builds/job", Scope: "push"}},
+	}).SignedString(jwt.UnsafeAllowNoneSignatureType)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		gen  *Generator
+	}{
+		{"nil", nil},
+		{"empty", NewGenerator("")},
+		{"whitespace", NewGenerator("   ")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.gen.GeneratePushToken("job", []string{"builds/job"}, time.Hour)
+			require.ErrorContains(t, err, "signing secret is not configured")
+			_, err = tc.gen.GenerateToken("job", []RepoPermission{{Repo: "builds/job", Scope: "push"}}, time.Hour)
+			require.ErrorContains(t, err, "signing secret is not configured")
+			_, err = tc.gen.ValidateToken(emptyKeyToken)
+			require.ErrorContains(t, err, "signing secret is not configured")
+			_, err = tc.gen.ValidateToken(unsignedToken)
+			require.ErrorContains(t, err, "signing secret is not configured")
+		})
+	}
+}

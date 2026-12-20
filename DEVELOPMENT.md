@@ -103,7 +103,9 @@ Common settings:
 |-----|-------------|---------|
 | `port` | HTTP server port | `4973` |
 | `data_dir` | Data directory for VM images, volumes, etc. | `/var/lib/hypeman` |
-| `jwt_secret` | Secret key for JWT authentication (required) | _(empty)_ |
+| `jwt_secret` | Secret key for JWT authentication (required unless `oauth` is configured; see [docs/oauth-access-tokens.md](docs/oauth-access-tokens.md)) | _(empty)_ |
+| `jwt_verification_secrets` | Additional verification-only HMAC keys for rotation (requires `jwt_secret`; see [docs/jwt-rotation.md](docs/jwt-rotation.md)) | _(empty)_ |
+| `oauth` | OAuth authorization server trust (`audiences`, `authorization_servers`) for `oauth_and_secret` or `oauth_only` mode (see [docs/oauth-access-tokens.md](docs/oauth-access-tokens.md)) | _(empty)_ |
 | `revoked_token_hashes` | Hex SHA-256 digests of API tokens to reject before they expire (`printf '%s' "$TOKEN" \| sha256sum`) | _(empty)_ |
 | `env` | Deployment environment (filters telemetry) | `unset` |
 | `network.bridge_name` | Network bridge for VM networking | `vmbr0` |

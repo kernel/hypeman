@@ -18,6 +18,11 @@ year-long installer-issued CLI tokens.
 
 ## Caveats
 
+- **Verification keys require a primary:** `jwt_verification_secrets` cannot be
+  set when `jwt_secret` is absent. To remove `jwt_secret` completely on a host
+  using OAuth access tokens, clear both `jwt_secret` and
+  `jwt_verification_secrets` and restart; see
+  [OAuth access tokens](oauth-access-tokens.md#move-a-host-from-jwt_secret-to-oauth-only).
 - **Environment overrides YAML:** `JWT_SECRET` sets the signing key;
   `JWT_VERIFICATION_SECRETS='["<old>"]'` sets verification keys as a JSON array.
   Use `'[]'` to clear them; an unset or empty value preserves the YAML list.

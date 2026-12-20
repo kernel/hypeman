@@ -1,9 +1,10 @@
 # OAuth access tokens
 
-Hypeman can accept access tokens issued by an OAuth authorization server, beside the tokens signed
-with `jwt_secret`. For these tokens the server is a resource server: it holds the authorization
-server's public keys, so it can verify the tokens and cannot issue them. `hypeman-auth` is such an
-authorization server; see [Authorization server](authorization-server.md).
+Hypeman can accept access tokens issued by an OAuth authorization server, either beside tokens
+signed with `jwt_secret` or without `jwt_secret` at all. For these tokens the server is a resource
+server: it holds the authorization server's public keys, so it can verify the tokens and cannot issue
+them. `hypeman-auth` is such an authorization server; see
+[Authorization server](authorization-server.md).
 
 ## Configure
 
@@ -22,7 +23,41 @@ oauth:
 | `authorization_servers[].jwks` | Where the server's public keys come from; see [Keys](#keys). Optional. |
 
 Restart after a change. A block that is not valid stops the server from starting, and so does a
-key it does not know. `jwt_secret` is still required, and tokens signed with it work as before.
+key it does not know.
+
+## Authentication modes
+
+Hypeman selects its authentication mode from `jwt_secret` and `oauth`:
+
+| Mode | Configuration | Accepted API credentials |
+|---|---|---|
+| `secret_only` | `jwt_secret` set, no `oauth` block | Tokens signed with `jwt_secret` (and `jwt_verification_secrets` during rotation). Default for standalone installs. |
+| `oauth_and_secret` | Both `jwt_secret` and a valid `oauth` block | Authorization-server access tokens and secret-signed tokens. Use this mode while migrating callers. |
+| `oauth_only` | Valid `oauth` block, no `jwt_secret` and no `jwt_verification_secrets` | Authorization-server access tokens only. Zero HMAC keys are loaded; every non-access token is rejected on API, streaming/upgrade (`exec`, `cp`, `logs`), registry (`/v2`, `/v2/token`), and peer mTLS standby export routes. Process-local builder registry grants keep working. |
+
+Startup validation enforces the mode strictly:
+
+- `oauth` is validated first; partial or invalid OAuth configuration is always fatal, with or without `jwt_secret`.
+- Without `oauth`, a missing, empty, whitespace-only, or placeholder `jwt_secret` is fatal.
+- With `oauth` configured, a placeholder or whitespace-only `jwt_secret` is still fatal, and setting `jwt_verification_secrets` without a primary `jwt_secret` is fatal.
+- Environment overrides (`JWT_SECRET`, `JWT_VERIFICATION_SECRETS`, `OAUTH__*`) are applied before mode selection; `JWT_VERIFICATION_SECRETS='[]'` clears a YAML `jwt_verification_secrets` list, while an unset or empty `JWT_SECRET` preserves the YAML value.
+
+## Move a host from `jwt_secret` to OAuth-only
+
+1. **Configure OAuth alongside `jwt_secret` (`oauth_and_secret`).** Add the `oauth` block and restart. Confirm access tokens work and `hypeman_auth_mode{mode="oauth_and_secret"}` is `1`.
+2. **Move callers to access tokens.** Migrate every API, registry, and standby-transfer caller to authorization-server access tokens. Watch `hypeman_secret_token_requests_total` (and optionally enable `jwt_caller_details: true`, see [JWT secret rotation](jwt-rotation.md#monitor)) reach zero before removing the secret.
+3. **Remove the secret and restart (`oauth_only`).** Remove or empty `jwt_secret` and `jwt_verification_secrets` in the config file, and ensure `JWT_SECRET` and `JWT_VERIFICATION_SECRETS` are not supplying secrets from the environment. Restart Hypeman.
+4. **Verify.** Confirm the startup log reports `API authentication mode configured` with `mode=oauth_only` and `hmac_keys=0`, and that `hypeman_auth_mode{mode="oauth_only"}` is `1`. In `oauth_only` mode, `hypeman_secret_token_requests_total` is not registered, so its series disappears rather than reading zero; use `hypeman_auth_mode` to track host state after the switch.
+
+### What stops working without `jwt_secret`
+
+- Locally signed HMAC tokens (API bearer tokens, registry user tokens, and secret-signed registry tokens such as those minted by `import-tart --mint-token`).
+- `hypeman-token` (`cmd/gen-jwt`), which exits with an error when `jwt_secret` is absent.
+- Source builds continue working because builder VMs authenticate to the embedded registry with process-local in-memory grants rather than `jwt_secret`.
+
+### Roll back
+
+To accept secret-signed tokens again, restore `jwt_secret` (and `jwt_verification_secrets` if needed) in the config file or via `JWT_SECRET`, then restart Hypeman. The server returns to `oauth_and_secret` mode immediately.
 
 ## What a token needs
 
@@ -96,6 +131,12 @@ lasts. To drop it at once, delete the saved copy and restart: until a fetch succ
 token is then accepted.
 
 ## Monitor
+
+`hypeman_auth_mode{mode="secret_only"|"oauth_and_secret"|"oauth_only"}` is a gauge set to `1` for
+the server's active authentication mode, reflecting the configuration and environment overrides
+loaded at startup. Alert on `hypeman_auth_mode{mode!="oauth_only"} == 1` to detect hosts that still
+hold an HMAC secret. The same mode is logged once at startup (`API authentication mode configured`,
+with `mode`, `hmac_keys`, and `authorization_servers`).
 
 `hypeman_jwt_validations_total{key_role="authorization_server"}` counts verified access tokens.
 

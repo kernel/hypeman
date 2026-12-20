@@ -209,6 +209,51 @@ func startOCICacheGC(grp *errgroup.Group, ctx context.Context, runner ociCacheGC
 	return true
 }
 
+func initAuth(cfg *config.Config, logger *slog.Logger, meter metric.Meter) (*jwtauth.Verifier, *tokenrevocation.List, error) {
+	accessTokens, err := accesstoken.New(cfg.OAuth, accesstoken.NewFileKeyStore(paths.New(cfg.DataDir).OAuthKeysDir(), logger), logger)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize OAuth access tokens: %w", err)
+	}
+	jwtVerifier, err := jwtauth.NewVerifierWithConfig(jwtauth.VerifierConfig{
+		SigningSecret:       cfg.JwtSecret,
+		VerificationSecrets: cfg.JwtVerificationSecrets,
+		AccessTokens:        accessTokens,
+	}, meter)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize JWT verifier: %w", err)
+	}
+	if err := jwtVerifier.RegisterModeMetric(meter); err != nil {
+		return nil, nil, fmt.Errorf("register auth mode metric: %w", err)
+	}
+	logger.Info("API authentication mode configured",
+		"mode", string(jwtVerifier.Mode()),
+		"hmac_keys", jwtVerifier.HMACKeyCount(),
+		"authorization_servers", len(cfg.OAuth.AuthorizationServers),
+	)
+	if accessTokens.Enabled() {
+		logger.Info("accepting access tokens from authorization servers", "authorization_servers", len(cfg.OAuth.AuthorizationServers), "audiences", cfg.OAuth.Audiences)
+	}
+	if jwtVerifier.HMACKeyCount() > 0 {
+		callers, err := jwtauth.NewCallers(meter, jwtauth.CallersConfig{
+			GuestNetworks: guestNetworks(cfg),
+			Hostnames:     apiHostnames(cfg.API),
+			Details:       cfg.JwtCallerDetails,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("initialize secret-signed token metrics: %w", err)
+		}
+		jwtVerifier = jwtVerifier.WithCallers(callers)
+	}
+	revokedTokens, err := tokenrevocation.New(cfg.RevokedTokenHashes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid revoked_token_hashes: %w", err)
+	}
+	if revokedTokens.Len() > 0 {
+		logger.Info("API token revocation list loaded", "revoked_tokens", revokedTokens.Len())
+	}
+	return jwtVerifier, revokedTokens, nil
+}
+
 func run() error {
 	startupStarted := time.Now()
 	slog.Info("starting hypeman initialization")
@@ -223,6 +268,9 @@ func run() error {
 
 	// Validate configuration before proceeding
 	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid configuration: %w", err)
+	}
+	if err := cfg.ValidateAuth(); err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 	if err := lockDataDir(cfg.DataDir); err != nil {
@@ -337,33 +385,9 @@ func run() error {
 		logger.Info("OpenTelemetry push disabled; Prometheus pull metrics remain available")
 	}
 
-	jwtVerifier, err := jwtauth.NewVerifier(app.Config.JwtSecret, app.Config.JwtVerificationSecrets, otelProvider.Meter)
+	jwtVerifier, revokedTokens, err := initAuth(app.Config, logger, otelProvider.Meter)
 	if err != nil {
-		return fmt.Errorf("initialize JWT verifier: %w", err)
-	}
-	accessTokens, err := accesstoken.New(app.Config.OAuth, accesstoken.NewFileKeyStore(paths.New(app.Config.DataDir).OAuthKeysDir(), logger), logger)
-	if err != nil {
-		return fmt.Errorf("initialize OAuth access tokens: %w", err)
-	}
-	if accessTokens.Enabled() {
-		logger.Info("accepting access tokens from authorization servers", "authorization_servers", len(app.Config.OAuth.AuthorizationServers), "audiences", app.Config.OAuth.Audiences)
-		jwtVerifier = jwtVerifier.WithAccessTokens(accessTokens)
-	}
-	callers, err := jwtauth.NewCallers(otelProvider.Meter, jwtauth.CallersConfig{
-		GuestNetworks: guestNetworks(app.Config),
-		Hostnames:     apiHostnames(app.Config.API),
-		Details:       app.Config.JwtCallerDetails,
-	})
-	if err != nil {
-		return fmt.Errorf("initialize secret-signed token metrics: %w", err)
-	}
-	jwtVerifier = jwtVerifier.WithCallers(callers)
-	revokedTokens, err := tokenrevocation.New(app.Config.RevokedTokenHashes)
-	if err != nil {
-		return fmt.Errorf("invalid revoked_token_hashes: %w", err)
-	}
-	if revokedTokens.Len() > 0 {
-		logger.Info("API token revocation list loaded", "revoked_tokens", revokedTokens.Len())
+		return err
 	}
 
 	// Verify hypervisor access (KVM on Linux, Virtualization.framework on macOS)

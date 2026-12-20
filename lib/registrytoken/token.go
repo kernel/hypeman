@@ -80,6 +80,9 @@ func NewGenerator(secret string) *Generator {
 // The token expires after the specified duration (typically matching the build timeout).
 // Deprecated: Use GenerateToken for new code that needs per-repo scopes.
 func (g *Generator) GeneratePushToken(buildID string, repos []string, ttl time.Duration) (string, error) {
+	if g == nil || strings.TrimSpace(string(g.secret)) == "" {
+		return "", fmt.Errorf("registry token signing secret is not configured")
+	}
 	if buildID == "" {
 		return "", fmt.Errorf("build ID is required")
 	}
@@ -108,6 +111,9 @@ func (g *Generator) GeneratePushToken(buildID string, repos []string, ttl time.D
 // This supports the two-tier cache model where different repos can have different scopes.
 // For example: pull on cache/global/*, push on cache/{tenant}
 func (g *Generator) GenerateToken(buildID string, repoAccess []RepoPermission, ttl time.Duration) (string, error) {
+	if g == nil || strings.TrimSpace(string(g.secret)) == "" {
+		return "", fmt.Errorf("registry token signing secret is not configured")
+	}
 	if buildID == "" {
 		return "", fmt.Errorf("build ID is required")
 	}
@@ -133,6 +139,9 @@ func (g *Generator) GenerateToken(buildID string, repoAccess []RepoPermission, t
 
 // ValidateToken parses and validates a registry token, returning the claims if valid.
 func (g *Generator) ValidateToken(tokenString string) (*Claims, error) {
+	if g == nil || strings.TrimSpace(string(g.secret)) == "" {
+		return nil, fmt.Errorf("registry token signing secret is not configured")
+	}
 	if IsGrant(tokenString) {
 		return nil, fmt.Errorf("not a JWT")
 	}

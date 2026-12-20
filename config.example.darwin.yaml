@@ -17,11 +17,14 @@
 # - GPU passthrough: Not supported on macOS
 # =============================================================================
 
-# Required - used to sign and verify API tokens
+# Required for standalone installs (secret_only mode); optional when oauth is
+# configured. Replace the placeholder below with a unique random value, e.g.
+# `openssl rand -hex 32` (install.sh generates one automatically).
 jwt_secret: dev-secret-change-me
 
-# Optional - additional verification-only keys for JWT rotation. New tokens are
-# still signed with jwt_secret. Restart after changes; see docs/jwt-rotation.md.
+# Optional - additional verification-only keys for JWT rotation. Requires
+# jwt_secret to be set; new tokens are still signed with jwt_secret. Restart
+# after changes; see docs/jwt-rotation.md.
 # jwt_verification_secrets:
 #   - "<previous-or-next-secret>"
 
@@ -30,6 +33,15 @@ jwt_secret: dev-secret-change-me
 # who still uses them. Off by default: it discloses user IDs and client
 # addresses to metrics and logs. See docs/jwt-rotation.md.
 # jwt_caller_details: true
+
+# Optional - accept access tokens issued by an OAuth authorization server.
+# May be used alongside jwt_secret (oauth_and_secret) or without jwt_secret
+# (oauth_only). See docs/oauth-access-tokens.md.
+# oauth:
+#   audiences:
+#     - https://hypeman.example.com
+#   authorization_servers:
+#     - issuer: https://auth.example.com
 
 # Data directory - use macOS conventions
 # Stop guests and the API before moving the directory or repointing a symlink in its path.
