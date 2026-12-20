@@ -106,6 +106,16 @@ func TestNewVerifierWithConfigMatrix(t *testing.T) {
 			cfg:  VerifierConfig{SigningSecret: "   ", AccessTokens: enabledOAuth},
 			want: "JWT_SECRET must be a unique random value",
 		},
+		{
+			name: "single-space primary secret with oauth",
+			cfg:  VerifierConfig{SigningSecret: " ", AccessTokens: enabledOAuth},
+			want: "JWT_SECRET must be a unique random value",
+		},
+		{
+			name: "single-space verification secret with primary",
+			cfg:  VerifierConfig{SigningSecret: "unique-random-primary", VerificationSecrets: []string{" "}},
+			want: "entry 0",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v, err := NewVerifierWithConfig(tc.cfg, meter)
@@ -152,14 +162,22 @@ func TestOAuthOnlyRejectsNonAccessTokens(t *testing.T) {
 		require.ErrorContains(t, err, "JWT secret not configured")
 	}
 
-	// Empty-key HMAC tokens are rejected (both regular JWT and typ=at+jwt).
-	emptyKeyJWT := hmacToken(t, "", nil)
-	_, err = verifier.ParseWithClaims(context.Background(), emptyKeyJWT, jwt.MapClaims{})
-	require.ErrorContains(t, err, "JWT secret not configured")
+	// Empty-key and single-space-key HMAC tokens are rejected (both regular JWT and typ=at+jwt).
+	for _, key := range []string{"", " "} {
+		tokJWT := hmacToken(t, key, nil)
+		_, err = verifier.ParseWithClaims(context.Background(), tokJWT, jwt.MapClaims{})
+		require.ErrorContains(t, err, "JWT secret not configured")
 
-	emptyKeyAccess := hmacToken(t, "", map[string]any{"typ": "at+jwt"})
-	_, err = verifier.ParseWithClaims(context.Background(), emptyKeyAccess, jwt.MapClaims{})
-	require.ErrorIs(t, err, accesstoken.ErrToken)
+		tokAccess := hmacToken(t, key, map[string]any{"typ": "at+jwt"})
+		_, err = verifier.ParseWithClaims(context.Background(), tokAccess, jwt.MapClaims{})
+		require.ErrorIs(t, err, accesstoken.ErrToken)
+	}
+
+	// Malformed and empty tokens are rejected.
+	for _, raw := range []string{"", "not-a-jwt", "a.b.c"} {
+		_, err = verifier.ParseWithClaims(context.Background(), raw, jwt.MapClaims{})
+		require.ErrorContains(t, err, "JWT secret not configured")
+	}
 
 	// Unsigned alg=none tokens are rejected (both regular JWT and typ=at+jwt).
 	unsignedJWT, err := jwt.NewWithClaims(jwt.SigningMethodNone, jwt.MapClaims{

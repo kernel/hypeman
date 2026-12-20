@@ -45,9 +45,9 @@ Startup validation enforces the mode strictly:
 ## Move a host from `jwt_secret` to OAuth-only
 
 1. **Configure OAuth alongside `jwt_secret` (`oauth_and_secret`).** Add the `oauth` block and restart. Confirm access tokens work and `hypeman_auth_mode{mode="oauth_and_secret"}` is `1`.
-2. **Move callers to access tokens.** Migrate every API, registry, and standby-transfer caller to authorization-server access tokens. Watch `hypeman_secret_token_requests_total` (and optionally enable `jwt_caller_details: true`, see [JWT secret rotation](jwt-rotation.md#monitor)) until secret-signed traffic reaches zero.
+2. **Move callers to access tokens.** Migrate every API, registry, and standby-transfer caller to authorization-server access tokens. Watch `hypeman_secret_token_requests_total` (and optionally enable `jwt_caller_details: true`, see [JWT secret rotation](jwt-rotation.md#monitor)) reach zero before removing the secret.
 3. **Remove the secret and restart (`oauth_only`).** Remove or empty `jwt_secret` and `jwt_verification_secrets` in the config file, and ensure `JWT_SECRET` and `JWT_VERIFICATION_SECRETS` are not supplying secrets from the environment. Restart Hypeman.
-4. **Verify.** Confirm the startup log reports `API authentication mode configured` with `mode=oauth_only` and `hmac_keys=0`, and that `hypeman_auth_mode{mode="oauth_only"}` is `1`.
+4. **Verify.** Confirm the startup log reports `API authentication mode configured` with `mode=oauth_only` and `hmac_keys=0`, and that `hypeman_auth_mode{mode="oauth_only"}` is `1`. In `oauth_only` mode, `hypeman_secret_token_requests_total` is not registered, so its series disappears rather than reading zero; use `hypeman_auth_mode` to track host state after the switch.
 
 ### What stops working without `jwt_secret`
 

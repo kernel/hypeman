@@ -17,46 +17,54 @@ import (
 
 // getJWTSecret retrieves the JWT secret with the following precedence:
 // 1. JWT_SECRET environment variable
-// 2. jwt_secret from CONFIG_PATH config file (if set; does not fall through to default paths)
+// 2. jwt_secret from CONFIG_PATH config file (if set)
 // 3. jwt_secret from default config.yaml paths (same as hypeman-api)
 func getJWTSecret() string {
 	secret, _ := resolveJWTSecret()
 	return secret
 }
 
-// resolveJWTSecret returns the configured signing secret and whether the loaded
+// resolveJWTSecret returns the configured signing secret and whether any loaded
 // config file configures OAuth authorization servers.
 func resolveJWTSecret() (string, bool) {
+	return resolveJWTSecretFrom(os.Getenv("JWT_SECRET"), os.Getenv("CONFIG_PATH"), config.GetDefaultConfigPaths())
+}
+
+func resolveJWTSecretFrom(envSecret, configPath string, defaultPaths []string) (string, bool) {
 	// 1. Check environment variable first (highest precedence)
-	if s := os.Getenv("JWT_SECRET"); strings.TrimSpace(s) != "" {
-		return s, false
+	if strings.TrimSpace(envSecret) != "" {
+		return envSecret, false
 	}
 
-	// 2. If CONFIG_PATH is explicitly set, inspect only that file so an
-	// OAuth-only config never falls through to a secret in a default path.
-	if configPath := os.Getenv("CONFIG_PATH"); configPath != "" {
+	oauthConfigured := false
+
+	// 2. Try CONFIG_PATH first (same as hypeman-api), then default paths
+	if configPath != "" {
 		k := koanf.New(".")
 		if err := k.Load(file.Provider(configPath), yaml.Parser()); err == nil {
 			if s := k.String("jwt_secret"); strings.TrimSpace(s) != "" {
 				return s, false
 			}
-			return "", len(k.Slices("oauth.authorization_servers")) > 0
+			if len(k.Slices("oauth.authorization_servers")) > 0 {
+				oauthConfigured = true
+			}
 		}
-		return "", false
 	}
 
 	// 3. Try default config file paths
-	for _, path := range config.GetDefaultConfigPaths() {
+	for _, path := range defaultPaths {
 		k := koanf.New(".")
 		if err := k.Load(file.Provider(path), yaml.Parser()); err == nil {
 			if s := k.String("jwt_secret"); strings.TrimSpace(s) != "" {
 				return s, false
 			}
-			return "", len(k.Slices("oauth.authorization_servers")) > 0
+			if len(k.Slices("oauth.authorization_servers")) > 0 {
+				oauthConfigured = true
+			}
 		}
 	}
 
-	return "", false
+	return "", oauthConfigured
 }
 
 func main() {

@@ -172,11 +172,13 @@ Hypeman resource servers run in one of three authentication modes depending on `
 To move a Hypeman server from `jwt_secret` to `oauth_only`:
 
 1. Configure `oauth` alongside `jwt_secret` (`oauth_and_secret`) and restart.
-2. Migrate callers to authorization-server access tokens until `hypeman_secret_token_requests_total`
-   is zero.
+2. Migrate callers to authorization-server access tokens and watch `hypeman_secret_token_requests_total`
+   reach zero before removing the secret.
 3. Remove `jwt_secret` and `jwt_verification_secrets` (and unset `JWT_SECRET` /
    `JWT_VERIFICATION_SECRETS`) and restart. Verify `hypeman_auth_mode{mode="oauth_only"} == 1`
-   and the startup log `API authentication mode configured`.
+   and the startup log `API authentication mode configured`. After the switch,
+   `hypeman_secret_token_requests_total` is not registered (its series disappears rather than
+   reading zero); use `hypeman_auth_mode` to track host state.
 
 Without `jwt_secret`, locally signed HMAC tokens and `hypeman-token` stop working (builder VMs keep
 working via process-local registry grants). To roll back, restore `jwt_secret` and restart; the

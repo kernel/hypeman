@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -334,6 +336,7 @@ func TestOAuthOnlyEnforcedAcrossAllRoutes(t *testing.T) {
 	}
 
 	secretSigned := signHMAC("former-host-secret", nil, nil)
+	formerVerificationSecret := signHMAC("former-verification-secret", nil, nil)
 	secretRegistry, err := registrytoken.NewGenerator("former-host-secret").GenerateToken(
 		"job-1",
 		[]registrytoken.RepoPermission{{Repo: "builds/job-1", Scope: "push"}},
@@ -349,6 +352,15 @@ func TestOAuthOnlyEnforcedAcrossAllRoutes(t *testing.T) {
 		"iat":       time.Now().Unix(),
 		"scope":     "* instance:export",
 	})
+	singleSpaceKeyJWT := signHMAC(" ", nil, nil)
+	singleSpaceKeyAccess := signHMAC(" ", map[string]any{"typ": "at+jwt"}, map[string]any{
+		"iss":       accesstokentest.Issuer,
+		"client_id": "client",
+		"jti":       "jti-space",
+		"aud":       accesstokentest.Audience,
+		"iat":       time.Now().Unix(),
+		"scope":     "* instance:export",
+	})
 	unsignedJWT := signNone("")
 	unsignedAccess := signNone("at+jwt")
 
@@ -357,11 +369,16 @@ func TestOAuthOnlyEnforcedAcrossAllRoutes(t *testing.T) {
 		token string
 	}{
 		{"secret_signed", secretSigned},
+		{"former_verification_secret", formerVerificationSecret},
 		{"secret_signed_registry", secretRegistry},
 		{"empty_key_jwt", emptyKeyJWT},
 		{"empty_key_at_jwt", emptyKeyAccess},
+		{"single_space_key_jwt", singleSpaceKeyJWT},
+		{"single_space_key_at_jwt", singleSpaceKeyAccess},
 		{"alg_none_jwt", unsignedJWT},
 		{"alg_none_at_jwt", unsignedAccess},
+		{"malformed_opaque", "not-a-jwt"},
+		{"malformed_three_part", "a.b.c"},
 	}
 
 	// Valid OAuth access tokens with specific scopes.
@@ -399,6 +416,15 @@ func TestOAuthOnlyEnforcedAcrossAllRoutes(t *testing.T) {
 			rec := httptest.NewRecorder()
 			r.ServeHTTP(rec, req)
 			require.Equal(t, ep.wantStatus, rec.Code, rec.Body.String())
+
+			// Missing credential is rejected with 401.
+			req = httptest.NewRequest(ep.method, ep.path, bytes.NewBufferString(ep.body))
+			if ep.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec = httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusUnauthorized, rec.Code, "no credential on %s", ep.name)
 
 			// All non-OAuth tokens and builder grants are rejected with 401.
 			for _, bad := range append(rejectedTokens, struct{ name, token string }{"builder_grant", builderGrant}) {
@@ -444,6 +470,13 @@ func TestOAuthOnlyEnforcedAcrossAllRoutes(t *testing.T) {
 				rec := httptest.NewRecorder()
 				r.ServeHTTP(rec, req)
 				require.Equal(t, ep.wantStatus, rec.Code, "%s %s %s", authMode, ep.method, ep.path)
+
+				// Missing credential fails with 401 and WWW-Authenticate.
+				req = httptest.NewRequest(ep.method, ep.path, nil)
+				rec = httptest.NewRecorder()
+				r.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusUnauthorized, rec.Code, "no credential %s %s", ep.method, ep.path)
+				require.NotEmpty(t, rec.Header().Get("WWW-Authenticate"))
 
 				// Every rejected token fails with 401 and WWW-Authenticate.
 				for _, bad := range rejectedTokens {
@@ -535,6 +568,33 @@ func TestOAuthOnlyEnforcedAcrossAllRoutes(t *testing.T) {
 		require.NoError(t, err)
 		resp.Body.Close()
 		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		// Without a peer client certificate, TLS rejects the connection even with a valid token.
+		caPEM, err := os.ReadFile(ca.File)
+		require.NoError(t, err)
+		roots := x509.NewCertPool()
+		require.True(t, roots.AppendCertsFromPEM(caPEM))
+		noCertTransport := &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "source.example.test"},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, ln.Addr().String())
+			},
+		}
+		t.Cleanup(noCertTransport.CloseIdleConnections)
+		noCertClient := &http.Client{Transport: noCertTransport, Timeout: 5 * time.Second}
+		req, err = http.NewRequest(http.MethodGet, exportURL, nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+exportToken)
+		_, err = noCertClient.Do(req)
+		require.Error(t, err, "peering listener must reject a client without a peer certificate")
+
+		// Missing Authorization header over mTLS is rejected with 401.
+		req, err = http.NewRequest(http.MethodGet, exportURL, nil)
+		require.NoError(t, err)
+		resp, err = client.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 
 		// Valid OAuth access token without instance:export is forbidden (403).
 		req, err = http.NewRequest(http.MethodGet, exportURL, nil)

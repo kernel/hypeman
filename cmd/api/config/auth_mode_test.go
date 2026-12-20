@@ -101,7 +101,7 @@ func TestAuthStartupMatrix(t *testing.T) {
 		require.ErrorContains(t, cfg.ValidateAuth(), "jwt_verification_secrets requires jwt_secret")
 	})
 
-	for _, secret := range []string{"dev-secret-change-me", "change-me", "secret", "   "} {
+	for _, secret := range []string{"dev-secret-change-me", "change-me", "secret", " ", "   "} {
 		t.Run("weak secret "+secret+" without oauth is fatal", func(t *testing.T) {
 			clearAuthEnv(t)
 			_, err := loadYAML(t, "jwt_secret: \""+secret+"\"\n")
@@ -178,6 +178,25 @@ func TestAuthEnvironmentOverrides(t *testing.T) {
 		t.Setenv("JWT_SECRET", "   ")
 		_, err := loadYAML(t, validOAuthYAML)
 		require.ErrorContains(t, err, "published placeholder")
+	})
+
+	t.Run("single-space JWT_SECRET env over valid yaml secret is fatal", func(t *testing.T) {
+		clearAuthEnv(t)
+		t.Setenv("JWT_SECRET", " ")
+		_, err := loadYAML(t, "jwt_secret: yaml-primary\n")
+		require.ErrorContains(t, err, "published placeholder")
+	})
+
+	t.Run("single-space jwt_verification_secrets entry in yaml or env is fatal", func(t *testing.T) {
+		clearAuthEnv(t)
+		cfg, err := loadYAML(t, "jwt_secret: yaml-primary\njwt_verification_secrets:\n  - \" \"\n")
+		require.NoError(t, err)
+		require.ErrorContains(t, cfg.Validate(), "entry 0")
+
+		t.Setenv("JWT_VERIFICATION_SECRETS", `[" "]`)
+		cfg, err = loadYAML(t, "jwt_secret: yaml-primary\n")
+		require.NoError(t, err)
+		require.ErrorContains(t, cfg.Validate(), "entry 0")
 	})
 
 	t.Run("empty JWT_SECRET env preserves yaml secret", func(t *testing.T) {
