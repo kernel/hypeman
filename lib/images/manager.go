@@ -497,7 +497,13 @@ func (m *manager) buildImage(ctx context.Context, ref *ResolvedRef, credentials 
 	// still pulls the architecture its digest identifies. Uses the cache if the
 	// digest is already pulled.
 	pullRef := ref.DigestRef()
-	result, err := m.ociClient.pullAndExportWithAuth(ctx, pullRef, ref.Digest(), tempDir, credentials)
+	result, err := m.ociClient.pullImage(ctx, pullRef, ref.Digest(), vmPlatform(), credentials)
+	// ext4 disks are written straight from the layers, so only other formats
+	// and macOS machine images need the layers unpacked.
+	writeExt4 := err == nil && DefaultImageFormat == FormatExt4 && !isMacOSMachine(result.Metadata)
+	if err == nil && !writeExt4 {
+		err = m.ociClient.unpackImage(ctx, result, tempDir)
+	}
 	m.recordPullResultMetrics(ctx, ref.Digest(), result)
 	if err != nil {
 		m.updateStatusByDigest(ref, StatusFailed, fmt.Errorf("pull and export: %w", err), buildID)
@@ -538,7 +544,11 @@ func (m *manager) buildImage(ctx context.Context, ref *ResolvedRef, credentials 
 	if staged.macos == nil {
 		// Use default image format (erofs on Linux, ext4 on Darwin)
 		convertStart := time.Now()
-		staged.sizeBytes, err = exportImageRootfs(ctx, tempDir, staged.disk, DefaultImageFormat)
+		if writeExt4 {
+			staged.sizeBytes, err = m.ociClient.writeExt4Image(ctx, result, staged.disk)
+		} else {
+			staged.sizeBytes, err = exportImageRootfs(ctx, tempDir, staged.disk, DefaultImageFormat)
+		}
 		m.recordImageBuildPhase(ctx, ref.Digest(), "filesystem_export", time.Since(convertStart), phaseStatus(err), "not_applicable")
 		if err != nil {
 			m.updateStatusByDigest(ref, StatusFailed, fmt.Errorf("convert to %s: %w", DefaultImageFormat, err), buildID)
