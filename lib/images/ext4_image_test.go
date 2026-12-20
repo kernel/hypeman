@@ -41,6 +41,15 @@ func TestWriteExt4ImageFromLayers(t *testing.T) {
 		entry{tar.Header{Name: "opaque/", Typeflag: tar.TypeDir, Mode: 0755}, ""},
 		entry{tar.Header{Name: "opaque/lower", Typeflag: tar.TypeReg, Mode: 0644}, "lower"},
 		entry{tar.Header{Name: "null", Typeflag: tar.TypeChar, Mode: 0666, Devmajor: 1, Devminor: 3}, ""},
+		// Hard links whose targets the upper layer deletes or replaces.
+		entry{tar.Header{Name: "deleted", Typeflag: tar.TypeReg, Mode: 0644}, "deleted"},
+		entry{tar.Header{Name: "deleted-link", Typeflag: tar.TypeLink, Linkname: "deleted"}, ""},
+		entry{tar.Header{Name: "replaced", Typeflag: tar.TypeReg, Mode: 0644}, "old"},
+		entry{tar.Header{Name: "replaced-link", Typeflag: tar.TypeLink, Linkname: "replaced"}, ""},
+		entry{tar.Header{Name: "base", Typeflag: tar.TypeReg, Mode: 0644}, "base"},
+	)
+	middle := layer(
+		entry{tar.Header{Name: "base-link", Typeflag: tar.TypeLink, Linkname: "base"}, ""},
 	)
 	upper := layer(
 		entry{tar.Header{Name: "etc/motd", Typeflag: tar.TypeReg, Mode: 0600}, "upper"},
@@ -48,8 +57,11 @@ func TestWriteExt4ImageFromLayers(t *testing.T) {
 		entry{tar.Header{Name: "opaque/.wh..wh..opq", Typeflag: tar.TypeReg}, ""},
 		entry{tar.Header{Name: "opaque/upper", Typeflag: tar.TypeReg, Mode: 0644}, "upper"},
 		entry{tar.Header{Name: "sudo-link", Typeflag: tar.TypeLink, Linkname: "sudo"}, ""},
+		entry{tar.Header{Name: ".wh.deleted", Typeflag: tar.TypeReg}, ""},
+		entry{tar.Header{Name: "replaced", Typeflag: tar.TypeReg, Mode: 0644}, "new"},
+		entry{tar.Header{Name: "base", Typeflag: tar.TypeReg, Mode: 0644}, "new"},
 	)
-	client := ociClientWithImage(t, "ext4", lower, upper)
+	client := ociClientWithImage(t, "ext4", lower, middle, upper)
 	diskPath := filepath.Join(t.TempDir(), "rootfs.ext4")
 	_, err = client.writeExt4Image(t.Context(), &pullResult{Digest: "sha256:ext4"}, diskPath)
 	require.NoError(t, err)
@@ -91,4 +103,25 @@ func TestWriteExt4ImageFromLayers(t *testing.T) {
 	assert.Equal(t, "upper", cat("/etc/motd"))
 	assert.Contains(t, run(`stat "/gone"`), "File not found")
 	assert.Contains(t, run(`stat "/opaque/lower"`), "File not found")
+	// Hard links keep the content their own layer gave them.
+	assert.Equal(t, "deleted", cat("/deleted-link"))
+	assert.Contains(t, run(`stat "/deleted"`), "File not found")
+	assert.Equal(t, "old", cat("/replaced-link"))
+	assert.Equal(t, "new", cat("/replaced"))
+	assert.Equal(t, "base", cat("/base-link"))
+	assert.Equal(t, "new", cat("/base"))
+}
+
+func TestWriteExt4ImageRejectsWriteThroughSymlink(t *testing.T) {
+	lower := tarGz(t, func(tw *tar.Writer) {
+		writeTarEntry(t, tw, &tar.Header{Name: "usr/lib/", Typeflag: tar.TypeDir, Mode: 0755}, "")
+		writeTarEntry(t, tw, &tar.Header{Name: "lib", Typeflag: tar.TypeSymlink, Linkname: "usr/lib"}, "")
+	})
+	// Tools that append layers without Docker can omit the lib/ directory entry.
+	upper := tarGz(t, func(tw *tar.Writer) {
+		writeTarEntry(t, tw, &tar.Header{Name: "lib/foo", Typeflag: tar.TypeReg, Mode: 0644}, "foo")
+	})
+	client := ociClientWithImage(t, "symlink", lower, upper)
+	_, err := client.writeExt4Image(t.Context(), &pullResult{Digest: "sha256:symlink"}, filepath.Join(t.TempDir(), "rootfs.ext4"))
+	require.ErrorContains(t, err, "lib is not a directory")
 }
