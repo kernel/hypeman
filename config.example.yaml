@@ -10,12 +10,15 @@
 #   3. Built-in defaults
 # =============================================================================
 
-# Required - used to sign and verify API tokens. Use at least 32 random bytes,
-# e.g. `openssl rand -hex 32`. The API will not start with an empty value.
+# Required for standalone installs (secret_only mode); optional when oauth is
+# configured (omit or leave empty for oauth_only mode, or set both for
+# oauth_and_secret mode). Use at least 32 random bytes, e.g. `openssl rand -hex 32`.
+# Without oauth, the API will not start with an empty value.
 jwt_secret: ""
 
-# Optional - additional verification-only keys for JWT rotation. New tokens are
-# still signed with jwt_secret. Restart after changes; see docs/jwt-rotation.md.
+# Optional - additional verification-only keys for JWT rotation. Requires
+# jwt_secret to be set; new tokens are still signed with jwt_secret. Restart
+# after changes; see docs/jwt-rotation.md.
 # jwt_verification_secrets:
 #   - "<previous-or-next-secret>"
 
@@ -31,9 +34,10 @@ jwt_secret: ""
 # addresses to metrics and logs. See docs/jwt-rotation.md.
 # jwt_caller_details: true
 
-# Optional - also accept access tokens issued by an OAuth authorization server.
+# Optional - accept access tokens issued by an OAuth authorization server.
 # The server only verifies them, with the authorization server's public keys.
-# See docs/oauth-access-tokens.md.
+# May be used alongside jwt_secret (oauth_and_secret) or without jwt_secret
+# (oauth_only). See docs/oauth-access-tokens.md.
 # oauth:
 #   audiences:
 #     - https://hypeman.example.com

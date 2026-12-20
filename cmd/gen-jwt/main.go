@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -16,34 +17,46 @@ import (
 
 // getJWTSecret retrieves the JWT secret with the following precedence:
 // 1. JWT_SECRET environment variable
-// 2. jwt_secret from CONFIG_PATH config file (if set)
+// 2. jwt_secret from CONFIG_PATH config file (if set; does not fall through to default paths)
 // 3. jwt_secret from default config.yaml paths (same as hypeman-api)
 func getJWTSecret() string {
+	secret, _ := resolveJWTSecret()
+	return secret
+}
+
+// resolveJWTSecret returns the configured signing secret and whether the loaded
+// config file configures OAuth authorization servers.
+func resolveJWTSecret() (string, bool) {
 	// 1. Check environment variable first (highest precedence)
-	if s := os.Getenv("JWT_SECRET"); s != "" {
-		return s
+	if s := os.Getenv("JWT_SECRET"); strings.TrimSpace(s) != "" {
+		return s, false
 	}
 
-	// 2. Try CONFIG_PATH first (same as hypeman-api), then default paths
-	k := koanf.New(".")
+	// 2. If CONFIG_PATH is explicitly set, inspect only that file so an
+	// OAuth-only config never falls through to a secret in a default path.
 	if configPath := os.Getenv("CONFIG_PATH"); configPath != "" {
+		k := koanf.New(".")
 		if err := k.Load(file.Provider(configPath), yaml.Parser()); err == nil {
-			if s := k.String("jwt_secret"); s != "" {
-				return s
+			if s := k.String("jwt_secret"); strings.TrimSpace(s) != "" {
+				return s, false
 			}
+			return "", len(k.Slices("oauth.authorization_servers")) > 0
 		}
+		return "", false
 	}
 
 	// 3. Try default config file paths
 	for _, path := range config.GetDefaultConfigPaths() {
+		k := koanf.New(".")
 		if err := k.Load(file.Provider(path), yaml.Parser()); err == nil {
-			if s := k.String("jwt_secret"); s != "" {
-				return s
+			if s := k.String("jwt_secret"); strings.TrimSpace(s) != "" {
+				return s, false
 			}
+			return "", len(k.Slices("oauth.authorization_servers")) > 0
 		}
 	}
 
-	return ""
+	return "", false
 }
 
 func main() {
@@ -62,13 +75,19 @@ func main() {
 		os.Exit(0)
 	}
 
-	jwtSecret := getJWTSecret()
+	jwtSecret, oauthOnly := resolveJWTSecret()
 	if jwtSecret == "" {
+		if oauthOnly {
+			fmt.Fprintf(os.Stderr, "Error: jwt_secret is not configured (this host uses OAuth access tokens only; hypeman-token only mints secret-signed tokens).\n")
+			fmt.Fprintf(os.Stderr, "Obtain an access token from your configured authorization server instead.\n")
+			os.Exit(1)
+		}
 		fmt.Fprintf(os.Stderr, "Error: JWT_SECRET not found.\n")
 		fmt.Fprintf(os.Stderr, "Set JWT_SECRET environment variable, set CONFIG_PATH, or ensure jwt_secret is configured in:\n")
 		for _, path := range config.GetDefaultConfigPaths() {
 			fmt.Fprintf(os.Stderr, "  - %s\n", path)
 		}
+		fmt.Fprintf(os.Stderr, "Note: hosts running in OAuth-only mode without jwt_secret do not use hypeman-token.\n")
 		os.Exit(1)
 	}
 

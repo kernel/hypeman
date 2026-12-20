@@ -159,6 +159,29 @@ of `published_keys`. Each Hypeman server stops trusting the old key at its next 
 To cut it off on a server without waiting for that, delete the server's saved copy and restart
 it, as described in [OAuth access tokens](oauth-access-tokens.md#keys).
 
+## Hypeman server modes
+
+Hypeman resource servers run in one of three authentication modes depending on `jwt_secret` and
+`oauth` (see [OAuth access tokens](oauth-access-tokens.md#authentication-modes)):
+
+- `secret_only`: `jwt_secret` is set and `oauth` is absent (default for standalone installs).
+- `oauth_and_secret`: both `jwt_secret` and a valid `oauth` block are set.
+- `oauth_only`: a valid `oauth` block is set and both `jwt_secret` and `jwt_verification_secrets`
+  are absent. Zero HMAC keys are loaded.
+
+To move a Hypeman server from `jwt_secret` to `oauth_only`:
+
+1. Configure `oauth` alongside `jwt_secret` (`oauth_and_secret`) and restart.
+2. Migrate callers to authorization-server access tokens until `hypeman_secret_token_requests_total`
+   is zero.
+3. Remove `jwt_secret` and `jwt_verification_secrets` (and unset `JWT_SECRET` /
+   `JWT_VERIFICATION_SECRETS`) and restart. Verify `hypeman_auth_mode{mode="oauth_only"} == 1`
+   and the startup log `API authentication mode configured`.
+
+Without `jwt_secret`, locally signed HMAC tokens and `hypeman-token` stop working (builder VMs keep
+working via process-local registry grants). To roll back, restore `jwt_secret` and restart; the
+server returns to `oauth_and_secret` mode.
+
 ## Monitor
 
 - `hypeman_auth_exchanges_total{issuer,rule,result}` counts exchanges; `result` is `issued`,

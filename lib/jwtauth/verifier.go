@@ -17,8 +17,25 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-// Verifier accepts the signing key and additional verification-only keys.
-// It is immutable and safe for concurrent use.
+// AuthMode identifies which API token verification mechanisms are active.
+type AuthMode string
+
+const (
+	AuthModeSecretOnly     AuthMode = "secret_only"
+	AuthModeOAuthAndSecret AuthMode = "oauth_and_secret"
+	AuthModeOAuthOnly      AuthMode = "oauth_only"
+)
+
+// VerifierConfig configures NewVerifierWithConfig.
+type VerifierConfig struct {
+	SigningSecret       string
+	VerificationSecrets []string
+	AccessTokens        *accesstoken.Verifier
+}
+
+// Verifier accepts the signing key and additional verification-only keys,
+// authorization-server access tokens, or both. It is immutable and safe for
+// concurrent use.
 type Verifier struct {
 	keys          [][]byte
 	validations   metric.Int64Counter
@@ -26,6 +43,43 @@ type Verifier struct {
 	callers       *Callers
 	grants        *registrytoken.GrantStore
 	grantRequests metric.Int64Counter
+}
+
+// Mode reports which token verification mechanisms are active on this verifier.
+func (v *Verifier) Mode() AuthMode {
+	hasKeys := len(v.keys) > 0
+	hasOAuth := v.accessTokens.Enabled()
+	switch {
+	case hasKeys && hasOAuth:
+		return AuthModeOAuthAndSecret
+	case hasOAuth:
+		return AuthModeOAuthOnly
+	default:
+		return AuthModeSecretOnly
+	}
+}
+
+// HMACKeyCount returns the number of HMAC keys loaded (primary plus verification-only).
+func (v *Verifier) HMACKeyCount() int {
+	return len(v.keys)
+}
+
+// RegisterModeMetric registers the hypeman_auth_mode observable gauge reporting
+// this verifier's effective authentication mode.
+func (v *Verifier) RegisterModeMetric(meter metric.Meter) error {
+	mode := v.Mode()
+	gauge, err := meter.Int64ObservableGauge(
+		"hypeman_auth_mode",
+		metric.WithDescription("Effective API authentication mode of this server (1 for the active mode)"),
+	)
+	if err != nil {
+		return err
+	}
+	_, err = meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		o.ObserveInt64(gauge, 1, metric.WithAttributes(attribute.String("mode", string(mode))))
+		return nil
+	}, gauge)
+	return err
 }
 
 // WithAccessTokens returns a Verifier that also accepts the access tokens
@@ -48,25 +102,55 @@ var weakSecrets = map[string]struct{}{
 	"password":             {},
 }
 
-// IsWeakSecret reports whether secret is empty or a published placeholder.
+// IsWeakSecret reports whether secret is empty, whitespace-only, or a published placeholder.
 func IsWeakSecret(secret string) bool {
-	_, weak := weakSecrets[strings.ToLower(strings.TrimSpace(secret))]
-	return secret == "" || weak
+	trimmed := strings.ToLower(strings.TrimSpace(secret))
+	_, weak := weakSecrets[trimmed]
+	return trimmed == "" || weak
 }
 
 func NewVerifier(signingSecret string, verificationSecrets []string, meter metric.Meter) (*Verifier, error) {
-	if IsWeakSecret(signingSecret) {
-		return nil, errors.New("JWT_SECRET must be a unique random value; the configured secret is empty or published in the examples")
-	}
-	keys := [][]byte{[]byte(signingSecret)}
-	for i, secret := range verificationSecrets {
-		// Every fallback key is tried for every token, so a value published in the
-		// examples would let anyone who read the repository mint accepted tokens.
-		if IsWeakSecret(secret) {
-			return nil, fmt.Errorf("jwt_verification_secrets entry %d must not be empty or a value published in the examples; a published value cannot be a verification key", i)
+	return NewVerifierWithConfig(VerifierConfig{
+		SigningSecret:       signingSecret,
+		VerificationSecrets: verificationSecrets,
+	}, meter)
+}
+
+// NewVerifierWithConfig creates a Verifier for secret-only, oauth-and-secret,
+// or oauth-only mode. SigningSecret may be empty only when AccessTokens is
+// enabled and VerificationSecrets is empty.
+func NewVerifierWithConfig(cfg VerifierConfig, meter metric.Meter) (*Verifier, error) {
+	oauthEnabled := cfg.AccessTokens != nil && cfg.AccessTokens.Enabled()
+
+	var keys [][]byte
+	if cfg.SigningSecret == "" {
+		for i, secret := range cfg.VerificationSecrets {
+			if IsWeakSecret(secret) {
+				return nil, fmt.Errorf("jwt_verification_secrets entry %d must not be empty or a value published in the examples; a published value cannot be a verification key", i)
+			}
 		}
-		keys = append(keys, []byte(secret))
+		if len(cfg.VerificationSecrets) > 0 {
+			return nil, errors.New("jwt_verification_secrets requires jwt_secret to be set")
+		}
+		if !oauthEnabled {
+			return nil, errors.New("JWT_SECRET must be a unique random value; the configured secret is empty or published in the examples")
+		}
+	} else {
+		if IsWeakSecret(cfg.SigningSecret) {
+			return nil, errors.New("JWT_SECRET must be a unique random value; the configured secret is empty or published in the examples")
+		}
+		keys = make([][]byte, 0, 1+len(cfg.VerificationSecrets))
+		keys = append(keys, []byte(cfg.SigningSecret))
+		for i, secret := range cfg.VerificationSecrets {
+			// Every fallback key is tried for every token, so a value published in the
+			// examples would let anyone who read the repository mint accepted tokens.
+			if IsWeakSecret(secret) {
+				return nil, fmt.Errorf("jwt_verification_secrets entry %d must not be empty or a value published in the examples; a published value cannot be a verification key", i)
+			}
+			keys = append(keys, []byte(secret))
+		}
 	}
+
 	validations, err := meter.Int64Counter("hypeman_jwt_validations_total",
 		metric.WithDescription("Successful JWT signature and claims validations by key role; not authorization decisions"))
 	if err != nil {
@@ -77,7 +161,16 @@ func NewVerifier(signingSecret string, verificationSecrets []string, meter metri
 	if err != nil {
 		return nil, err
 	}
-	return &Verifier{keys: keys, validations: validations, grantRequests: grantRequests}, nil
+	var accessTokens *accesstoken.Verifier
+	if oauthEnabled {
+		accessTokens = cfg.AccessTokens
+	}
+	return &Verifier{
+		keys:          keys,
+		validations:   validations,
+		accessTokens:  accessTokens,
+		grantRequests: grantRequests,
+	}, nil
 }
 
 // WithRegistryGrants enables grant lookup for registry handlers only.

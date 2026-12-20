@@ -703,12 +703,12 @@ func (c *Config) Validate() error {
 	if c.DataDir == "" {
 		return fmt.Errorf("data_dir must not be empty")
 	}
-	for i, secret := range c.JwtVerificationSecrets {
-		if jwtauth.IsWeakSecret(secret) {
-			return fmt.Errorf("jwt_verification_secrets entry %d must not be empty or a value published in the examples; set a unique random value or drop it", i)
-		}
-	}
+	// Validate OAuth first so partial or invalid OAuth configuration fails with
+	// an OAuth error rather than a missing-secret error.
 	if _, err := accesstoken.New(c.OAuth, nil, nil); err != nil {
+		return err
+	}
+	if err := c.validateSecretSettings(); err != nil {
 		return err
 	}
 	if c.MacOSOnly && (runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || c.Hypervisor.Default != "vz") {
@@ -939,6 +939,52 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("hypervisor.memory.active_ballooning.protected_floor_percent must be between 1 and 99, got %d", ab.ProtectedFloorPercent)
 	}
 	return nil
+}
+
+func (c *Config) validateSecretSettings() error {
+	if c.JwtSecret != "" && jwtauth.IsWeakSecret(c.JwtSecret) {
+		return errors.New("jwt_secret is a published placeholder, not a secret; set a unique random value (openssl rand -hex 32)")
+	}
+	for i, secret := range c.JwtVerificationSecrets {
+		if jwtauth.IsWeakSecret(secret) {
+			return fmt.Errorf("jwt_verification_secrets entry %d must not be empty or a value published in the examples; set a unique random value or drop it", i)
+		}
+	}
+	if c.JwtSecret == "" && len(c.JwtVerificationSecrets) > 0 {
+		return errors.New("jwt_verification_secrets requires jwt_secret to be set")
+	}
+	return nil
+}
+
+// ValidateAuth checks that API authentication is completely configured: either
+// a valid OAuth configuration, a strong jwt_secret, or both. OAuth is validated
+// first so partial or invalid OAuth configuration is always fatal.
+func (c *Config) ValidateAuth() error {
+	_, err := c.AuthMode()
+	return err
+}
+
+// AuthMode validates the authentication configuration and returns the effective
+// API authentication mode.
+func (c *Config) AuthMode() (jwtauth.AuthMode, error) {
+	accessTokens, err := accesstoken.New(c.OAuth, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	if err := c.validateSecretSettings(); err != nil {
+		return "", err
+	}
+	oauthEnabled := accessTokens.Enabled()
+	if c.JwtSecret == "" {
+		if !oauthEnabled {
+			return "", errors.New("JWT_SECRET must be a unique random value; the configured secret is empty or published in the examples")
+		}
+		return jwtauth.AuthModeOAuthOnly, nil
+	}
+	if oauthEnabled {
+		return jwtauth.AuthModeOAuthAndSecret, nil
+	}
+	return jwtauth.AuthModeSecretOnly, nil
 }
 
 func validateByteSize(field string, value string) error {
