@@ -153,7 +153,7 @@ type BuildConfig struct {
 	// RegistryURL is where to push the built image
 	RegistryURL string `json:"registry_url"`
 
-	// RegistryToken is a short-lived JWT granting push access to specific repositories.
+	// RegistryToken is an opaque, repository-scoped grant included only in the guest config.
 	// The builder agent uses this token to authenticate with the registry.
 	RegistryToken string `json:"registry_token,omitempty"`
 

@@ -30,6 +30,7 @@ import (
 	"github.com/kernel/hypeman/lib/paths"
 	"github.com/kernel/hypeman/lib/peertls"
 	"github.com/kernel/hypeman/lib/registry"
+	"github.com/kernel/hypeman/lib/registrytoken"
 	"github.com/kernel/hypeman/lib/resources"
 	"github.com/kernel/hypeman/lib/snapshot"
 	"github.com/kernel/hypeman/lib/system"
@@ -417,7 +418,7 @@ func ProvideBuilderManager(p *paths.Paths, cfg *config.Config, instanceManager i
 }
 
 // ProvideBuildManager provides the build manager
-func ProvideBuildManager(p *paths.Paths, cfg *config.Config, instanceManager instances.Manager, volumeManager volumes.Manager, builderManager builders.Manager, imageManager images.Manager, networkManager network.Manager, log *slog.Logger) (builds.Manager, error) {
+func ProvideBuildManager(p *paths.Paths, cfg *config.Config, instanceManager instances.Manager, volumeManager volumes.Manager, builderManager builders.Manager, imageManager images.Manager, networkManager network.Manager, grants *registrytoken.GrantStore, log *slog.Logger) (builds.Manager, error) {
 	// Read CA cert file if specified
 	var registryCACert string
 	if cfg.Registry.CACertFile != "" {
@@ -444,7 +445,7 @@ func ProvideBuildManager(p *paths.Paths, cfg *config.Config, instanceManager ins
 		RegistryInsecure:    cfg.Registry.Insecure,
 		RegistryCACert:      registryCACert,
 		DefaultTimeout:      cfg.Build.Timeout,
-		RegistrySecret:      cfg.JwtSecret, // Use same secret for registry tokens
+		RegistryGrants:      grants,
 		DockerSocket:        cfg.Build.DockerSocket,
 		Retention:           cfg.Build.RetentionDuration,
 	}

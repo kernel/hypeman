@@ -22,6 +22,7 @@ import (
 	"github.com/kernel/hypeman/lib/accesstoken/accesstokentest"
 	"github.com/kernel/hypeman/lib/jwtauth"
 	"github.com/kernel/hypeman/lib/logger"
+	"github.com/kernel/hypeman/lib/registrytoken"
 	"github.com/kernel/hypeman/lib/scopes"
 	"github.com/kernel/hypeman/lib/tokenrevocation"
 	"github.com/stretchr/testify/assert"
@@ -859,5 +860,24 @@ func TestJwtAuth_AccessTokens(t *testing.T) {
 		}(),
 	} {
 		assert.Equal(t, http.StatusUnauthorized, serve("/instances", token).Code, name)
+	}
+}
+
+func TestRegistryGrantCannotAuthenticateUser(t *testing.T) {
+	grants := registrytoken.NewGrantStore()
+	token := grants.Issue("job", []registrytoken.RepoPermission{{Repo: "builds/job", Scope: "push"}}, time.Minute)
+	verifier := newTestVerifier(t, testJWTSecret).WithRegistryGrants(grants)
+	api := validatedAPI(t, verifier)
+	custom := JwtAuth(verifier, nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("registry grant reached an API handler") }))
+	for _, path := range []string{"/instances", "/instances/test/exec", "/instances/test/cp", "/instances/test/export"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rr := httptest.NewRecorder()
+		if path == "/instances" {
+			api.ServeHTTP(rr, req)
+		} else {
+			custom.ServeHTTP(rr, req)
+		}
+		require.Equal(t, http.StatusUnauthorized, rr.Code, path)
 	}
 }

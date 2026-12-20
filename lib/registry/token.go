@@ -52,7 +52,7 @@ type TokenHandler struct {
 }
 
 // NewTokenHandler creates a new token endpoint handler.
-// All clients must provide explicit credentials (Basic or Bearer auth with JWT).
+// All clients must provide explicit credentials (Basic or Bearer auth).
 func NewTokenHandler(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) *TokenHandler {
 	return &TokenHandler{
 		verifier: verifier,
@@ -66,8 +66,8 @@ func NewTokenHandler(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) 
 //   - service: the registry service name (optional)
 //
 // Authentication:
-//   - Basic auth: JWT as username (legacy) or password (identitytoken format)
-//   - Bearer auth: the JWT token directly
+//   - Basic auth: token as username (legacy) or password (identitytoken format)
+//   - Bearer auth: the token directly
 func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	log := logger.FromContext(r.Context())
 
@@ -86,6 +86,18 @@ func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		// Scope is advisory here, including for grants. Enforce it on the
+		// registry request so BuildKit can fall back to the upstream mirror.
+		if registrytoken.IsGrant(token) {
+			if _, ok := h.verifier.RegistryGrant(token); !ok {
+				h.writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid credentials")
+				return
+			}
+			h.verifier.RecordRegistryGrant(r.Context())
+			h.writeToken(w, token)
+			return
+		}
+
 		// Validate the JWT
 		claims, secretSigned, err := h.validateJWT(r.Context(), token)
 		if err != nil {
@@ -96,7 +108,7 @@ func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		// Check if requested scope is allowed by the token.
 		// If not, still return a valid token — the subsequent manifest request
-		// will get a 404 (not found) instead of 403. This is critical for BuildKit
+		// will get a 502 (mirror unavailable) instead of 403. This is critical for BuildKit
 		// mirror fallback: a 403 on the token endpoint is treated as a hard auth
 		// failure and prevents fallback to upstream registries like Docker Hub.
 		if scope != "" {
@@ -129,7 +141,7 @@ func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// IP-based fallback authentication has been removed.
-	// All clients must provide explicit credentials (Basic or Bearer auth with JWT).
+	// All clients must provide explicit credentials (Basic or Bearer auth).
 	// Builder VMs receive their registry token via the build config and should
 	// pass it via Basic auth (token as username, empty password).
 
@@ -140,8 +152,8 @@ func (h *TokenHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
 }
 
-// extractToken attempts to extract a JWT from the request.
-// Supports both Basic auth (JWT as username) and Bearer auth.
+// extractToken attempts to extract a token from the request.
+// Supports both Basic auth (token as username) and Bearer auth.
 func (h *TokenHandler) extractToken(r *http.Request) (string, string) {
 	authHeader := r.Header.Get("Authorization")
 	if authHeader == "" {
@@ -163,17 +175,17 @@ func (h *TokenHandler) extractToken(r *http.Request) (string, string) {
 			return "", ""
 		}
 		// Format is username:password
-		// JWT can be in username (our auth field format) OR password (identitytoken format)
+		// Token can be in username (our auth field format) OR password (identitytoken format)
 		// BuildKit sends identitytoken as password with empty username
 		credentials := strings.SplitN(string(decoded), ":", 2)
 		if len(credentials) == 0 {
 			return "", ""
 		}
-		// Try username first (our auth field format: "jwt:")
+		// Try username first (our auth field format: "token:")
 		if credentials[0] != "" {
 			return credentials[0], "basic"
 		}
-		// Fall back to password (identitytoken format: ":jwt")
+		// Fall back to password (identitytoken format: ":token")
 		if len(credentials) > 1 && credentials[1] != "" {
 			return credentials[1], "basic"
 		}

@@ -1,5 +1,4 @@
-// Package registrytoken mints and checks the JWTs that scope access to hypeman's
-// registry, for builder VMs and image publication.
+// Package registrytoken provides process-local build grants and scoped JWTs for image publication.
 package registrytoken
 
 import (
@@ -21,7 +20,6 @@ type RepoPermission struct {
 }
 
 // Claims contains the claims for a scoped registry access token.
-// These tokens are issued to builder VMs to grant limited access to specific repositories.
 type Claims struct {
 	jwt.RegisteredClaims
 
@@ -135,6 +133,9 @@ func (g *Generator) GenerateToken(buildID string, repoAccess []RepoPermission, t
 
 // ValidateToken parses and validates a registry token, returning the claims if valid.
 func (g *Generator) ValidateToken(tokenString string) (*Claims, error) {
+	if IsGrant(tokenString) {
+		return nil, fmt.Errorf("not a JWT")
+	}
 	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
 		// Validate signing method
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {

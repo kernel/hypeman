@@ -41,13 +41,7 @@ const userIDKey contextKey = "user_id"
 // It properly parses repository names (which can contain slashes) from /v2/ paths.
 var registryRouter = v2.Router()
 
-// RegistryTokenClaims contains the claims for a scoped registry access token.
-// This mirrors the type in lib/builds/registry_token.go to avoid circular imports.
-// RepoPermission defines access permissions for a specific repository
-type RepoPermission struct {
-	Repo  string `json:"repo"`
-	Scope string `json:"scope"`
-}
+type RepoPermission = registrytoken.RepoPermission
 
 type RegistryTokenClaims struct {
 	jwt.RegisteredClaims
@@ -257,7 +251,7 @@ func extractTokenFromAuth(authHeader string) (string, string, error) {
 			return "", "", fmt.Errorf("invalid basic auth encoding: %w", err)
 		}
 		// Split on colon to get username:password
-		// JWT can be in username (our auth field format) OR password (identitytoken format)
+		// Token can be in username (our auth field format) OR password (identitytoken format)
 		// BuildKit sends identitytoken as password with empty username
 		credentials := strings.SplitN(string(decoded), ":", 2)
 		if len(credentials) == 0 {
@@ -322,8 +316,8 @@ func isWriteOperation(method string) bool {
 // writeRegistryUnauthorized writes a 401 response with proper WWW-Authenticate header.
 // We use Bearer token flow because:
 // 1. BuildKit expects to receive a Bearer challenge with a token endpoint URL
-// 2. BuildKit will call /v2/token with Basic auth (JWT from docker config.json as username)
-// 3. Our token handler validates the JWT and returns it as a Bearer token
+// 2. BuildKit will call /v2/token with Basic auth (token from docker config.json as username)
+// 3. Our token handler validates the credential and returns it as a Bearer token
 // 4. BuildKit then retries the original request with the Bearer token
 func writeRegistryUnauthorized(w http.ResponseWriter, r *http.Request) {
 	// Build the token endpoint URL from the request
@@ -345,11 +339,18 @@ func writeRegistryUnauthorized(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, `{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}`)
 }
 
-// validateRegistryToken validates a registry-scoped JWT token and checks repository access.
+// validateRegistryToken validates a grant or registry-scoped JWT and checks repository access.
 // Returns the claims if valid, nil otherwise.
 func validateRegistryToken(ctx context.Context, tokenString string, verifier *jwtauth.Verifier, revoked *tokenrevocation.List, requestPath, method string) (*RegistryTokenClaims, error) {
 	if revoked.IsRevoked(tokenString) {
 		return nil, errTokenRevoked
+	}
+	if registrytoken.IsGrant(tokenString) {
+		grant, ok := verifier.RegistryGrant(tokenString)
+		if !ok {
+			return nil, fmt.Errorf("invalid registry grant")
+		}
+		return authorizeRegistryRequest(&RegistryTokenClaims{BuildID: grant.BuildID, RepoAccess: grant.RepoAccess}, requestPath, method)
 	}
 	// An access token is never a registry token. The caller verifies it once,
 	// as a user token.
@@ -367,6 +368,10 @@ func validateRegistryToken(ctx context.Context, tokenString string, verifier *jw
 		return nil, fmt.Errorf("invalid token")
 	}
 
+	return authorizeRegistryRequest(claims, requestPath, method)
+}
+
+func authorizeRegistryRequest(claims *RegistryTokenClaims, requestPath, method string) (*RegistryTokenClaims, error) {
 	// Check if this is a registry token (has repo_access or repos claim)
 	hasRepoAccess := len(claims.RepoAccess) > 0
 	hasLegacyRepos := len(claims.Repositories) > 0
@@ -507,7 +512,11 @@ func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(htt
 								"build_id", registryClaims.BuildID,
 								"repos", registryClaims.Repositories,
 								"scope", registryClaims.Scope)
-							verifier.RecordSecretSigned(r, jwtauth.KindBuilder, registryClaims.Subject, len(registryClaims.Permissions) > 0)
+							if registrytoken.IsGrant(token) {
+								verifier.RecordRegistryGrant(r.Context())
+							} else {
+								verifier.RecordSecretSigned(r, jwtauth.KindBuilder, registryClaims.Subject, len(registryClaims.Permissions) > 0)
+							}
 							ctx := context.WithValue(r.Context(), userIDKey, "builder-"+registryClaims.BuildID)
 							next.ServeHTTP(w, requestWithoutAuthorization(r, ctx))
 							return
@@ -530,6 +539,11 @@ func JwtAuth(verifier *jwtauth.Verifier, revoked *tokenrevocation.List) func(htt
 							w.Header().Set("Content-Type", "application/json")
 							w.WriteHeader(http.StatusBadGateway)
 							fmt.Fprintf(w, `{"errors":[{"code":"UNAVAILABLE","message":"image not mirrored"}]}`)
+							return
+						}
+
+						if registrytoken.IsGrant(token) {
+							writeRegistryUnauthorized(w, r)
 							return
 						}
 

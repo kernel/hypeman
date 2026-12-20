@@ -182,7 +182,7 @@ func TestCreateBuild_BuilderNotReady(t *testing.T) {
 // BuildKit GC bounds from the builder disk size into the guest config, and
 // leaves them zero for tmpfs-backed builds.
 func TestCreateBuild_GCBoundsWrittenForBuilder(t *testing.T) {
-	mgr, _, _, tempDir := setupTestManager(t)
+	mgr, tempDir := setupQueuedTestManager(t)
 	defer os.RemoveAll(tempDir)
 
 	ctx := context.Background()

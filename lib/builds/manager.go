@@ -24,6 +24,7 @@ import (
 	"github.com/kernel/hypeman/lib/instances"
 	"github.com/kernel/hypeman/lib/ocicache"
 	"github.com/kernel/hypeman/lib/paths"
+	"github.com/kernel/hypeman/lib/registrytoken"
 	"github.com/kernel/hypeman/lib/tags"
 	"github.com/kernel/hypeman/lib/volumes"
 	"github.com/nrednav/cuid2"
@@ -36,6 +37,7 @@ const (
 	releaseBuildMaxAttempts   = 5
 	releaseBuildRetryDelay    = time.Second
 	builderImageRetryInterval = 5 * time.Second
+	recoveryCleanupTimeout    = 2 * time.Minute
 )
 
 //go:embed images/generic/Dockerfile
@@ -109,9 +111,8 @@ type Config struct {
 	// DefaultTimeout is the default build timeout in seconds
 	DefaultTimeout int
 
-	// RegistrySecret is the secret used to sign registry access tokens
-	// This should be the same secret used by the registry middleware
-	RegistrySecret string
+	// RegistryGrants is shared with the local registry handlers.
+	RegistryGrants *registrytoken.GrantStore
 
 	// DockerSocket is the path to the Docker socket for building the builder image
 	DockerSocket string
@@ -155,10 +156,12 @@ type manager struct {
 	builderManager  builders.Manager
 	imageManager    images.Manager
 	secretProvider  SecretProvider
-	tokenGenerator  *RegistryTokenGenerator
+	mirrorImage     mirrorImageFunc
+	statusMu        sync.Mutex // serializes grant issuance and status changes with cancellation
 	logger          *slog.Logger
 	metrics         *Metrics
 	createMu        sync.Mutex
+	recovering      map[string]bool // guarded by createMu; recovery owns cleanup for these builds
 	builderReady    atomic.Bool
 	// pendingRecovered is set once RecoverPendingBuilds has re-enqueued
 	// persisted pending builds; until then BuilderHasBuilds also scans
@@ -185,6 +188,9 @@ func NewManager(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if config.RegistryGrants == nil {
+		return nil, errors.New("registry grant store is required")
+	}
 	if config.Retention <= 0 {
 		config.Retention = DefaultConfig().Retention
 	}
@@ -198,7 +204,7 @@ func NewManager(
 		builderManager:    builderMgr,
 		imageManager:      imageMgr,
 		secretProvider:    secretProvider,
-		tokenGenerator:    NewRegistryTokenGenerator(config.RegistrySecret),
+		mirrorImage:       images.MirrorBaseImage,
 		logger:            logger,
 		statusSubscribers: make(map[string][]chan BuildEvent),
 	}
@@ -512,87 +518,6 @@ func (m *manager) CreateBuild(ctx context.Context, req CreateBuildRequest, sourc
 		return nil, fmt.Errorf("store source: %w", err)
 	}
 
-	// Generate scoped registry token for this build
-	// Token grants per-repo access based on build type:
-	// - Regular builds: push to builds/{id}, push to cache/{tenant}, pull from cache/global/{runtime}
-	// - Admin builds: push to builds/{id}, push to cache/global/{runtime}
-	// - When ImageName is set, the server re-tags the image after the build completes
-	tokenTTL := time.Duration(policy.TimeoutSeconds) * time.Second
-	if tokenTTL < 30*time.Minute {
-		tokenTTL = 30 * time.Minute // Minimum 30 minutes
-	}
-
-	// The builder always pushes to builds/{id}. When image_name is set, the
-	// server re-tags the image after the push completes.
-	buildRepo := fmt.Sprintf("builds/%s", id)
-	repoAccess := []RepoPermission{
-		{Repo: buildRepo, Scope: "push"},
-	}
-
-	// If the Dockerfile uses base images from the internal registry, grant pull access
-	for _, baseRepo := range extractInternalBaseImageRepos(req.Dockerfile, m.config.RegistryURL) {
-		repoAccess = append(repoAccess, RepoPermission{
-			Repo:  baseRepo,
-			Scope: "pull",
-		})
-	}
-
-	if req.IsAdminBuild {
-		// Admin build: push access to global cache
-		if req.GlobalCacheKey != "" {
-			repoAccess = append(repoAccess, RepoPermission{
-				Repo:  fmt.Sprintf("cache/global/%s", req.GlobalCacheKey),
-				Scope: "push",
-			})
-		}
-	} else {
-		// Regular tenant build
-		// Pull access to global cache (if runtime specified)
-		if req.GlobalCacheKey != "" {
-			repoAccess = append(repoAccess, RepoPermission{
-				Repo:  fmt.Sprintf("cache/global/%s", req.GlobalCacheKey),
-				Scope: "pull",
-			})
-		}
-		// Push access to tenant cache (if cache scope specified)
-		if req.CacheScope != "" {
-			repoAccess = append(repoAccess, RepoPermission{
-				Repo:  fmt.Sprintf("cache/%s", req.CacheScope),
-				Scope: "push",
-			})
-		}
-	}
-
-	// Add pull access for base image repos so the builder agent can
-	// detect mirrored images via checkImageExistsInRegistry
-	dockerfileContent := req.Dockerfile
-	if dockerfileContent == "" {
-		tarballPath := m.paths.BuildSourceDir(id) + "/source.tar.gz"
-		if content, err := ExtractDockerfileFromTarball(tarballPath); err == nil {
-			dockerfileContent = content
-		}
-	}
-	if dockerfileContent != "" {
-		refs := ParseDockerfileFROMs(dockerfileContent)
-		seen := make(map[string]bool)
-		for _, ref := range refs {
-			repo := ref
-			if idx := strings.LastIndex(repo, ":"); idx > 0 {
-				repo = repo[:idx]
-			}
-			if !seen[repo] {
-				seen[repo] = true
-				repoAccess = append(repoAccess, RepoPermission{Repo: repo, Scope: "pull"})
-			}
-		}
-	}
-
-	registryToken, err := m.tokenGenerator.GenerateToken(id, repoAccess, tokenTTL)
-	if err != nil {
-		deleteBuild(m.paths, id)
-		return nil, fmt.Errorf("generate registry token: %w", err)
-	}
-
 	// Write build config for the builder agent
 	buildConfig := &BuildConfig{
 		JobID:                       id,
@@ -600,7 +525,6 @@ func (m *manager) CreateBuild(ctx context.Context, req CreateBuildRequest, sourc
 
 		BaseImageDigest:  req.BaseImageDigest,
 		RegistryURL:      m.config.RegistryURL,
-		RegistryToken:    registryToken,
 		RegistryInsecure: m.config.RegistryInsecure,
 		RegistryCACert:   m.config.RegistryCACert,
 		CacheScope:       req.CacheScope,
@@ -760,7 +684,16 @@ func (m *manager) runBuild(ctx context.Context, id string, req CreateBuildReques
 	m.logger.Info("starting build", "id", id)
 
 	// Update status to building
-	m.updateStatus(id, StatusBuilding, nil)
+	if _, err := m.updateStatus(id, StatusBuilding, nil); err != nil {
+		if !errors.Is(err, errBuildCompleted) {
+			msg := fmt.Sprintf("set build status to building: %v", err)
+			m.updateBuildComplete(id, StatusFailed, nil, &msg, nil, nil)
+			if m.metrics != nil {
+				m.metrics.RecordBuild(ctx, "failed", time.Since(start))
+			}
+		}
+		return
+	}
 
 	// Create timeout context
 	buildCtx, cancel := context.WithTimeout(ctx, time.Duration(policy.TimeoutSeconds)*time.Second)
@@ -925,34 +858,25 @@ func (m *manager) executeBuild(ctx context.Context, id string, req CreateBuildRe
 
 	// Create config volume with build.json for the builder agent
 	configVolID := fmt.Sprintf("build-config-%s", id)
-	configVolPath, err := m.createBuildConfigVolume(id, configVolID)
-	if err != nil {
-		return nil, fmt.Errorf("create config volume: %w", err)
-	}
-	defer os.Remove(configVolPath) // Clean up the config disk file
-
-	// Register the config volume with the volume manager
 	_, err = m.volumeManager.CreateVolume(ctx, volumes.CreateVolumeRequest{
 		Id:     &configVolID,
 		Name:   configVolID,
 		SizeGb: 1,
 	})
 	if err != nil {
-		// If volume creation fails, try to use the disk file directly
-		// by copying it to the expected location
-		volPath := m.paths.VolumeData(configVolID)
-		if copyErr := copyFile(configVolPath, volPath); copyErr != nil {
-			return nil, fmt.Errorf("setup config volume: %w", copyErr)
-		}
-	} else {
-		// Copy our config disk over the empty volume
-		volPath := m.paths.VolumeData(configVolID)
-		if err := copyFile(configVolPath, volPath); err != nil {
-			m.volumeManager.DeleteVolume(context.Background(), configVolID)
-			return nil, fmt.Errorf("write config to volume: %w", err)
-		}
+		return nil, fmt.Errorf("create config volume: %w", err)
 	}
 	defer m.volumeManager.DeleteVolume(context.Background(), configVolID)
+
+	ttl := max(30*time.Minute, time.Duration(policy.TimeoutSeconds)*time.Second)
+	token, err := m.issueGrant(id, m.buildRepoAccess(id, &req), ttl)
+	if err != nil {
+		return nil, err
+	}
+	defer m.config.RegistryGrants.RevokeBuild(id)
+	if err := m.writeGuestConfig(ctx, id, configVolID, token); err != nil {
+		return nil, fmt.Errorf("write config volume: %w", err)
+	}
 
 	// When the build targets a builder, hold it for the duration of the VM
 	// execution and attach its persistent cache disk as the BuildKit root.
@@ -1024,16 +948,10 @@ func (m *manager) executeBuild(ctx context.Context, id string, req CreateBuildRe
 		return nil, fmt.Errorf("create builder instance: %w", err)
 	}
 
-	// Update metadata with builder instance
-	if meta, err := readMetadata(m.paths, id); err == nil {
-		meta.BuilderInstance = &inst.Id
-		writeMetadata(m.paths, meta)
+	defer m.instanceManager.DeleteInstance(context.Background(), inst.Id)
+	if err := m.recordBuilderInstance(id, inst.Id); err != nil {
+		return nil, fmt.Errorf("record builder instance: %w", err)
 	}
-
-	// Ensure cleanup
-	defer func() {
-		m.instanceManager.DeleteInstance(context.Background(), inst.Id)
-	}()
 
 	// Wait for build result via vsock
 	// The builder agent will send the result when complete
@@ -1204,16 +1122,57 @@ func (m *manager) waitForResult(ctx context.Context, buildID string, inst *insta
 	}
 }
 
+// Cancellation may race a mirror, dispatch or VM creation. Never issue a
+// replacement grant or overwrite a cancellation after revoking the first one.
+func (m *manager) issueGrant(id string, access []RepoPermission, ttl time.Duration) (string, error) {
+	m.statusMu.Lock()
+	defer m.statusMu.Unlock()
+	meta, err := readMetadata(m.paths, id)
+	if err != nil {
+		return "", err
+	}
+	if meta.Status == StatusCancelled {
+		return "", context.Canceled
+	}
+	return m.config.RegistryGrants.Issue(id, access, ttl), nil
+}
+
+func (m *manager) recordBuilderInstance(id, instanceID string) error {
+	m.statusMu.Lock()
+	defer m.statusMu.Unlock()
+	meta, err := readMetadata(m.paths, id)
+	if err != nil {
+		return err
+	}
+	if meta.Status == StatusCancelled {
+		return context.Canceled
+	}
+	meta.BuilderInstance = &instanceID
+	return writeMetadata(m.paths, meta)
+}
+
+var errBuildCompleted = errors.New("build already completed")
+
 // updateStatus updates the build status
-func (m *manager) updateStatus(id string, status string, err error) error {
+func (m *manager) updateStatus(id string, status string, err error) (*buildMetadata, error) {
+	m.statusMu.Lock()
+	defer m.statusMu.Unlock()
 	meta, readErr := readMetadata(m.paths, id)
 	if readErr != nil {
 		m.logger.Error("read metadata for status update", "id", id, "error", readErr)
-		return readErr
+		return nil, readErr
 	}
 
+	if meta.Status == StatusReady || meta.Status == StatusFailed || meta.Status == StatusCancelled {
+		return nil, fmt.Errorf("%w with status: %s", errBuildCompleted, meta.Status)
+	}
 	meta.Status = status
+	if status == StatusQueued {
+		meta.BuilderInstance = nil
+		meta.StartedAt = nil
+	}
 	if status == StatusCancelled {
+		m.config.RegistryGrants.RevokeBuild(id)
 		now := time.Now()
 		meta.CompletedAt = &now
 	}
@@ -1228,7 +1187,7 @@ func (m *manager) updateStatus(id string, status string, err error) error {
 
 	if writeErr := writeMetadata(m.paths, meta); writeErr != nil {
 		m.logger.Error("write metadata for status update", "id", id, "error", writeErr)
-		return writeErr
+		return nil, writeErr
 	}
 	if status == StatusCancelled {
 		m.removeSource(id)
@@ -1236,11 +1195,13 @@ func (m *manager) updateStatus(id string, status string, err error) error {
 
 	// Notify subscribers of status change
 	m.notifyStatusChange(id, status)
-	return nil
+	return meta, nil
 }
 
 // updateBuildComplete updates the build with final results
 func (m *manager) updateBuildComplete(id string, status string, digest *string, errMsg *string, provenance *BuildProvenance, durationMS *int64) {
+	m.statusMu.Lock()
+	defer m.statusMu.Unlock()
 	m.releaseRegistryCredentials(id)
 	meta, readErr := readMetadata(m.paths, id)
 	if readErr != nil {
@@ -1373,44 +1334,56 @@ func (m *manager) ListBuilds(ctx context.Context) ([]*Build, error) {
 	return builds, nil
 }
 
-// CancelBuild cancels a pending build
+// CancelBuild cancels a pending or running build
 func (m *manager) CancelBuild(ctx context.Context, id string) error {
-	meta, err := readMetadata(m.paths, id)
+	builder, err := m.markCancelled(id)
 	if err != nil {
 		return err
 	}
+	m.releaseRegistryCredentials(id)
+	if builder != nil {
+		m.instanceManager.DeleteInstance(ctx, *builder)
+	}
+	return nil
+}
 
+// Serialize with recovery, but don't hold the submission lock during VM deletion.
+func (m *manager) markCancelled(id string) (*string, error) {
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+	if m.recovering[id] {
+		// The job is not in the queue yet. Recovery will finish deleting its
+		// resources even if cancellation wins the status transition.
+		_, err := m.updateStatus(id, StatusCancelled, nil)
+		return nil, err
+	}
+	meta, err := readMetadata(m.paths, id)
+	if err != nil {
+		return nil, err
+	}
 	switch meta.Status {
 	case StatusQueued:
 		cancelled, err := m.queue.Cancel(id, func() error {
-			return m.updateStatus(id, StatusCancelled, nil)
+			_, err := m.updateStatus(id, StatusCancelled, nil)
+			return err
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !cancelled {
-			return ErrBuildInProgress // Was already picked up
+			return nil, ErrBuildInProgress
 		}
-		m.releaseRegistryCredentials(id)
-		return nil
-
+		return nil, nil
 	case StatusBuilding, StatusPushing:
-		// Can't cancel a running build easily
-		// Would need to terminate the builder instance
-		if meta.BuilderInstance != nil {
-			m.instanceManager.DeleteInstance(ctx, *meta.BuilderInstance)
+		cancelled, err := m.updateStatus(id, StatusCancelled, nil)
+		if err != nil {
+			return nil, err
 		}
-		err := m.updateStatus(id, StatusCancelled, nil)
-		if err == nil {
-			m.releaseRegistryCredentials(id)
-		}
-		return err
-
+		return cancelled.BuilderInstance, nil
 	case StatusReady, StatusFailed, StatusCancelled:
-		return fmt.Errorf("build already completed with status: %s", meta.Status)
-
+		return nil, fmt.Errorf("%w with status: %s", errBuildCompleted, meta.Status)
 	default:
-		return fmt.Errorf("unknown build status: %s", meta.Status)
+		return nil, fmt.Errorf("unknown build status: %s", meta.Status)
 	}
 }
 
@@ -1595,78 +1568,146 @@ func (m *manager) StreamBuildEvents(ctx context.Context, id string, follow bool)
 
 // RecoverPendingBuilds recovers builds that were interrupted on restart
 func (m *manager) RecoverPendingBuilds() {
-	pending, err := listPendingBuilds(m.paths)
-	if err != nil {
-		m.logger.Error("list pending builds for recovery", "error", err)
+	pending, ok := m.recoverySnapshot()
+	if !ok {
 		return
 	}
-
+	recovered := 0
 	for _, meta := range pending {
-		meta := meta // Shadow loop variable for closure capture
 		m.logger.Info("recovering build", "id", meta.ID, "status", meta.Status)
-		if meta.Request != nil && meta.Request.RequiresRegistryCredentials {
-			if _, _, err := m.borrowRegistryCredentials(meta.ID); err == nil {
-				continue // Already queued in this process with live credentials.
-			}
-			if meta.BuilderInstance != nil {
-				if err := m.instanceManager.DeleteInstance(context.Background(), *meta.BuilderInstance); err != nil {
-					m.logger.Error("delete interrupted credentialed builder", "id", meta.ID, "error", err)
-				}
-			}
-			errMsg := errRegistryCredentialsUnavailable.Error()
-			m.updateBuildComplete(meta.ID, StatusFailed, nil, &errMsg, nil, nil)
-			continue
-		}
-
-		// Re-enqueue the build
-		if meta.Request != nil {
-			// Regenerate registry token since the original token may have expired
-			// during server downtime. Token TTL is minimum 30 minutes.
-			if err := m.refreshBuildToken(meta.ID, meta.Request); err != nil {
-				m.logger.Error("failed to refresh registry token for recovered build",
-					"id", meta.ID, "error", err)
-				// Mark the build as failed since we can't refresh the token
-				errMsg := fmt.Sprintf("failed to refresh registry token on recovery: %v", err)
-				m.updateBuildComplete(meta.ID, StatusFailed, nil, &errMsg, nil, nil)
-				continue
-			}
-
-			m.queue.EnqueueSerial(meta.ID, *meta.Request, meta.Request.BuilderID, func() {
-				policy := DefaultBuildPolicy()
-				if meta.Request.BuildPolicy != nil {
-					policy = *meta.Request.BuildPolicy
-				}
-				m.runBuild(context.Background(), meta.ID, *meta.Request, &policy)
-			})
+		if m.recoverBuild(meta) {
+			recovered++
 		}
 	}
-
-	if len(pending) > 0 {
-		m.logger.Info("recovered pending builds", "count", len(pending))
+	if recovered > 0 {
+		m.logger.Info("recovered pending builds", "count", recovered)
 	}
 	m.pendingRecovered.Store(true)
 }
 
-// refreshBuildToken regenerates the registry token for a build and updates the config file
-func (m *manager) refreshBuildToken(buildID string, req *CreateBuildRequest) error {
-	// Read existing build config
-	config, err := readBuildConfig(m.paths, buildID)
+func (m *manager) recoverySnapshot() ([]*buildMetadata, bool) {
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+	if len(m.recovering) != 0 {
+		return nil, false
+	}
+	// Builds can be submitted while the builder image is being prepared.
+	// Exclude those jobs before touching any of their live instances or volumes.
+	live := m.queue.buildIDs()
+	pending, err := listPendingBuilds(m.paths)
 	if err != nil {
-		return fmt.Errorf("read build config: %w", err)
+		m.logger.Error("list pending builds for recovery", "error", err)
+		return nil, false
 	}
+	m.recovering = make(map[string]bool)
+	interrupted := pending[:0]
+	for _, meta := range pending {
+		if !live[meta.ID] {
+			m.recovering[meta.ID] = true
+			interrupted = append(interrupted, meta)
+		}
+	}
+	return interrupted, true
+}
 
-	// Determine token TTL from build policy
-	policy := DefaultBuildPolicy()
-	if req.BuildPolicy != nil {
-		policy = *req.BuildPolicy
-		policy.ApplyDefaults()
-	}
-	tokenTTL := time.Duration(policy.TimeoutSeconds) * time.Second
-	if tokenTTL < 30*time.Minute {
-		tokenTTL = 30 * time.Minute // Minimum 30 minutes
-	}
+func (m *manager) recoverBuild(meta *buildMetadata) bool {
+	err := m.prepareRecovery(meta)
 
-	// Generate per-repo access list (same logic as CreateBuild)
+	// Cancellation sees either a recovering job or a queued one. updateStatus
+	// re-reads the status under statusMu in case the job was cancelled during cleanup.
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+	delete(m.recovering, meta.ID)
+	if err == nil {
+		_, err = m.updateStatus(meta.ID, StatusQueued, nil)
+	}
+	if errors.Is(err, errBuildCompleted) {
+		return false
+	}
+	if err != nil {
+		errMsg := fmt.Sprintf("recover build: %v", err)
+		m.logger.Error("build recovery failed", "id", meta.ID, "error", err)
+		m.updateBuildComplete(meta.ID, StatusFailed, nil, &errMsg, nil, nil)
+		return false
+	}
+	req := *meta.Request
+	m.queue.EnqueueSerial(meta.ID, req, req.BuilderID, func() {
+		policy := DefaultBuildPolicy()
+		if req.BuildPolicy != nil {
+			policy = *req.BuildPolicy
+			policy.ApplyDefaults()
+		}
+		m.runBuild(context.Background(), meta.ID, req, &policy)
+	})
+	return true
+}
+
+// A crash can leave a builder running before its ID is saved. Only trust an
+// exact ID with the expected name and the job's exclusive source mount.
+func (m *manager) interruptedBuilder(ctx context.Context, id string) (*string, error) {
+	source, err := m.volumeManager.GetVolume(ctx, "build-source-"+id)
+	if errors.Is(err, volumes.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(source.Attachments) == 0 {
+		return nil, nil
+	}
+	holder := source.Attachments[0]
+	if len(source.Attachments) != 1 || holder.MountPath != "/src" || holder.Readonly {
+		return nil, errors.New("unexpected source attachment")
+	}
+	inst, err := m.instanceManager.GetInstance(ctx, holder.InstanceID)
+	if errors.Is(err, instances.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if inst.Id != holder.InstanceID || inst.Name != "builder-"+id {
+		return nil, errors.New("source held by another instance")
+	}
+	return &inst.Id, nil
+}
+
+func deleteForRecovery(remove func(context.Context, string) error, id string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), recoveryCleanupTimeout)
+	defer cancel()
+	return remove(ctx, id)
+}
+
+func (m *manager) prepareRecovery(meta *buildMetadata) error {
+	if meta.BuilderInstance == nil && meta.Status != StatusQueued {
+		ctx, cancel := context.WithTimeout(context.Background(), recoveryCleanupTimeout)
+		id, err := m.interruptedBuilder(ctx, meta.ID)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("identify interrupted builder: %w", err)
+		}
+		meta.BuilderInstance = id
+	}
+	if meta.BuilderInstance != nil {
+		if err := deleteForRecovery(m.instanceManager.DeleteInstance, *meta.BuilderInstance); err != nil && !errors.Is(err, instances.ErrNotFound) {
+			return fmt.Errorf("delete interrupted builder: %w", err)
+		}
+	}
+	for _, volumeID := range []string{"build-source-" + meta.ID, "build-config-" + meta.ID} {
+		if err := deleteForRecovery(m.volumeManager.DeleteVolume, volumeID); err != nil && !errors.Is(err, volumes.ErrNotFound) {
+			return fmt.Errorf("delete interrupted volume %s: %w", volumeID, err)
+		}
+	}
+	if meta.Request == nil {
+		return errors.New("missing build request")
+	}
+	if meta.Request.RequiresRegistryCredentials {
+		return errRegistryCredentialsUnavailable
+	}
+	return nil
+}
+
+func (m *manager) buildRepoAccess(buildID string, req *CreateBuildRequest) []RepoPermission {
 	buildRepo := fmt.Sprintf("builds/%s", buildID)
 	repoAccess := []RepoPermission{
 		{Repo: buildRepo, Scope: "push"},
@@ -1728,22 +1769,7 @@ func (m *manager) refreshBuildToken(buildID string, req *CreateBuildRequest) err
 		}
 	}
 
-	// Generate fresh registry token
-	registryToken, err := m.tokenGenerator.GenerateToken(buildID, repoAccess, tokenTTL)
-	if err != nil {
-		return fmt.Errorf("generate registry token: %w", err)
-	}
-
-	// Update config with new token
-	config.RegistryToken = registryToken
-
-	// Write updated config back to disk
-	if err := writeBuildConfig(m.paths, buildID, config); err != nil {
-		return fmt.Errorf("write build config: %w", err)
-	}
-
-	m.logger.Debug("refreshed registry token for recovered build", "id", buildID)
-	return nil
+	return repoAccess
 }
 
 // Helper functions
@@ -1752,27 +1778,29 @@ func readFile(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-// createBuildConfigVolume creates an ext4 disk containing the build.json config file
-// Returns the path to the disk file
-func (m *manager) createBuildConfigVolume(buildID, volID string) (string, error) {
-	// Read the build config
-	configPath := m.paths.BuildConfig(buildID)
-	configData, err := os.ReadFile(configPath)
+// writeGuestConfig writes the grant only to the builder's disposable config volume.
+func (m *manager) writeGuestConfig(ctx context.Context, buildID, volID, token string) error {
+	config, err := readBuildConfig(m.paths, buildID)
 	if err != nil {
-		return "", fmt.Errorf("read build config: %w", err)
+		return fmt.Errorf("read build config: %w", err)
+	}
+	config.RegistryToken = token
+	configData, err := json.Marshal(config)
+	if err != nil {
+		return fmt.Errorf("encode build config: %w", err)
 	}
 
 	// Create temp directory with config file
 	tmpDir, err := os.MkdirTemp("", "hypeman-build-config-*")
 	if err != nil {
-		return "", fmt.Errorf("create temp dir: %w", err)
+		return fmt.Errorf("create temp dir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
 	// Write build.json to temp directory
 	buildJSONPath := filepath.Join(tmpDir, "build.json")
 	if err := os.WriteFile(buildJSONPath, configData, 0644); err != nil {
-		return "", fmt.Errorf("write build.json: %w", err)
+		return fmt.Errorf("write build.json: %w", err)
 	}
 
 	// Also write a metadata file for debugging
@@ -1784,14 +1812,13 @@ func (m *manager) createBuildConfigVolume(buildID, volID string) (string, error)
 	metadataPath := filepath.Join(tmpDir, "metadata.json")
 	os.WriteFile(metadataPath, metadataData, 0644)
 
-	// Create ext4 disk from the directory
-	diskPath := filepath.Join(os.TempDir(), fmt.Sprintf("build-config-%s.ext4", buildID))
-	_, err = images.ExportRootfs(tmpDir, diskPath, images.FormatExt4)
-	if err != nil {
-		return "", fmt.Errorf("create config disk: %w", err)
+	// Restrict the directory, not the disk: jailed hypervisors read a
+	// hard link to the read-only disk under a different UID.
+	if err := os.Chmod(m.paths.VolumeDir(volID), 0700); err != nil {
+		return fmt.Errorf("restrict guest config directory: %w", err)
 	}
-
-	return diskPath, nil
+	_, err = images.ExportRootfsWithContext(ctx, tmpDir, m.paths.VolumeData(volID), images.FormatExt4)
+	return err
 }
 
 // extractInternalBaseImageRepos parses the Dockerfile's FROM lines and returns
@@ -1851,18 +1878,4 @@ func extractInternalBaseImageRepos(dockerfile, registryURL string) []string {
 	}
 
 	return repos
-}
-
-// copyFile copies a file from src to dst
-func copyFile(src, dst string) error {
-	// Ensure parent directory exists
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-		return err
-	}
-
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(dst, data, 0644)
 }
