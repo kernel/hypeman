@@ -215,12 +215,13 @@ func (m *manager) SetupHTB(ctx context.Context, capacityBps int64) error {
 	return m.setupBridgeHTB(ctx, m.config.Network.BridgeName, capacityBps)
 }
 
-// GetUploadBurstMultiplier returns the configured multiplier for upload burst ceiling.
-// Defaults to 4 if not configured.
+// GetDNSServer returns the DNS server guests are configured with.
 func (m *manager) GetDNSServer() string {
 	return m.config.Network.DNSServer
 }
 
+// GetUploadBurstMultiplier returns the configured multiplier for upload burst ceiling.
+// Defaults to 4 if not configured.
 func (m *manager) GetUploadBurstMultiplier() int {
 	if m.config.Network.UploadBurstMultiplier < 1 {
 		return DefaultUploadBurstMultiplier

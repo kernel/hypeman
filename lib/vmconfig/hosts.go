@@ -1,21 +1,22 @@
 package vmconfig
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
-// SetHostsEntry returns /etc/hosts content with name mapped to ip. It replaces the
-// lines that map only name, as this function writes them, and keeps every other line.
-func SetHostsEntry(hosts, name, ip string) string {
-	var out strings.Builder
-	for line := range strings.SplitSeq(hosts, "\n") {
-		entry, _, _ := strings.Cut(line, "#")
-		if fields := strings.Fields(entry); len(fields) == 2 && fields[1] == name {
-			continue
-		}
-		if line == "" {
-			continue
-		}
-		out.WriteString(line + "\n")
-	}
-	out.WriteString(ip + " " + name + "\n")
-	return out.String()
+// EgressProxyHost is the name a guest reaches the egress proxy at when guests have
+// different gateways. Its /etc/hosts maps the name to its own gateway, which a fork can
+// repoint without changing its processes' proxy settings.
+const EgressProxyHost = "hypeman-egress"
+
+// SetEgressProxyHost returns /etc/hosts content with EgressProxyHost mapped to ip,
+// replacing an earlier mapping. The entry goes first, since resolvers take the first
+// match.
+func SetEgressProxyHost(hosts, ip string) string {
+	lines := slices.DeleteFunc(strings.Split(hosts, "\n"), func(line string) bool {
+		fields := strings.Fields(line)
+		return len(fields) == 2 && fields[1] == EgressProxyHost
+	})
+	return ip + " " + EgressProxyHost + "\n" + strings.Join(lines, "\n")
 }

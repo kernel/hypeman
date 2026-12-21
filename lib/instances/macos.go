@@ -270,7 +270,7 @@ func macOSDiskParents(stored *StoredMetadata) []string {
 }
 
 // usesLinuxNetwork reports whether the instance's network is a hypeman TAP
-// allocation. Networked vz guests get their own vmnet network instead.
+// allocation or, on macOS, an address on VZ's shared NAT.
 func (s *StoredMetadata) usesLinuxNetwork() bool {
 	return s.NetworkEnabled && !s.usesVmnetNetwork()
 }
@@ -279,8 +279,23 @@ func (s *StoredMetadata) usesLinuxNetwork() bool {
 // guest restored from a snapshot keeps the MAC it was saved with, so clones of one
 // guest share a MAC and must not share a network.
 func (s *StoredMetadata) usesVmnetNetwork() bool {
+	return s.NetworkEnabled && (s.MacOS != nil || s.Vmnet)
+}
+
+// isNetworkedVZLinux reports a guest that belongs on its own vmnet network, whether or
+// not it is on one yet.
+func (s *StoredMetadata) isNetworkedVZLinux() bool {
 	caps, _ := hypervisor.CapabilitiesForType(s.HypervisorType)
-	return s.NetworkEnabled && (s.MacOS != nil || (caps.RequiresPerGuestVmnet && !s.SharedNAT))
+	return s.NetworkEnabled && s.MacOS == nil && caps.RequiresPerGuestVmnet
+}
+
+// moveToVmnet moves a vz Linux guest on the shared NAT to its own vmnet network, where
+// it gets a new address. Other guests are unchanged.
+func (s *StoredMetadata) moveToVmnet() {
+	if s.isNetworkedVZLinux() && !s.Vmnet {
+		s.Vmnet = true
+		s.IP = ""
+	}
 }
 
 // applyVmnetNetwork gives a vmnet-networked guest its MAC and, if it has none, an

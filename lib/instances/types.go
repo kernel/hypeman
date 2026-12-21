@@ -183,9 +183,10 @@ type StoredMetadata struct {
 	// the image platform differs from the host; not a user-facing field.
 	EnableRosetta bool
 
-	// SharedNAT keeps a networked vz Linux guest on VZ's shared NAT instead of its
-	// own vmnet network. Internal only; set for builder VMs.
-	SharedNAT bool
+	// Vmnet records that a vz Linux guest is on its own vmnet network. It is unset for
+	// builder VMs on VZ's shared NAT, and for guests an older hypeman put there, which
+	// stay until their next cold start.
+	Vmnet bool
 
 	// Snapshot policy defaults for this instance.
 	SnapshotPolicy *SnapshotPolicy

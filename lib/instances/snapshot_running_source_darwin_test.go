@@ -147,5 +147,5 @@ func TestVZRunningSnapshotRoundTrip(t *testing.T) {
 	require.Equal(t, 0, code)
 	assert.Equal(t, marker, strings.TrimSpace(forkOut), "restored fork must carry the source's guest state from the running-source snapshot")
 	assert.Equal(t, srcInst.MAC, forkInst.MAC, "a vz machine state restores only with its saved NIC MAC")
-	requireVZGatewayReachable(t, ctx, forkInst)
+	requireVZNetwork(t, ctx, forkInst)
 }

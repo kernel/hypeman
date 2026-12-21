@@ -56,6 +56,13 @@ func (m *manager) forkInstance(ctx context.Context, id string, req ForkInstanceR
 		return nil, "", false, err
 	}
 
+	// Refuse before a running source is put in standby.
+	if targetState != StateStopped && (source.State == StateStandby || source.State == StateRunning && req.FromRunning) {
+		if err := source.checkForkFromMemory(); err != nil {
+			return nil, "", false, err
+		}
+	}
+
 	switch source.State {
 	case StateRunning:
 		if !req.FromRunning {
@@ -323,9 +330,7 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 		forkMeta.VsockCID = generateVsockCID(forkID)
 	}
 
-	if err := clearForkNetworkIdentity(&forkMeta, source.State == StateStandby, m.staysOnLegacyNAT(&forkMeta)); err != nil {
-		return nil, false, err
-	}
+	clearForkNetworkIdentity(&forkMeta, source.State == StateStandby)
 	if err := prepareMacOSClone(&forkMeta); err != nil {
 		return nil, false, err
 	}
@@ -660,31 +665,35 @@ func cloneStoredMetadataWithoutPendingStandbyCompression(src StoredMetadata) Sto
 	return dst
 }
 
-// clearForkNetworkIdentity clears a fork's inherited network identity. A stopped fork
-// gets a new one on start, and a standby fork's restore allocates one. A vz machine
-// state restores only with the NIC MAC it was saved with, so a vmnet standby fork
-// keeps the MAC and gets its own vmnet network instead, even if its source was on
-// the shared NAT, where the two would share a MAC. The guest agent moves the guest
-// to that network after resume, so a Linux guest without it can't be forked from
-// memory, and neither can one whose source stays on the shared NAT until its next
-// cold start (see staysOnLegacyNAT).
-func clearForkNetworkIdentity(fork *StoredMetadata, fromStandby, legacyNAT bool) error {
-	if fromStandby && legacyNAT {
-		return fmt.Errorf("%w: this guest was saved on the shared NAT; stop and start it before forking it from memory", ErrNotSupported)
-	}
-	fork.SharedNAT = false
-	if !fork.NetworkEnabled {
+// checkForkFromMemory refuses forks of a guest's memory that could not use their own
+// vmnet network: only the guest agent can give the fork its address, and the processes
+// of an egress guest on the shared NAT have the proxy's address there.
+func (s *StoredMetadata) checkForkFromMemory() error {
+	if !s.isNetworkedVZLinux() {
 		return nil
 	}
-	fork.IP = ""
-	if !fromStandby || !fork.usesVmnetNetwork() {
-		fork.MAC = ""
-		return nil
-	}
-	if fork.MacOS == nil && fork.SkipGuestAgent {
+	if s.SkipGuestAgent {
 		return fmt.Errorf("%w: a networked vz guest without the guest agent can be forked only while stopped", ErrNotSupported)
 	}
+	if !s.Vmnet && s.NetworkEgress != nil && s.NetworkEgress.Enabled {
+		return fmt.Errorf("%w: this guest uses the egress proxy on the shared NAT; stop and start it before forking it from memory", ErrNotSupported)
+	}
 	return nil
+}
+
+// clearForkNetworkIdentity clears a fork's inherited network identity. A stopped fork
+// gets a new one on start, and a standby fork's restore allocates one. A vz machine
+// state restores only with the NIC MAC it was saved with, so a vz standby fork keeps
+// the MAC and moves to its own vmnet network.
+func clearForkNetworkIdentity(fork *StoredMetadata, fromStandby bool) {
+	if !fork.NetworkEnabled {
+		return
+	}
+	fork.moveToVmnet()
+	fork.IP = ""
+	if !fromStandby || !fork.isNetworkedVZLinux() {
+		fork.MAC = ""
+	}
 }
 
 func cloneStoredMetadataForSnapshot(src StoredMetadata) StoredMetadata {

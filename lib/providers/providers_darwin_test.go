@@ -39,7 +39,7 @@ func TestBuilderRegistryURLUsesDarwinEffectiveGateway(t *testing.T) {
 		"registry.example.com:443":     false,
 		"https://registry.example.com": false,
 	} {
-		onNAT, err := registryOnDefaultNetwork(registryURL, networkManager)
+		onNAT, err := registryAtDefaultGateway(registryURL, networkManager)
 		require.NoError(t, err)
 		assert.Equal(t, want, onNAT, registryURL)
 	}

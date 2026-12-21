@@ -65,7 +65,7 @@ func rewriteSnapshotManifestForFork(manifestPath string, req hypervisor.ForkPrep
 	// VZ machine-state restore fails with "invalid argument" when the NIC MAC
 	// differs from the saved one, so a fork keeps the MAC and moves to its own
 	// vmnet network instead.
-	if req.Network != nil && req.Network.Vmnet && req.Network.IP != "" && len(manifest.ShimConfig.Networks) == 1 {
+	if req.Network != nil && req.Network.Vmnet && len(manifest.ShimConfig.Networks) == 1 {
 		manifest.ShimConfig.Networks[0].IPv4Address = req.Network.IP
 		manifest.ShimConfig.Networks[0].IPv4Subnet = guestSubnet(req.Network.IP, req.Network.Netmask)
 	}

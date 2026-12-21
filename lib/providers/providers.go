@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/netip"
 	"os"
 	"strconv"
@@ -438,7 +437,7 @@ func ProvideBuildManager(p *paths.Paths, cfg *config.Config, instanceManager ins
 	if registryURL != cfg.Registry.URL {
 		log.Info("resolved registry URL for builder VMs", "original", cfg.Registry.URL, "resolved", registryURL)
 	}
-	builderSharedNAT, err := registryOnDefaultNetwork(registryURL, networkManager)
+	builderSharedNAT, err := registryAtDefaultGateway(registryURL, networkManager)
 	if err != nil {
 		return nil, err
 	}
@@ -496,25 +495,15 @@ func builderRegistryURL(configuredURL string, networkManager network.Manager) (s
 	return defaultNetwork.Gateway + ":" + port, nil
 }
 
-// registryOnDefaultNetwork reports whether the registry address is on the default
-// network, such as its gateway. On macOS that network is VZ's shared NAT, which a
-// builder VM must be on to reach it.
-func registryOnDefaultNetwork(registryURL string, networkManager network.Manager) (bool, error) {
-	host := strings.TrimPrefix(strings.TrimPrefix(registryURL, "https://"), "http://")
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return false, nil
-	}
+// registryAtDefaultGateway reports whether the registry is at the default network's
+// gateway. On macOS that network is VZ's shared NAT, which a builder VM must be on to
+// reach it.
+func registryAtDefaultGateway(registryURL string, networkManager network.Manager) (bool, error) {
 	defaultNetwork, err := networkManager.EffectiveDefaultNetwork()
 	if err != nil {
 		return false, fmt.Errorf("get effective default network for builder network: %w", err)
 	}
-	subnet, err := netip.ParsePrefix(defaultNetwork.Subnet)
-	if err != nil {
-		return false, fmt.Errorf("parse default network subnet %q: %w", defaultNetwork.Subnet, err)
-	}
-	return subnet.Contains(addr), nil
+	host := strings.TrimPrefix(strings.TrimPrefix(registryURL, "https://"), "http://")
+	host, _, _ = strings.Cut(host, ":")
+	return host == defaultNetwork.Gateway, nil
 }

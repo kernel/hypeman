@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,8 +17,10 @@ func setupEgressProxy(log *Logger, cfg *vmconfig.Config) error {
 	if cfg == nil || cfg.EgressProxy == nil || !cfg.EgressProxy.Enabled {
 		return nil
 	}
-	if err := addEgressProxyHost(cfg.EgressProxy); err != nil {
-		return err
+	if cfg.EgressProxy.HostIP != "" {
+		if err := addEgressProxyHost(cfg.EgressProxy.HostIP); err != nil {
+			return err
+		}
 	}
 	if cfg.EgressProxy.CACertPEM == "" {
 		return nil
@@ -51,20 +52,13 @@ func lookupUpdateCACertificatesPath() (string, error) {
 	return exec.LookPath("update-ca-certificates")
 }
 
-// addEgressProxyHost maps the proxy URL's host name to HostIP in /etc/hosts.
-func addEgressProxyHost(proxy *vmconfig.EgressProxyConfig) error {
-	if proxy.HostIP == "" {
-		return nil
-	}
-	u, err := url.Parse(proxy.ProxyURL)
-	if err != nil || u.Hostname() == "" {
-		return fmt.Errorf("parse proxy URL %q: %v", proxy.ProxyURL, err)
-	}
+// addEgressProxyHost maps the proxy's host name to hostIP in /etc/hosts.
+func addEgressProxyHost(hostIP string) error {
 	existing, err := os.ReadFile("/etc/hosts")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read /etc/hosts: %w", err)
 	}
-	if err := os.WriteFile("/etc/hosts", []byte(vmconfig.SetHostsEntry(string(existing), u.Hostname(), proxy.HostIP)), 0644); err != nil {
+	if err := os.WriteFile("/etc/hosts", []byte(vmconfig.SetEgressProxyHost(string(existing), hostIP)), 0644); err != nil {
 		return fmt.Errorf("write /etc/hosts: %w", err)
 	}
 	return nil

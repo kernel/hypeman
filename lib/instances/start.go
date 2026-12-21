@@ -121,6 +121,7 @@ func (m *manager) startInstance(
 	defer cu.Clean()
 
 	// 4. Allocate fresh network if network enabled
+	stored.moveToVmnet()
 	netConfig, err := m.applyVmnetNetwork(stored)
 	if err != nil {
 		return nil, fmt.Errorf("assign vmnet guest network: %w", err)

@@ -86,8 +86,8 @@ hypervisor:
 #   also the guest's gateway, and the guest gets the second
 # - The guest keeps its address through stop and standby; a fork gets its own
 # - Linux guests started on VZ's shared NAT (192.168.64.0/24) by an older hypeman
-#   move to a pool address at their next start or restore
-# - Builder VMs stay on the shared NAT and reach the registry at 192.168.64.1
+#   move to a pool address at their next cold start
+# - Builder VMs stay on the shared NAT when the registry is at 192.168.64.1
 # - Keep the pool clear of the shared NAT subnet and of networks the host uses
 # - No TAP devices, user-created bridges, or iptables rules are needed
 # - The following settings are IGNORED on macOS because VZ owns the network:

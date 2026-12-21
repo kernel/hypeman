@@ -51,6 +51,6 @@ type EgressProxyConfig struct {
 	Enabled   bool   `json:"enabled"`
 	ProxyURL  string `json:"proxy_url"`
 	CACertPEM string `json:"ca_cert_pem,omitempty"`
-	// HostIP, when set, is the address /etc/hosts maps ProxyURL's host name to.
+	// HostIP, when set, is the address /etc/hosts maps EgressProxyHost to.
 	HostIP string `json:"host_ip,omitempty"`
 }

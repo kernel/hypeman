@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kernel/hypeman/lib/egressproxy"
 	"github.com/kernel/hypeman/lib/guest"
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/logger"
@@ -155,12 +154,9 @@ func (m *manager) restoreInstance(
 
 	// 4. Recreate or allocate network if network enabled. A vmnet guest keeps the MAC
 	// in its saved configuration and its own vmnet network, so no TAP is allocated. A
-	// Linux vz fork has no address yet, and a Linux vz guest saved on the shared NAT
-	// has one outside the pool: either gets a pool address, its snapshot config is
-	// pointed at the new network, and its guest is reconfigured after resume. A guest
-	// saved on the shared NAT that can't be reconfigured stays there until its next
-	// cold start.
-	if stored.usesVmnetNetwork() && stored.MacOS == nil && (stored.IP == "" || m.hasLegacyVmnetAddress(stored) && !m.staysOnLegacyNAT(stored)) {
+	// Linux vz fork has no address yet: it gets one, its snapshot config is pointed at
+	// the new network, and its guest is reconfigured after resume.
+	if stored.Vmnet && stored.IP == "" {
 		netConfig, err := m.applyVmnetNetwork(stored)
 		if err != nil {
 			return nil, fmt.Errorf("assign vmnet guest network: %w", err)
@@ -181,7 +177,6 @@ func (m *manager) restoreInstance(
 			MAC:          netConfig.MAC,
 			Gateway:      netConfig.Gateway,
 			Netmask:      netConfig.Netmask,
-			DNS:          netConfig.DNS,
 		}
 	}
 	if stored.usesLinuxNetwork() {
@@ -568,7 +563,7 @@ func reconfigureGuestNetwork(ctx context.Context, stored *StoredMetadata, alloc 
 
 	// A vmnet guest moves to a network whose egress proxy is on its own host address;
 	// TAP guests keep the source's.
-	if stored.usesVmnetNetwork() && stored.NetworkEgress != nil && stored.NetworkEgress.Enabled {
+	if stored.Vmnet && stored.NetworkEgress != nil && stored.NetworkEgress.Enabled {
 		return writeGuestProxyHost(ctx, dialer, alloc.Gateway)
 	}
 	return nil
@@ -590,7 +585,7 @@ func writeGuestProxyHost(ctx context.Context, dialer hypervisor.VsockDialer, gat
 	if err != nil {
 		return fmt.Errorf("read guest /etc/hosts: %w", err)
 	}
-	if err := os.WriteFile(path, []byte(vmconfig.SetHostsEntry(string(hosts), egressproxy.ProxyHostName, gateway)), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(vmconfig.SetEgressProxyHost(string(hosts), gateway)), 0o644); err != nil {
 		return fmt.Errorf("write guest /etc/hosts: %w", err)
 	}
 	if err := guest.CopyToInstance(ctx, dialer, guest.CopyToInstanceOptions{SrcPath: path, DstPath: "/etc/hosts", Mode: 0o644}); err != nil {
@@ -602,7 +597,7 @@ func writeGuestProxyHost(ctx context.Context, dialer hypervisor.VsockDialer, gat
 // restoreProxyNetworkConfig returns the network a restoring guest reaches the egress
 // proxy through.
 func (m *manager) restoreProxyNetworkConfig(ctx context.Context, stored *StoredMetadata) (*network.NetworkConfig, error) {
-	if stored.usesVmnetNetwork() && !m.staysOnLegacyNAT(stored) {
+	if stored.Vmnet {
 		return m.applyVmnetNetwork(stored)
 	}
 	alloc, err := m.networkManager.GetAllocation(ctx, stored.Id)

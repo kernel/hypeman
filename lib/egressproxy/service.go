@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/kernel/hypeman/lib/logger"
+	"github.com/kernel/hypeman/lib/vmconfig"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -151,7 +152,7 @@ func (s *Service) EnsureStarted(ctx context.Context, gatewayIP string) error {
 	defer s.mu.Unlock()
 
 	if s.listener != nil {
-		if gatewayIP != s.gatewayIP && (gatewayIP == "" || !s.allAddresses) {
+		if gatewayIP != "" && gatewayIP != s.gatewayIP {
 			return fmt.Errorf("%w: current=%s requested=%s", ErrGatewayMismatch, s.gatewayIP, gatewayIP)
 		}
 		return nil
@@ -241,15 +242,11 @@ func (s *Service) RegisterInstance(ctx context.Context, gatewayIP string, cfg In
 
 	result = "success"
 	log.DebugContext(ctx, "registered instance with egress proxy", "instance_id", cfg.InstanceID, "enforcement_mode", enforcementMode, "inject_rule_count", len(injectRules))
-	guestCfg := GuestConfig{
+	return GuestConfig{
 		Enabled:   true,
 		ProxyURL:  s.proxyURLLocked(),
 		CACertPEM: s.caPEM,
-	}
-	if s.allAddresses {
-		guestCfg.HostIP = cfg.GatewayIP
-	}
-	return guestCfg, nil
+	}, nil
 }
 
 func compileHeaderInjectRules(cfgRules []HeaderInjectRuleConfig) ([]headerInjectRule, error) {
@@ -359,7 +356,7 @@ func (s *Service) ProxyURL() string {
 
 func (s *Service) proxyURLLocked() string {
 	if s.allAddresses {
-		return fmt.Sprintf("http://%s:%d", ProxyHostName, s.listenPort)
+		return fmt.Sprintf("http://%s:%d", vmconfig.EgressProxyHost, s.listenPort)
 	}
 	if s.gatewayIP == "" {
 		return ""
