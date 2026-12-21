@@ -40,11 +40,11 @@ func macOSGuestSubnet(ip string) (netip.Prefix, error) {
 	return netip.PrefixFrom(addr, macOSGuestSubnetBits).Masked(), nil
 }
 
-// assignMacOSAddress gives a networked macOS guest without an address the first free
+// assignMacOSAddress gives a vmnet guest without an address the first free
 // guest address in the pool. A guest that has one keeps it. Addresses held by other
 // instances, by creates in progress, or released within the reuse hold are skipped.
 func (m *manager) assignMacOSAddress(stored *StoredMetadata) error {
-	if stored.MacOS == nil || !stored.NetworkEnabled || stored.IP != "" {
+	if !stored.usesVmnetNetwork() || stored.IP != "" {
 		return nil
 	}
 	m.macOSAddressMu.Lock()

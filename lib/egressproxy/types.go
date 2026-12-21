@@ -45,4 +45,7 @@ type GuestConfig struct {
 	Enabled   bool   `json:"enabled"`
 	ProxyURL  string `json:"proxy_url"`
 	CACertPEM string `json:"ca_cert_pem"`
+	// HostIP is the address the guest maps vmconfig.EgressProxyHost to, when ProxyURL
+	// uses that name.
+	HostIP string `json:"host_ip,omitempty"`
 }

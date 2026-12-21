@@ -147,3 +147,34 @@ func TestDeleteStopsMacOSShimBeforeKilling(t *testing.T) {
 	require.NoError(t, m.stopHypervisorForDelete(context.Background(), inst(false)))
 	require.EqualValues(t, 1, calls.Load(), "other guests are killed as before")
 }
+
+func TestSharedNATGuestNetwork(t *testing.T) {
+	typ := hypervisor.Type("shared-nat-test")
+	hypervisor.RegisterCapabilities(typ, hypervisor.Capabilities{RequiresPerGuestVmnet: true})
+	guest := func() StoredMetadata {
+		return StoredMetadata{HypervisorType: typ, NetworkEnabled: true, IP: "192.168.64.85", MAC: "02:00:00:00:00:01"}
+	}
+
+	// It keeps the shared NAT until a cold start or fork moves it.
+	stored := guest()
+	require.True(t, stored.usesLinuxNetwork())
+	require.NoError(t, stored.checkForkFromMemory())
+	stored.moveToVmnet()
+	require.True(t, stored.usesVmnetNetwork())
+	require.Empty(t, stored.IP)
+
+	fork := guest()
+	clearForkNetworkIdentity(&fork, true)
+	require.True(t, fork.usesVmnetNetwork())
+	require.Empty(t, fork.IP)
+	require.Equal(t, "02:00:00:00:00:01", fork.MAC, "a vz machine state restores only with its saved MAC")
+
+	agentless := guest()
+	agentless.SkipGuestAgent = true
+	require.ErrorIs(t, agentless.checkForkFromMemory(), ErrNotSupported)
+	egress := guest()
+	egress.NetworkEgress = &NetworkEgressPolicy{Enabled: true}
+	require.ErrorIs(t, egress.checkForkFromMemory(), ErrNotSupported)
+	egress.Vmnet = true
+	require.NoError(t, egress.checkForkFromMemory())
+}

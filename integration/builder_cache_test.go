@@ -114,6 +114,7 @@ func TestBuilderPersistentCacheReuse(t *testing.T) {
 			MaxConcurrentBuilds: 1,
 			DockerSocket:        builderIntegrationDockerSocket(t),
 			RegistryURL:         registryURL,
+			BuilderSharedNAT:    true, // the registry is on the default network's gateway
 			RegistryCACert:      registryCA,
 			DefaultTimeout:      600,
 		},

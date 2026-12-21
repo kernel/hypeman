@@ -262,12 +262,6 @@ func (m *manager) createInstance(
 		req.Tags = make(map[string]string)
 	}
 
-	// 7. Determine network based on NetworkEnabled flag
-	networkName := ""
-	if req.NetworkEnabled && imageInfo.MacOS == nil {
-		networkName = "default"
-	}
-
 	// Enrich logger and trace span with hypervisor type
 	log = log.With("hypervisor", string(hvType))
 	ctx = logger.AddToContext(ctx, log)
@@ -388,6 +382,9 @@ func (m *manager) createInstance(
 		HealthCheck:              cloneHealthCheckPolicy(req.HealthCheck),
 		RestartPolicy:            cloneRestartPolicy(req.RestartPolicy),
 	}
+	if !req.SharedNAT {
+		stored.moveToVmnet()
+	}
 
 	// 12. Ensure directories
 	log.DebugContext(ctx, "creating instance directories", "instance_id", id)
@@ -437,8 +434,8 @@ func (m *manager) createInstance(
 
 	// 14. Allocate network (if network enabled)
 	var netConfig *network.NetworkConfig
-	if networkName != "" {
-		log.DebugContext(ctx, "allocating network", "instance_id", id, "network", networkName,
+	if stored.usesLinuxNetwork() {
+		log.DebugContext(ctx, "allocating network", "instance_id", id, "network", "default",
 			"download_bps", stored.NetworkBandwidthDownload, "upload_bps", stored.NetworkBandwidthUpload)
 		networkCtx, networkSpanEnd := m.startLifecycleStep(ctx, "allocate_network",
 			attribute.String("instance_id", id),
@@ -455,7 +452,7 @@ func (m *manager) createInstance(
 		})
 		networkSpanEnd(err)
 		if err != nil {
-			log.ErrorContext(ctx, "failed to allocate network", "instance_id", id, "network", networkName, "error", err)
+			log.ErrorContext(ctx, "failed to allocate network", "instance_id", id, "network", "default", "error", err)
 			return nil, fmt.Errorf("allocate network: %w", err)
 		}
 		// Store IP/MAC in metadata (persisted with instance)
@@ -477,7 +474,7 @@ func (m *manager) createInstance(
 		})
 	}
 
-	macOSNetwork, err := m.applyMacOSNetwork(stored)
+	macOSNetwork, err := m.applyVmnetNetwork(stored)
 	if err != nil {
 		return nil, err
 	}
@@ -987,6 +984,7 @@ func (m *manager) buildHypervisorConfig(ctx context.Context, inst *Instance, ima
 			IP:          netConfig.IP,
 			MAC:         netConfig.MAC,
 			Netmask:     netConfig.Netmask,
+			Vmnet:       inst.usesVmnetNetwork(),
 			DownloadBps: inst.NetworkBandwidthDownload,
 			UploadBps:   inst.NetworkBandwidthUpload,
 		})

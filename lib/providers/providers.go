@@ -437,11 +437,16 @@ func ProvideBuildManager(p *paths.Paths, cfg *config.Config, instanceManager ins
 	if registryURL != cfg.Registry.URL {
 		log.Info("resolved registry URL for builder VMs", "original", cfg.Registry.URL, "resolved", registryURL)
 	}
+	builderSharedNAT, err := registryAtDefaultGateway(registryURL, networkManager)
+	if err != nil {
+		return nil, err
+	}
 
 	buildConfig := builds.Config{
 		MaxConcurrentBuilds: cfg.Build.MaxConcurrentSourceBuilds,
 		BuilderImage:        cfg.Build.BuilderImage,
 		RegistryURL:         registryURL,
+		BuilderSharedNAT:    builderSharedNAT,
 		RegistryInsecure:    cfg.Registry.Insecure,
 		RegistryCACert:      registryCACert,
 		DefaultTimeout:      cfg.Build.Timeout,
@@ -488,4 +493,17 @@ func builderRegistryURL(configuredURL string, networkManager network.Manager) (s
 	}
 	port := strings.SplitN(registryURL, ":", 2)[1]
 	return defaultNetwork.Gateway + ":" + port, nil
+}
+
+// registryAtDefaultGateway reports whether the registry is at the default network's
+// gateway. On macOS that network is VZ's shared NAT, which a builder VM must be on to
+// reach it.
+func registryAtDefaultGateway(registryURL string, networkManager network.Manager) (bool, error) {
+	defaultNetwork, err := networkManager.EffectiveDefaultNetwork()
+	if err != nil {
+		return false, fmt.Errorf("get effective default network for builder network: %w", err)
+	}
+	host := strings.TrimPrefix(strings.TrimPrefix(registryURL, "https://"), "http://")
+	host, _, _ = strings.Cut(host, ":")
+	return host == defaultNetwork.Gateway, nil
 }

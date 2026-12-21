@@ -88,6 +88,7 @@ func (m *manager) buildGuestConfig(ctx context.Context, inst *Instance, imageInf
 			Enabled:   true,
 			ProxyURL:  proxyCfg.ProxyURL,
 			CACertPEM: proxyCfg.CACertPEM,
+			HostIP:    proxyCfg.HostIP,
 		}
 		if len(inst.Credentials) > 0 {
 			for credentialName := range inst.Credentials {

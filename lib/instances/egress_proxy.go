@@ -290,7 +290,13 @@ func (m *manager) maybeRegisterEgressProxy(ctx context.Context, stored *StoredMe
 		return nil, fmt.Errorf("create egress proxy service: %w", err)
 	}
 
-	guestCfg, err := svc.RegisterInstance(ctx, netConfig.Gateway, egressproxy.InstanceConfig{
+	// vz guests each have their own network and gateway, so the proxy listens on all
+	// addresses and guests reach it by name.
+	listenGateway := netConfig.Gateway
+	if stored.isNetworkedVZLinux() {
+		listenGateway = ""
+	}
+	guestCfg, err := svc.RegisterInstance(ctx, listenGateway, egressproxy.InstanceConfig{
 		InstanceID:        stored.Id,
 		SourceIP:          netConfig.IP,
 		TAPDevice:         netConfig.TAPDevice,
@@ -303,6 +309,9 @@ func (m *manager) maybeRegisterEgressProxy(ctx context.Context, stored *StoredMe
 			span.SetStatus(codes.Error, err.Error())
 		}
 		return nil, fmt.Errorf("register instance with egress proxy: %w", err)
+	}
+	if listenGateway == "" {
+		guestCfg.HostIP = netConfig.Gateway
 	}
 
 	return &guestCfg, nil

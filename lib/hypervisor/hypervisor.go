@@ -258,6 +258,8 @@ type ForkNetworkConfig struct {
 	IP        string
 	MAC       string
 	Netmask   string
+	// Vmnet moves a vz fork to its own vmnet network for IP. vz only.
+	Vmnet bool
 }
 
 // ForkPrepareRequest contains hypervisor-specific fork preparation inputs.
@@ -337,6 +339,9 @@ type Hypervisor interface {
 // Capabilities indicates which optional features a hypervisor supports.
 // Callers should check these before calling optional methods.
 type Capabilities struct {
+	// RequiresPerGuestVmnet indicates each networked guest needs a separate vmnet network.
+	RequiresPerGuestVmnet bool
+
 	// SupportsMacOSBoot indicates the backend can cold-boot an imported macOS disk bundle.
 	SupportsMacOSBoot bool
 

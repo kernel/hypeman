@@ -270,23 +270,69 @@ func macOSDiskParents(stored *StoredMetadata) []string {
 }
 
 // usesLinuxNetwork reports whether the instance's network is a hypeman TAP
-// allocation. Networked macOS guests get their own vmnet network instead.
+// allocation or, on macOS, an address on VZ's shared NAT.
 func (s *StoredMetadata) usesLinuxNetwork() bool {
-	return s.NetworkEnabled && s.MacOS == nil
+	return s.NetworkEnabled && !s.usesVmnetNetwork()
 }
 
-// applyMacOSNetwork sets a networked macOS guest's own MAC, assigns its
-// address if it has none, and returns its network config. No Linux TAP is allocated.
+// usesVmnetNetwork reports whether the instance gets its own vmnet network. A vz
+// guest restored from a snapshot keeps the MAC it was saved with, so clones of one
+// guest share a MAC and must not share a network.
+func (s *StoredMetadata) usesVmnetNetwork() bool {
+	return s.NetworkEnabled && (s.MacOS != nil || s.Vmnet)
+}
+
+// isNetworkedVZLinux reports a guest that belongs on its own vmnet network, whether or
+// not it is on one yet.
+func (s *StoredMetadata) isNetworkedVZLinux() bool {
+	caps, _ := hypervisor.CapabilitiesForType(s.HypervisorType)
+	return s.NetworkEnabled && s.MacOS == nil && caps.RequiresPerGuestVmnet
+}
+
+// moveToVmnet moves a vz Linux guest on the shared NAT to its own vmnet network, where
+// it gets a new address. Other guests are unchanged.
+func (s *StoredMetadata) moveToVmnet() {
+	if s.isNetworkedVZLinux() && !s.Vmnet {
+		s.Vmnet = true
+		s.IP = ""
+	}
+}
+
+// applyVmnetNetwork gives a vmnet-networked guest its MAC and, if it has none, an
+// address, and returns its network config. A macOS guest takes its own MAC; a
+// Linux guest keeps its MAC or gets a new unique one. No Linux TAP is allocated.
 // Other instances get nil.
-func (m *manager) applyMacOSNetwork(stored *StoredMetadata) (*network.NetworkConfig, error) {
-	if stored.MacOS == nil || !stored.NetworkEnabled {
+func (m *manager) applyVmnetNetwork(stored *StoredMetadata) (*network.NetworkConfig, error) {
+	if !stored.usesVmnetNetwork() {
 		return nil, nil
 	}
-	stored.MAC = stored.MacOS.MAC
+	if stored.MacOS != nil {
+		stored.MAC = stored.MacOS.MAC
+	} else if stored.MAC == "" {
+		used, err := m.storedMACs(stored.Id)
+		if err != nil {
+			return nil, err
+		}
+		mac, err := network.NewUniqueMAC(used)
+		if err != nil {
+			return nil, fmt.Errorf("generate guest MAC: %w", err)
+		}
+		stored.MAC = mac
+	}
 	if err := m.assignMacOSAddress(stored); err != nil {
 		return nil, err
 	}
-	return &network.NetworkConfig{MAC: stored.MAC, IP: stored.IP, Netmask: macOSGuestNetmask}, nil
+	subnet, err := macOSGuestSubnet(stored.IP)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &network.NetworkConfig{MAC: stored.MAC, IP: stored.IP, Netmask: macOSGuestNetmask, Gateway: subnet.Addr().Next().String()}
+	// Linux guests keep the configured DNS server, as on the shared NAT; macOS guests
+	// get theirs from vmnet's DHCP.
+	if stored.MacOS == nil {
+		cfg.DNS = m.networkManager.GetDNSServer()
+	}
+	return cfg, nil
 }
 
 // admitMacOSBoot holds the macOS boot lock and checks socket paths and identity
@@ -312,7 +358,7 @@ func (m *manager) macOSVMConfig(inst *Instance) hypervisor.VMConfig {
 		MacOS: &hypervisor.MacOSPlatform{HardwareModelData: inst.MacOS.HardwareModel, MachineIdentifierData: inst.MacOS.MachineIdentifier, AuxStoragePath: filepath.Join(inst.DataDir, macOSAuxStorageFile)},
 		Disks: macOSDisks(m.paths, &inst.StoredMetadata)}
 	if inst.NetworkEnabled {
-		c.Networks = []hypervisor.NetworkConfig{{MAC: inst.MAC, IP: inst.IP, Netmask: macOSGuestNetmask}}
+		c.Networks = []hypervisor.NetworkConfig{{MAC: inst.MAC, IP: inst.IP, Netmask: macOSGuestNetmask, Vmnet: true}}
 	}
 	return c
 }

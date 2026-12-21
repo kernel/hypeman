@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -58,6 +60,7 @@ func setupVZTestManager(t *testing.T) (*manager, string) {
 		MaxMemoryPerInstance: 0,
 	}
 	mgr := NewManager(p, imageManager, systemManager, networkManager, deviceManager, volumeManager, limits, "", SnapshotPolicy{}, nil, nil).(*manager)
+	mgr.macOSGuestSubnet = nextVZTestGuestPool()
 
 	resourceMgr := resources.NewManager(cfg, p)
 	resourceMgr.SetInstanceLister(mgr)
@@ -72,6 +75,16 @@ func setupVZTestManager(t *testing.T) (*manager, string) {
 	})
 
 	return mgr, tmpDir
+}
+
+var vzTestGuestPoolSeq atomic.Uint32
+
+// nextVZTestGuestPool gives each test manager its own /26 from the upper half of the
+// default pool, so parallel tests never ask vmnet for the same subnet, and they stay
+// clear of a hypeman on the same host, which assigns from the bottom.
+func nextVZTestGuestPool() netip.Prefix {
+	offset := (vzTestGuestPoolSeq.Add(1) - 1) % 32 * 64
+	return netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 136 + byte(offset/256), byte(offset % 256)}), 26)
 }
 
 // vzExecCommand runs a command in the guest via vsock exec.
@@ -615,6 +628,7 @@ func TestVZForkFromRunningNetwork(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, exitCode)
 	assert.Equal(t, "source-before-fork", strings.TrimSpace(output))
+	requireVZNetwork(t, ctx, source)
 
 	// Running fork requires explicit opt-in.
 	_, err = mgr.ForkInstance(ctx, sourceID, ForkInstanceRequest{Name: "test-vz-fork-no-flag"})
@@ -659,9 +673,10 @@ func TestVZForkFromRunningNetwork(t *testing.T) {
 	require.NotEmpty(t, forked.MAC)
 	require.False(t, forked.HasSnapshot)
 
-	// Fork gets a fresh network identity.
+	// A vz machine state restores only with its saved NIC MAC, so the fork keeps the
+	// source MAC and gets its own address on its own vmnet network.
 	assert.NotEqual(t, sourceAfterFork.IP, forked.IP)
-	assert.NotEqual(t, sourceAfterFork.MAC, forked.MAC)
+	assert.Equal(t, sourceAfterFork.MAC, forked.MAC)
 
 	err = waitForExecAgent(ctx, mgr, sourceID, 30*time.Second)
 	require.NoError(t, err, "source guest agent should recover after restore")
@@ -677,6 +692,24 @@ func TestVZForkFromRunningNetwork(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, exitCode)
 	assert.Equal(t, "fork-after-restore", strings.TrimSpace(output))
+
+	requireVZNetwork(t, ctx, sourceAfterFork)
+	requireVZNetwork(t, ctx, forked)
+	require.NoError(t, deleteTestInstanceNow(ctx, mgr, sourceID))
+	requireVZNetwork(t, ctx, forked)
+}
+
+// requireVZNetwork checks that the guest has the address hypeman recorded and resolves a
+// name through its gateway. A restored guest's link can take a moment to come up, so the
+// check retries.
+func requireVZNetwork(t *testing.T, ctx context.Context, inst *Instance) {
+	t.Helper()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		output, exitCode, err := vzExecCommand(ctx, inst, "sh", "-c", "ip -4 addr show dev eth0; ip neigh; nslookup example.com")
+		assert.NoError(c, err)
+		assert.Equal(c, 0, exitCode, "%s: %s", inst.Name, output)
+		assert.Contains(c, output, inst.IP+"/")
+	}, time.Minute, time.Second)
 }
 
 // dumpVZShimLogs logs any vz-shim log files found under tmpDir for debugging CI failures.

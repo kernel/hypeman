@@ -132,6 +132,9 @@ type NetworkConfig struct {
 	IP        string
 	MAC       string
 	Netmask   string
+	// Vmnet attaches the guest to its own vmnet network for IP instead of VZ's
+	// shared NAT. vz only.
+	Vmnet bool
 	// DownloadBps limits host->guest bandwidth in bytes/sec (0 = unlimited).
 	// Hypeman enforces this host-side via TAP shaping for all hypervisors.
 	// Firecracker also maps it to per-interface API rate limiters.
