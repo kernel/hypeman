@@ -530,7 +530,7 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 	} else {
 		forkMeta.VsockCID = generateVsockCID(forkID)
 	}
-	if err := clearForkNetworkIdentity(&forkMeta, rec.Snapshot.Kind == SnapshotKindStandby); err != nil {
+	if err := clearForkNetworkIdentity(&forkMeta, rec.Snapshot.Kind == SnapshotKindStandby, m.staysOnLegacyNAT(&forkMeta)); err != nil {
 		return nil, err
 	}
 

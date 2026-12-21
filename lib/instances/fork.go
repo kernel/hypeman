@@ -323,7 +323,7 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 		forkMeta.VsockCID = generateVsockCID(forkID)
 	}
 
-	if err := clearForkNetworkIdentity(&forkMeta, source.State == StateStandby); err != nil {
+	if err := clearForkNetworkIdentity(&forkMeta, source.State == StateStandby, m.staysOnLegacyNAT(&forkMeta)); err != nil {
 		return nil, false, err
 	}
 	if err := prepareMacOSClone(&forkMeta); err != nil {
@@ -666,8 +666,12 @@ func cloneStoredMetadataWithoutPendingStandbyCompression(src StoredMetadata) Sto
 // keeps the MAC and gets its own vmnet network instead, even if its source was on
 // the shared NAT, where the two would share a MAC. The guest agent moves the guest
 // to that network after resume, so a Linux guest without it can't be forked from
-// memory.
-func clearForkNetworkIdentity(fork *StoredMetadata, fromStandby bool) error {
+// memory, and neither can one whose source stays on the shared NAT until its next
+// cold start (see staysOnLegacyNAT).
+func clearForkNetworkIdentity(fork *StoredMetadata, fromStandby, legacyNAT bool) error {
+	if fromStandby && legacyNAT {
+		return fmt.Errorf("%w: this guest was saved on the shared NAT; stop and start it before forking it from memory", ErrNotSupported)
+	}
 	fork.SharedNAT = false
 	if !fork.NetworkEnabled {
 		return nil

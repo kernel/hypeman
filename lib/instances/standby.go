@@ -231,8 +231,10 @@ func (m *manager) standbyInstance(
 	// 9. Release network allocation (delete TAP device)
 	// TAP devices with explicit Owner/Group fields do NOT auto-delete when VMM exits
 	// They must be explicitly deleted
-	if inst.usesLinuxNetwork() {
+	if inst.NetworkEnabled {
 		m.unregisterEgressProxyInstance(ctx, id)
+	}
+	if inst.usesLinuxNetwork() {
 		log.DebugContext(ctx, "releasing network", "instance_id", id, "network", "default")
 		releaseNetworkCtx, releaseNetworkSpanEnd := m.startLifecycleStep(ctx, "release_network",
 			attribute.String("instance_id", id),

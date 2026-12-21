@@ -705,8 +705,20 @@ func requireVZGatewayReachable(t *testing.T, ctx context.Context, inst *Instance
 	t.Helper()
 	// The host may drop ICMP (firewall stealth mode), so the check is that the guest
 	// resolves its gateway's link-layer address, which fails when vmnet drops its frames.
-	output, exitCode, err := vzExecCommand(ctx, inst, "sh", "-c", "gw=$(ip route | awk '/^default/ {print $3}'); ip -4 addr show dev eth0; ping -c 1 -W 2 \"$gw\" >/dev/null 2>&1; ip neigh show \"$gw\" | grep lladdr")
+	// A restored guest's link can take a moment to come up, so the check retries.
+	var output string
+	var exitCode int
+	var err error
+	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(time.Second) {
+		output, exitCode, err = vzExecCommand(ctx, inst, "sh", "-c", "gw=$(ip route | awk '/^default/ {print $3}'); ip -4 addr show dev eth0; echo carrier=$(cat /sys/class/net/eth0/carrier); ping -c 1 -W 2 \"$gw\" >/dev/null 2>&1; ip neigh show \"$gw\" | grep lladdr")
+		if err == nil && exitCode == 0 || time.Now().After(deadline) {
+			break
+		}
+	}
 	require.NoError(t, err)
+	if exitCode != 0 {
+		dumpVZShimLogs(t, filepath.Dir(filepath.Dir(inst.DataDir)))
+	}
 	require.Equal(t, 0, exitCode, "%s should resolve its gateway: %s", inst.Name, output)
 	assert.Contains(t, output, inst.IP+"/")
 }

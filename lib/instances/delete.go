@@ -161,8 +161,10 @@ func (m *manager) deleteInstanceWithOptions(
 	}
 
 	// 6. Release network allocation
-	if inst.usesLinuxNetwork() {
+	if inst.NetworkEnabled {
 		m.unregisterEgressProxyInstance(ctx, id)
+	}
+	if inst.usesLinuxNetwork() {
 		log.DebugContext(ctx, "releasing network", "instance_id", id, "network", "default")
 		releaseNetworkCtx, releaseNetworkSpanEnd := m.startLifecycleStep(ctx, "release_network",
 			attribute.String("instance_id", id),
