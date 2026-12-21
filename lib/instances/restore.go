@@ -566,17 +566,9 @@ func reconfigureGuestNetwork(ctx context.Context, stored *StoredMetadata, alloc 
 		}
 	}
 
-	// A vmnet guest moves to a network whose DNS and egress proxy are on its own
-	// host address; TAP guests keep the source's.
-	if !stored.usesVmnetNetwork() {
-		return nil
-	}
-	if alloc.DNS != "" {
-		if err := writeGuestResolver(ctx, dialer, alloc.DNS); err != nil {
-			return err
-		}
-	}
-	if stored.NetworkEgress != nil && stored.NetworkEgress.Enabled {
+	// A vmnet guest moves to a network whose egress proxy is on its own host address;
+	// TAP guests keep the source's.
+	if stored.usesVmnetNetwork() && stored.NetworkEgress != nil && stored.NetworkEgress.Enabled {
 		return writeGuestProxyHost(ctx, dialer, alloc.Gateway)
 	}
 	return nil
@@ -621,31 +613,6 @@ func (m *manager) restoreProxyNetworkConfig(ctx context.Context, stored *StoredM
 		return nil, fmt.Errorf("get network allocation for proxy setup: allocation not found")
 	}
 	return networkConfigFromAllocation(alloc), nil
-}
-
-// writeGuestResolver points the guest's /etc/resolv.conf at dns, as init does at boot.
-// It copies the file through the guest agent, so the guest needs no shell.
-func writeGuestResolver(ctx context.Context, dialer hypervisor.VsockDialer, dns string) error {
-	ip := net.ParseIP(dns)
-	if ip == nil {
-		return fmt.Errorf("invalid network allocation DNS %q", dns)
-	}
-	f, err := os.CreateTemp("", "hypeman-resolv-*.conf")
-	if err != nil {
-		return fmt.Errorf("create resolv.conf: %w", err)
-	}
-	defer os.Remove(f.Name())
-	_, err = fmt.Fprintf(f, "nameserver %s\n", ip)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return fmt.Errorf("write resolv.conf: %w", err)
-	}
-	if err := guest.CopyToInstance(ctx, dialer, guest.CopyToInstanceOptions{SrcPath: f.Name(), DstPath: "/etc/resolv.conf", Mode: 0o644}); err != nil {
-		return fmt.Errorf("copy resolv.conf to guest: %w", err)
-	}
-	return nil
 }
 
 func reconfigureGuestNetworkWithExec(ctx context.Context, dialer hypervisor.VsockDialer, alloc *network.Allocation) error {

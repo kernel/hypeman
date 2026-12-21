@@ -54,6 +54,9 @@ type Manager interface {
 	// GetUploadBurstMultiplier returns the configured multiplier for upload burst ceiling.
 	GetUploadBurstMultiplier() int
 
+	// GetDNSServer returns the DNS server guests are configured with.
+	GetDNSServer() string
+
 	// GetDownloadBurstMultiplier returns the configured multiplier for download burst bucket.
 	GetDownloadBurstMultiplier() int
 }
@@ -214,6 +217,10 @@ func (m *manager) SetupHTB(ctx context.Context, capacityBps int64) error {
 
 // GetUploadBurstMultiplier returns the configured multiplier for upload burst ceiling.
 // Defaults to 4 if not configured.
+func (m *manager) GetDNSServer() string {
+	return m.config.Network.DNSServer
+}
+
 func (m *manager) GetUploadBurstMultiplier() int {
 	if m.config.Network.UploadBurstMultiplier < 1 {
 		return DefaultUploadBurstMultiplier

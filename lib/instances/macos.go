@@ -311,8 +311,13 @@ func (m *manager) applyVmnetNetwork(stored *StoredMetadata) (*network.NetworkCon
 	if err != nil {
 		return nil, err
 	}
-	host := subnet.Addr().Next().String()
-	return &network.NetworkConfig{MAC: stored.MAC, IP: stored.IP, Netmask: macOSGuestNetmask, Gateway: host, DNS: host}, nil
+	cfg := &network.NetworkConfig{MAC: stored.MAC, IP: stored.IP, Netmask: macOSGuestNetmask, Gateway: subnet.Addr().Next().String()}
+	// Linux guests keep the configured DNS server, as on the shared NAT; macOS guests
+	// get theirs from vmnet's DHCP.
+	if stored.MacOS == nil {
+		cfg.DNS = m.networkManager.GetDNSServer()
+	}
+	return cfg, nil
 }
 
 // admitMacOSBoot holds the macOS boot lock and checks socket paths and identity

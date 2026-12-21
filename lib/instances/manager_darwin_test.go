@@ -701,37 +701,12 @@ func TestVZForkFromRunningNetwork(t *testing.T) {
 	requireVZDNS(t, ctx, forked, "fork after source delete")
 }
 
-// requireVZDNS checks that the guest's resolver is its own gateway and resolves a
-// name through it. On failure it records what else the guest and host can reach, and
-// whether the lookup starts working within 20 seconds, before failing.
+// requireVZDNS checks that the guest resolves a name through its configured DNS server.
 func requireVZDNS(t *testing.T, ctx context.Context, inst *Instance, stage string) {
 	t.Helper()
-	const check = `gw=$(ip route | awk '/^default/ {print $3}'); awk -v gw="$gw" '$1 == "nameserver" && $2 == gw {found=1} END {exit !found}' /etc/resolv.conf && nslookup example.com`
-	output, exitCode, err := vzExecCommand(ctx, inst, "sh", "-c", check)
+	output, exitCode, err := vzExecCommand(ctx, inst, "sh", "-c", "cat /etc/resolv.conf; nslookup example.com")
 	require.NoError(t, err)
-	if exitCode == 0 {
-		return
-	}
-	diag, _, _ := vzExecCommand(ctx, inst, "sh", "-c", `gw=$(ip route | awk '/^default/ {print $3}')
-echo "== resolv.conf"; cat /etc/resolv.conf
-echo "== addr/route"; ip -4 addr show dev eth0; ip route
-echo "== neigh"; ip neigh
-echo "== lookup via gateway $gw"; nslookup example.com "$gw" 2>&1 | tail -3
-echo "== lookup via 8.8.8.8"; nslookup example.com 8.8.8.8 2>&1 | tail -3
-echo "== ping 1.1.1.1"; ping -c 1 -W 2 1.1.1.1 2>&1 | tail -2`)
-	start := time.Now()
-	recovered := "no"
-	for time.Since(start) < 20*time.Second {
-		time.Sleep(2 * time.Second)
-		if _, code, err := vzExecCommand(ctx, inst, "sh", "-c", check); err == nil && code == 0 {
-			recovered = time.Since(start).Round(time.Second).String()
-			break
-		}
-	}
-	host, _ := exec.Command("sh", "-c", `echo "== udp :53 listeners"; netstat -an -p udp | grep '\.53 '
-echo "== guest bridges"; ifconfig | grep -B4 'inet 192\.168\.1[3-4][0-9]\.' | grep -E '^[a-z]|inet '
-echo "== application firewall"; /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate --getstealthmode 2>&1`).CombinedOutput()
-	t.Fatalf("%s (%s %s): DNS through its gateway failed: %s\nrecovered after retrying: %s\nguest:\n%s\nhost:\n%s", stage, inst.Name, inst.IP, output, recovered, diag, host)
+	require.Equal(t, 0, exitCode, "%s (%s): DNS lookup failed: %s", stage, inst.Name, output)
 }
 
 func requireVZGatewayReachable(t *testing.T, ctx context.Context, inst *Instance) {

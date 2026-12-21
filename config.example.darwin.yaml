@@ -83,7 +83,7 @@ hypervisor:
 # On macOS with VZ, each networked guest, Linux or macOS, gets its own vmnet
 # network (macOS 26 and later):
 # - A /29 from network.macos_subnet_cidr; the host is its first address, which is
-#   also the guest's gateway and DNS server, and the guest gets the second
+#   also the guest's gateway, and the guest gets the second
 # - The guest keeps its address through stop and standby; a fork gets its own
 # - Linux guests started on VZ's shared NAT (192.168.64.0/24) by an older hypeman
 #   move to a pool address at their next start or restore
@@ -93,7 +93,6 @@ hypervisor:
 # - The following settings are IGNORED on macOS because VZ owns the network:
 #   network.bridge_name, subnet_cidr, subnet_gateway, uplink_interface
 network:
-  # DNS for guests on the shared NAT (builders); vmnet guests use their own host address
   dns_server: 8.8.8.8
   macos_subnet_cidr: 192.168.128.0/20
 
