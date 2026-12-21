@@ -7,7 +7,9 @@ package vz
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -15,7 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sync"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -41,62 +43,56 @@ func init() {
 	})
 }
 
-var (
-	shimOnce sync.Once
-	shimPath string
-	shimErr  error
-)
+// extractShim returns the path of the embedded vz-shim in the data directory,
+// extracting it if it is missing. The shim is signed with its entitlements at
+// build time, so it only needs to be written out.
+func extractShim(p *paths.Paths) (string, error) {
+	digest := sha256.Sum256(vzShimBinary)
+	path := p.SystemVZShim(hex.EncodeToString(digest[:]), runtime.GOARCH)
+	if _, err := os.Stat(path); err == nil {
+		return path, nil
+	}
 
-// extractShim extracts the embedded vz-shim binary to a temp file and codesigns it.
-func extractShim() (string, error) {
-	shimOnce.Do(func() {
-		f, err := os.CreateTemp("", "vz-shim-*")
-		if err != nil {
-			shimErr = fmt.Errorf("create temp file: %w", err)
-			return
-		}
-		defer f.Close()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", fmt.Errorf("create vz-shim dir: %w", err)
+	}
+	lockFile, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		return "", fmt.Errorf("open vz-shim lock: %w", err)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return "", fmt.Errorf("lock vz-shim extraction: %w", err)
+	}
+	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 
-		if _, err := f.Write(vzShimBinary); err != nil {
-			os.Remove(f.Name())
-			shimErr = fmt.Errorf("write vz-shim binary: %w", err)
-			return
-		}
+	// Another process may have extracted it while we waited on the lock.
+	if _, err := os.Stat(path); err == nil {
+		return path, nil
+	}
 
-		if err := f.Chmod(0755); err != nil {
-			os.Remove(f.Name())
-			shimErr = fmt.Errorf("chmod vz-shim binary: %w", err)
-			return
-		}
-
-		// Write embedded entitlements to a temp file for codesigning
-		entFile, err := os.CreateTemp("", "vz-entitlements-*.plist")
-		if err != nil {
-			os.Remove(f.Name())
-			shimErr = fmt.Errorf("create entitlements temp file: %w", err)
-			return
-		}
-		defer os.Remove(entFile.Name())
-
-		if _, err := entFile.Write(vzEntitlements); err != nil {
-			os.Remove(f.Name())
-			entFile.Close()
-			shimErr = fmt.Errorf("write entitlements file: %w", err)
-			return
-		}
-		entFile.Close()
-
-		// Codesign with entitlements for Virtualization.framework
-		cmd := exec.Command("codesign", "--sign", "-", "--entitlements", entFile.Name(), "--force", f.Name())
-		if out, err := cmd.CombinedOutput(); err != nil {
-			os.Remove(f.Name())
-			shimErr = fmt.Errorf("codesign vz-shim: %s: %w", string(out), err)
-			return
-		}
-
-		shimPath = f.Name()
-	})
-	return shimPath, shimErr
+	f, err := os.CreateTemp(dir, "vz-shim-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := f.Name()
+	defer os.Remove(tmpPath)
+	if _, err := f.Write(vzShimBinary); err != nil {
+		f.Close()
+		return "", fmt.Errorf("write vz-shim binary: %w", err)
+	}
+	if err := f.Chmod(0755); err != nil {
+		f.Close()
+		return "", fmt.Errorf("chmod vz-shim binary: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("close vz-shim binary: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return "", fmt.Errorf("install vz-shim: %w", err)
+	}
+	return path, nil
 }
 
 // Starter implements hypervisor.VMStarter for Virtualization.framework.
@@ -145,7 +141,7 @@ func (s *Starter) SocketName() string {
 
 // GetBinaryPath extracts the embedded vz-shim and returns its path.
 func (s *Starter) GetBinaryPath(p *paths.Paths, version string) (string, error) {
-	return extractShim()
+	return extractShim(p)
 }
 
 // GetVersion returns "vz-shim".

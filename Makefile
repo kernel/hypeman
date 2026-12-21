@@ -437,16 +437,14 @@ build-vz-shim: | $(BIN_DIR)
 	@echo "Building vz-shim for macOS..."
 	@sdk=$$(xcrun --sdk macosx --show-sdk-version); case $$sdk in 2[7-9]*|[3-9][0-9]*) ;; *) echo "vz-shim needs the macOS 27 SDK (Xcode 27); found $$sdk" >&2; exit 1;; esac
 	swiftc -O -target $(VZ_SHIM_TARGET) -o $(BIN_DIR)/vz-shim $(VZ_SHIM_SOURCES)
+	codesign --sign - --entitlements $(ENTITLEMENTS_FILE) --force $(BIN_DIR)/vz-shim
 	mkdir -p lib/hypervisor/vz/vz-shim
 	cp $(BIN_DIR)/vz-shim lib/hypervisor/vz/vz-shim/vz-shim
 	@echo "Build complete: $(BIN_DIR)/vz-shim"
 
-# Sign vz-shim with entitlements
+# build-vz-shim signs the shim before it is embedded; kept for existing callers.
 .PHONY: sign-vz-shim
 sign-vz-shim: build-vz-shim
-	@echo "Signing $(BIN_DIR)/vz-shim with entitlements..."
-	codesign --sign - --entitlements $(ENTITLEMENTS_FILE) --force $(BIN_DIR)/vz-shim
-	@echo "Signed: $(BIN_DIR)/vz-shim"
 
 # Build for macOS with vz support
 # Note: This builds without embedded CH/Caddy binaries since vz doesn't need them
