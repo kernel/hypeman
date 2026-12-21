@@ -323,7 +323,9 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 		forkMeta.VsockCID = generateVsockCID(forkID)
 	}
 
-	clearForkNetworkIdentity(&forkMeta, source.State == StateStandby)
+	if err := clearForkNetworkIdentity(&forkMeta, source.State == StateStandby); err != nil {
+		return nil, false, err
+	}
 	if err := prepareMacOSClone(&forkMeta); err != nil {
 		return nil, false, err
 	}
@@ -661,17 +663,24 @@ func cloneStoredMetadataWithoutPendingStandbyCompression(src StoredMetadata) Sto
 // clearForkNetworkIdentity clears a fork's inherited network identity. A stopped fork
 // gets a new one on start, and a standby fork's restore allocates one. A vz machine
 // state restores only with the NIC MAC it was saved with, so a vmnet standby fork
-// keeps the MAC and gets its own vmnet network instead. A builder's fork gets one too;
-// a fork of a guest with an egress policy stays on the shared NAT like its source.
-func clearForkNetworkIdentity(fork *StoredMetadata, fromStandby bool) {
+// keeps the MAC and gets its own vmnet network instead, even if its source was on
+// the shared NAT, where the two would share a MAC. The guest agent moves the guest
+// to that network after resume, so a Linux guest without it can't be forked from
+// memory.
+func clearForkNetworkIdentity(fork *StoredMetadata, fromStandby bool) error {
 	fork.SharedNAT = false
 	if !fork.NetworkEnabled {
-		return
+		return nil
 	}
 	fork.IP = ""
 	if !fromStandby || !fork.usesVmnetNetwork() {
 		fork.MAC = ""
+		return nil
 	}
+	if fork.MacOS == nil && fork.SkipGuestAgent {
+		return fmt.Errorf("%w: a networked vz guest without the guest agent can be forked only while stopped", ErrNotSupported)
+	}
+	return nil
 }
 
 func cloneStoredMetadataForSnapshot(src StoredMetadata) StoredMetadata {

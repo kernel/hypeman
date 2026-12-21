@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/kernel/hypeman/lib/egressproxy"
+	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
 	"go.opentelemetry.io/otel/attribute"
@@ -290,9 +291,16 @@ func (m *manager) maybeRegisterEgressProxy(ctx context.Context, stored *StoredMe
 		return nil, fmt.Errorf("create egress proxy service: %w", err)
 	}
 
-	guestCfg, err := svc.RegisterInstance(ctx, netConfig.Gateway, egressproxy.InstanceConfig{
+	// vz guests each have their own network and gateway, so the proxy listens on all
+	// addresses and guests reach it by name.
+	listenGateway := netConfig.Gateway
+	if caps, _ := hypervisor.CapabilitiesForType(stored.HypervisorType); caps.RequiresPerGuestVmnet {
+		listenGateway = ""
+	}
+	guestCfg, err := svc.RegisterInstance(ctx, listenGateway, egressproxy.InstanceConfig{
 		InstanceID:        stored.Id,
 		SourceIP:          netConfig.IP,
+		GatewayIP:         netConfig.Gateway,
 		TAPDevice:         netConfig.TAPDevice,
 		BlockAllTCPEgress: stored.NetworkEgress.EnforcementMode != EgressEnforcementModeHTTPHTTPSOnly,
 		HeaderInjectRules: rules,

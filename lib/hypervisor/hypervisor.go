@@ -258,6 +258,8 @@ type ForkNetworkConfig struct {
 	IP        string
 	MAC       string
 	Netmask   string
+	// Vmnet moves a vz fork to its own vmnet network for IP. vz only.
+	Vmnet bool
 }
 
 // ForkPrepareRequest contains hypervisor-specific fork preparation inputs.

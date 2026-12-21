@@ -53,9 +53,9 @@ func runSystemdMode(log *Logger, cfg *vmconfig.Config) {
 		log.Error("hypeman-init:hosts", "failed to configure /etc/hosts", err)
 	}
 
-	if err := installEgressProxyCA(log, cfg); err != nil {
-		log.Error("hypeman-init:egress-proxy", "egress proxy CA certificate setup failed", err)
-		log.Info("hypeman-init:systemd", formatExitSentinel(78, fmt.Sprintf("egress proxy CA certificate setup failed: %v", err)))
+	if err := setupEgressProxy(log, cfg); err != nil {
+		log.Error("hypeman-init:egress-proxy", "egress proxy setup failed", err)
+		log.Info("hypeman-init:systemd", formatExitSentinel(78, fmt.Sprintf("egress proxy setup failed: %v", err)))
 		syscall.Sync()
 		syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
 	}

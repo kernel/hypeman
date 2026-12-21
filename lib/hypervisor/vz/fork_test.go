@@ -62,7 +62,7 @@ func TestPrepareFork_RewritesSnapshotManifest(t *testing.T) {
 		VsockCID:           22222,
 		VsockSocket:        targetDir + "/fork.vsock",
 		SerialLogPath:      targetDir + "/logs/fork-serial.log",
-		Network:            &hypervisor.ForkNetworkConfig{IP: "192.168.128.10", MAC: "02:00:00:00:00:02", Netmask: "255.255.255.248"},
+		Network:            &hypervisor.ForkNetworkConfig{IP: "192.168.128.10", MAC: "02:00:00:00:00:02", Netmask: "255.255.255.248", Vmnet: true},
 	})
 	require.NoError(t, err)
 	assert.False(t, result.VsockCIDUpdated)

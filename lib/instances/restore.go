@@ -11,11 +11,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kernel/hypeman/lib/egressproxy"
 	"github.com/kernel/hypeman/lib/guest"
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
 	snapshotstore "github.com/kernel/hypeman/lib/snapshot"
+	"github.com/kernel/hypeman/lib/vmconfig"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -155,8 +157,10 @@ func (m *manager) restoreInstance(
 	// in its saved configuration and its own vmnet network, so no TAP is allocated. A
 	// Linux vz fork has no address yet, and a Linux vz guest saved on the shared NAT
 	// has one outside the pool: either gets a pool address, its snapshot config is
-	// pointed at the new network, and its guest is reconfigured after resume.
-	if stored.usesVmnetNetwork() && stored.MacOS == nil && (stored.IP == "" || m.hasLegacyVmnetAddress(stored)) {
+	// pointed at the new network, and its guest is reconfigured after resume. A guest
+	// saved on the shared NAT that can't be reconfigured stays there until its next
+	// cold start.
+	if stored.usesVmnetNetwork() && stored.MacOS == nil && (stored.IP == "" || m.hasLegacyVmnetAddress(stored) && !m.staysOnLegacyNAT(stored)) {
 		netConfig, err := m.applyVmnetNetwork(stored)
 		if err != nil {
 			return nil, fmt.Errorf("assign vmnet guest network: %w", err)
@@ -165,7 +169,7 @@ func (m *manager) restoreInstance(
 			SnapshotConfigPath: m.paths.InstanceSnapshotConfig(id),
 			VsockCID:           stored.VsockCID,
 			VsockSocket:        stored.VsockSocket,
-			Network:            &hypervisor.ForkNetworkConfig{IP: netConfig.IP, MAC: netConfig.MAC, Netmask: netConfig.Netmask},
+			Network:            &hypervisor.ForkNetworkConfig{IP: netConfig.IP, MAC: netConfig.MAC, Netmask: netConfig.Netmask, Vmnet: true},
 		}); err != nil {
 			releaseNetwork()
 			return nil, fmt.Errorf("rewrite snapshot config: %w", err)
@@ -288,19 +292,12 @@ func (m *manager) restoreInstance(
 	// 4b. Register proxy/enforcement once network identity is active.
 	// Restore config disk refresh is only required for instances using network egress mediation.
 	if requiresRestoreConfigDiskRefresh(stored) {
-		alloc, allocErr := m.networkManager.GetAllocation(ctx, id)
-		if allocErr != nil {
-			log.ErrorContext(ctx, "failed to fetch allocation for proxy setup", "instance_id", id, "error", allocErr)
+		proxyCfg, err := m.restoreProxyNetworkConfig(ctx, stored)
+		if err != nil {
+			log.ErrorContext(ctx, "failed to get network for proxy setup", "instance_id", id, "error", err)
 			releaseNetwork()
-			return nil, fmt.Errorf("get network allocation for proxy setup: %w", allocErr)
+			return nil, err
 		}
-		if alloc == nil {
-			log.ErrorContext(ctx, "missing allocation for proxy setup", "instance_id", id)
-			releaseNetwork()
-			return nil, fmt.Errorf("get network allocation for proxy setup: allocation not found")
-		}
-
-		proxyCfg := networkConfigFromAllocation(alloc)
 		proxyGuestConfig, err := m.maybeRegisterEgressProxy(ctx, stored, proxyCfg)
 		if err != nil {
 			log.ErrorContext(ctx, "failed to configure egress proxy", "instance_id", id, "error", err)
@@ -569,12 +566,61 @@ func reconfigureGuestNetwork(ctx context.Context, stored *StoredMetadata, alloc 
 		}
 	}
 
-	// A vmnet guest moves to a network whose DNS is its own host address; TAP guests
-	// keep the source's DNS.
-	if stored.usesVmnetNetwork() && alloc.DNS != "" {
-		return writeGuestResolver(ctx, dialer, alloc.DNS)
+	// A vmnet guest moves to a network whose DNS and egress proxy are on its own
+	// host address; TAP guests keep the source's.
+	if !stored.usesVmnetNetwork() {
+		return nil
+	}
+	if alloc.DNS != "" {
+		if err := writeGuestResolver(ctx, dialer, alloc.DNS); err != nil {
+			return err
+		}
+	}
+	if stored.NetworkEgress != nil && stored.NetworkEgress.Enabled {
+		return writeGuestProxyHost(ctx, dialer, alloc.Gateway)
 	}
 	return nil
+}
+
+// writeGuestProxyHost repoints the egress proxy's name in the guest's /etc/hosts at
+// gateway. The guest's processes keep the proxy URL with that name from boot.
+func writeGuestProxyHost(ctx context.Context, dialer hypervisor.VsockDialer, gateway string) error {
+	dir, err := os.MkdirTemp("", "hypeman-hosts-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	if err := guest.CopyFromInstance(ctx, dialer, guest.CopyFromInstanceOptions{SrcPath: "/etc/hosts", DstPath: dir, FollowLinks: true}); err != nil {
+		return fmt.Errorf("copy /etc/hosts from guest: %w", err)
+	}
+	path := filepath.Join(dir, "hosts")
+	hosts, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read guest /etc/hosts: %w", err)
+	}
+	if err := os.WriteFile(path, []byte(vmconfig.SetHostsEntry(string(hosts), egressproxy.ProxyHostName, gateway)), 0o644); err != nil {
+		return fmt.Errorf("write guest /etc/hosts: %w", err)
+	}
+	if err := guest.CopyToInstance(ctx, dialer, guest.CopyToInstanceOptions{SrcPath: path, DstPath: "/etc/hosts", Mode: 0o644}); err != nil {
+		return fmt.Errorf("copy /etc/hosts to guest: %w", err)
+	}
+	return nil
+}
+
+// restoreProxyNetworkConfig returns the network a restoring guest reaches the egress
+// proxy through.
+func (m *manager) restoreProxyNetworkConfig(ctx context.Context, stored *StoredMetadata) (*network.NetworkConfig, error) {
+	if stored.usesVmnetNetwork() && !m.staysOnLegacyNAT(stored) {
+		return m.applyVmnetNetwork(stored)
+	}
+	alloc, err := m.networkManager.GetAllocation(ctx, stored.Id)
+	if err != nil {
+		return nil, fmt.Errorf("get network allocation for proxy setup: %w", err)
+	}
+	if alloc == nil {
+		return nil, fmt.Errorf("get network allocation for proxy setup: allocation not found")
+	}
+	return networkConfigFromAllocation(alloc), nil
 }
 
 // writeGuestResolver points the guest's /etc/resolv.conf at dns, as init does at boot.

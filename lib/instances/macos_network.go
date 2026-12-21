@@ -55,6 +55,14 @@ func (m *manager) hasLegacyVmnetAddress(stored *StoredMetadata) bool {
 	return err != nil || !m.vmnetGuestPool().Contains(addr)
 }
 
+// staysOnLegacyNAT reports whether a Linux guest saved on VZ's shared NAT before
+// guests got their own vmnet networks restores there rather than moving: its address
+// can only be changed by the guest agent, and an egress guest's processes have the
+// shared NAT's proxy address. It moves at its next cold start.
+func (m *manager) staysOnLegacyNAT(stored *StoredMetadata) bool {
+	return m.hasLegacyVmnetAddress(stored) && (stored.SkipGuestAgent || stored.NetworkEgress != nil && stored.NetworkEgress.Enabled)
+}
+
 // assignMacOSAddress gives a networked macOS guest without an address the first free
 // guest address in the pool. Existing addresses are kept except legacy Linux vmnet
 // addresses outside the pool. Addresses held by other

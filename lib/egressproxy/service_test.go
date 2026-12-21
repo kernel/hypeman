@@ -120,3 +120,28 @@ func TestHandleHTTPProxyRequest_DoesNotLeakUpstreamErrorDetails(t *testing.T) {
 	require.NotContains(t, body, "dial failed")
 	require.False(t, strings.Contains(body, "internal network detail"))
 }
+
+func TestAllAddressesRejectsUnregisteredSources(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{
+		allAddresses:       true,
+		listenPort:         DefaultListenPort,
+		policiesBySourceIP: map[string]sourcePolicy{"192.168.136.2": {}},
+		sourceIPByInstance: map[string]string{},
+		transport: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return nil, errors.New("no upstream in test")
+			},
+		},
+	}
+	require.Equal(t, "http://hypeman-egress:18080", svc.ProxyURL())
+
+	for source, want := range map[string]int{"192.168.136.2:5000": http.StatusBadGateway, "10.0.0.9:5000": http.StatusForbidden} {
+		req := httptest.NewRequest(http.MethodGet, "http://api.example.com/", nil)
+		req.RemoteAddr = source
+		rec := httptest.NewRecorder()
+		svc.ServeHTTP(rec, req)
+		require.Equal(t, want, rec.Code, source)
+	}
+}

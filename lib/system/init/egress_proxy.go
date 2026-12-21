@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,11 +11,17 @@ import (
 	"github.com/kernel/hypeman/lib/vmconfig"
 )
 
-// installEgressProxyCA installs the egress proxy CA certificate into the guest
-// trust store. Returns nil if egress proxy is not configured or if the CA cert
-// was installed successfully. Returns an error if any step fails.
-func installEgressProxyCA(log *Logger, cfg *vmconfig.Config) error {
-	if cfg == nil || cfg.EgressProxy == nil || !cfg.EgressProxy.Enabled || cfg.EgressProxy.CACertPEM == "" {
+// setupEgressProxy maps the proxy's host name in /etc/hosts when the host gives one,
+// and installs the egress proxy CA certificate into the guest trust store. Returns
+// nil if egress proxy is not configured or if setup succeeded.
+func setupEgressProxy(log *Logger, cfg *vmconfig.Config) error {
+	if cfg == nil || cfg.EgressProxy == nil || !cfg.EgressProxy.Enabled {
+		return nil
+	}
+	if err := addEgressProxyHost(cfg.EgressProxy); err != nil {
+		return err
+	}
+	if cfg.EgressProxy.CACertPEM == "" {
 		return nil
 	}
 
@@ -41,4 +49,23 @@ func installEgressProxyCA(log *Logger, cfg *vmconfig.Config) error {
 
 func lookupUpdateCACertificatesPath() (string, error) {
 	return exec.LookPath("update-ca-certificates")
+}
+
+// addEgressProxyHost maps the proxy URL's host name to HostIP in /etc/hosts.
+func addEgressProxyHost(proxy *vmconfig.EgressProxyConfig) error {
+	if proxy.HostIP == "" {
+		return nil
+	}
+	u, err := url.Parse(proxy.ProxyURL)
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("parse proxy URL %q: %v", proxy.ProxyURL, err)
+	}
+	existing, err := os.ReadFile("/etc/hosts")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read /etc/hosts: %w", err)
+	}
+	if err := os.WriteFile("/etc/hosts", []byte(vmconfig.SetHostsEntry(string(existing), u.Hostname(), proxy.HostIP)), 0644); err != nil {
+		return fmt.Errorf("write /etc/hosts: %w", err)
+	}
+	return nil
 }

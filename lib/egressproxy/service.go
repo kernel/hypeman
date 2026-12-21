@@ -43,6 +43,9 @@ type Service struct {
 	dataDir    string
 	gatewayIP  string
 	listenPort int
+	// allAddresses is set when the proxy listens on every host address because
+	// guests are on separate networks with different gateways.
+	allAddresses bool
 
 	server   *http.Server
 	listener net.Listener
@@ -148,13 +151,14 @@ func (s *Service) EnsureStarted(ctx context.Context, gatewayIP string) error {
 	defer s.mu.Unlock()
 
 	if s.listener != nil {
-		if gatewayIP != "" && gatewayIP != s.gatewayIP {
+		if gatewayIP != s.gatewayIP && (gatewayIP == "" || !s.allAddresses) {
 			return fmt.Errorf("%w: current=%s requested=%s", ErrGatewayMismatch, s.gatewayIP, gatewayIP)
 		}
 		return nil
 	}
 
 	s.gatewayIP = gatewayIP
+	s.allAddresses = gatewayIP == ""
 	listenAddr := net.JoinHostPort(gatewayIP, strconv.Itoa(s.listenPort))
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
@@ -237,11 +241,15 @@ func (s *Service) RegisterInstance(ctx context.Context, gatewayIP string, cfg In
 
 	result = "success"
 	log.DebugContext(ctx, "registered instance with egress proxy", "instance_id", cfg.InstanceID, "enforcement_mode", enforcementMode, "inject_rule_count", len(injectRules))
-	return GuestConfig{
+	guestCfg := GuestConfig{
 		Enabled:   true,
 		ProxyURL:  s.proxyURLLocked(),
 		CACertPEM: s.caPEM,
-	}, nil
+	}
+	if s.allAddresses {
+		guestCfg.HostIP = cfg.GatewayIP
+	}
+	return guestCfg, nil
 }
 
 func compileHeaderInjectRules(cfgRules []HeaderInjectRuleConfig) ([]headerInjectRule, error) {
@@ -350,6 +358,9 @@ func (s *Service) ProxyURL() string {
 }
 
 func (s *Service) proxyURLLocked() string {
+	if s.allAddresses {
+		return fmt.Sprintf("http://%s:%d", ProxyHostName, s.listenPort)
+	}
 	if s.gatewayIP == "" {
 		return ""
 	}
@@ -358,6 +369,16 @@ func (s *Service) proxyURLLocked() string {
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sourceIP := sourceIPFromRemoteAddr(r.RemoteAddr)
+	// Listening on every host address reaches beyond the guests, so only registered
+	// guests may use the proxy.
+	s.mu.RLock()
+	_, registered := s.policiesBySourceIP[sourceIP]
+	allAddresses := s.allAddresses
+	s.mu.RUnlock()
+	if allAddresses && !registered {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	if r.Method == http.MethodConnect {
 		s.handleConnect(w, r, sourceIP)
 		return

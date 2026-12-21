@@ -363,10 +363,12 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 			}
 		}
 		prepareMacOSSnapshotRestoreMetadata(&restored, &sourceMeta.StoredMetadata, rec.Snapshot.Kind, targetState)
-		// The restored record carries the address the snapshot was taken with. If another
-		// instance has since taken it, a cold boot gets a new address; saved memory
-		// cannot change address, so its restore is refused. The current address is held
-		// if it changes, as a delete would.
+	}
+	// The restored record carries the address the snapshot was taken with. If another
+	// instance has since taken it, a cold boot gets a new address; saved memory
+	// cannot change address, so its restore is refused. The current address is held
+	// if it changes, as a delete would.
+	if restored.usesVmnetNetwork() {
 		if restored.IP != "" && restored.IP != sourceMeta.IP {
 			ok, err := m.macOSAddressAvailable(id, restored.IP)
 			if err != nil {
@@ -381,9 +383,11 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 		}
 		if sourceMeta.IP != "" && sourceMeta.IP != restored.IP {
 			if err := m.releaseMacOSAddress(id, sourceMeta.IP); err != nil {
-				return nil, fmt.Errorf("release macOS guest address: %w", err)
+				return nil, fmt.Errorf("release vmnet guest address: %w", err)
 			}
 		}
+	}
+	if restored.MacOS != nil {
 		if err := m.replaceMacOSInstanceWithSnapshotPayload(snapshotID, &metadata{StoredMetadata: restored}); err != nil {
 			return nil, err
 		}
@@ -526,7 +530,9 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 	} else {
 		forkMeta.VsockCID = generateVsockCID(forkID)
 	}
-	clearForkNetworkIdentity(&forkMeta, rec.Snapshot.Kind == SnapshotKindStandby)
+	if err := clearForkNetworkIdentity(&forkMeta, rec.Snapshot.Kind == SnapshotKindStandby); err != nil {
+		return nil, err
+	}
 
 	if rec.Snapshot.Kind == SnapshotKindStandby {
 		netCfg := (*hypervisor.ForkNetworkConfig)(nil)
