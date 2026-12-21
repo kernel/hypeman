@@ -570,6 +570,9 @@ func Load(configPath string) (*Config, error) {
 	if err := k.Load(structs.Provider(defaults, "koanf"), nil); err != nil {
 		return nil, fmt.Errorf("failed to load default config: %w", err)
 	}
+	// registry.insecure has no static default: when left unset it is derived
+	// from the registry URL after the file and env layers are loaded.
+	k.Delete("registry.insecure")
 
 	// 2. Load from YAML config file
 	explicitPath := configPath != ""
@@ -629,6 +632,9 @@ func Load(configPath string) (*Config, error) {
 	}}); err != nil {
 		return nil, fmt.Errorf("invalid oauth config: %w", err)
 	}
+	if !k.Exists("registry.insecure") {
+		cfg.Registry.Insecure = usesEmbeddedRegistry(cfg.Registry)
+	}
 	cfg.expandPathFields()
 
 	// Empty is allowed here (the server fails later); a shipped placeholder is
@@ -638,6 +644,17 @@ func Load(configPath string) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// usesEmbeddedRegistry reports whether the registry is the one served by the
+// API itself, which listens on plain HTTP. Builders must push to it over HTTP;
+// an HTTPS push fails with "server gave HTTP response to HTTPS client".
+// Mirrors the loopback rewrite in lib/providers.builderRegistryURL.
+func usesEmbeddedRegistry(r RegistryConfig) bool {
+	if r.CACertFile != "" {
+		return false
+	}
+	return r.URL == "" || strings.HasPrefix(r.URL, "localhost:") || strings.HasPrefix(r.URL, "127.0.0.1:")
 }
 
 func (c *Config) expandPathFields() {

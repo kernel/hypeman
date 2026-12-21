@@ -679,3 +679,69 @@ func TestValidateMacOSSubnetCIDR(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadDerivesRegistryInsecureFromRegistryURL(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		env  map[string]string
+		want bool
+	}{
+		{
+			name: "default embedded registry is plain HTTP",
+			yaml: "{}\n",
+			want: true,
+		},
+		{
+			name: "loopback ip registry is plain HTTP",
+			yaml: "registry:\n  url: 127.0.0.1:4973\n",
+			want: true,
+		},
+		{
+			name: "explicit insecure false is respected",
+			yaml: "registry:\n  insecure: false\n",
+			want: false,
+		},
+		{
+			name: "explicit insecure true is respected for external registry",
+			yaml: "registry:\n  url: registry.example.com:5000\n  insecure: true\n",
+			want: true,
+		},
+		{
+			name: "external registry keeps TLS",
+			yaml: "registry:\n  url: registry.example.com:443\n",
+			want: false,
+		},
+		{
+			name: "loopback registry with CA certificate keeps TLS",
+			yaml: "registry:\n  ca_cert_file: /etc/hypeman/registry-ca.pem\n",
+			want: false,
+		},
+		{
+			name: "env override false is respected",
+			yaml: "{}\n",
+			env:  map[string]string{"REGISTRY__INSECURE": "false"},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(cfgPath, []byte(tt.yaml), 0600); err != nil {
+				t.Fatalf("write temp config: %v", err)
+			}
+
+			cfg, err := Load(cfgPath)
+			if err != nil {
+				t.Fatalf("load config: %v", err)
+			}
+			if cfg.Registry.Insecure != tt.want {
+				t.Fatalf("expected registry.insecure to be %t, got %t", tt.want, cfg.Registry.Insecure)
+			}
+		})
+	}
+}
