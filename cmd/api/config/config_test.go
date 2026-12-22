@@ -728,6 +728,66 @@ func TestLoadDerivesRegistryInsecureFromRegistryURL(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "empty url is the embedded registry",
+			yaml: "registry:\n  url: \"\"\n",
+			want: true,
+		},
+		{
+			name: "localhost on the api port is plain HTTP",
+			yaml: "registry:\n  url: \"localhost:4973\"\n",
+			want: true,
+		},
+		{
+			name: "http scheme on the api port is plain HTTP",
+			yaml: "registry:\n  url: \"http://localhost:4973\"\n",
+			want: true,
+		},
+		{
+			name: "ipv6 loopback on the api port is plain HTTP",
+			yaml: "registry:\n  url: \"[::1]:4973\"\n",
+			want: true,
+		},
+		{
+			name: "loopback follows a custom api port",
+			yaml: "port: \"8080\"\nregistry:\n  url: \"localhost:8080\"\n",
+			want: true,
+		},
+		{
+			name: "https scheme keeps TLS on the api port",
+			yaml: "registry:\n  url: \"https://localhost:4973\"\n",
+			want: false,
+		},
+		{
+			name: "https ipv6 loopback keeps TLS on the api port",
+			yaml: "registry:\n  url: \"https://[::1]:4973\"\n",
+			want: false,
+		},
+		{
+			name: "loopback on another port keeps TLS",
+			yaml: "registry:\n  url: \"localhost:5000\"\n",
+			want: false,
+		},
+		{
+			name: "http loopback on another port keeps TLS",
+			yaml: "registry:\n  url: \"http://127.0.0.1:5000\"\n",
+			want: false,
+		},
+		{
+			name: "default port keeps TLS when the api listens elsewhere",
+			yaml: "port: \"8080\"\nregistry:\n  url: \"localhost:4973\"\n",
+			want: false,
+		},
+		{
+			name: "external registry on the api port keeps TLS",
+			yaml: "registry:\n  url: \"registry.example.com:4973\"\n",
+			want: false,
+		},
+		{
+			name: "explicit insecure false wins over http scheme",
+			yaml: "registry:\n  url: \"http://localhost:4973\"\n  insecure: false\n",
+			want: false,
+		},
+		{
 			name: "env override false is respected",
 			yaml: "{}\n",
 			env:  map[string]string{"REGISTRY__INSECURE": "false"},

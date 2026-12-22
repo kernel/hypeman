@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"os"
 	"strconv"
@@ -483,7 +484,9 @@ func builderRegistryURL(configuredURL string, networkManager network.Manager) (s
 	if registryURL == "" {
 		registryURL = "localhost:4973"
 	}
-	if !strings.HasPrefix(registryURL, "localhost:") && !strings.HasPrefix(registryURL, "127.0.0.1:") {
+	// An https:// URL does not parse as host:port and is left as configured.
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(registryURL, "http://"))
+	if err != nil || (host != "localhost" && host != "127.0.0.1" && host != "::1") {
 		return registryURL, nil
 	}
 
@@ -491,7 +494,6 @@ func builderRegistryURL(configuredURL string, networkManager network.Manager) (s
 	if err != nil {
 		return "", fmt.Errorf("get effective default network for registry URL rewrite: %w", err)
 	}
-	port := strings.SplitN(registryURL, ":", 2)[1]
 	return defaultNetwork.Gateway + ":" + port, nil
 }
 

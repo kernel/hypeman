@@ -1,9 +1,13 @@
 package providers
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/kernel/hypeman/cmd/api/config"
+	"github.com/kernel/hypeman/lib/network"
+	"github.com/kernel/hypeman/lib/paths"
 	snapshotstore "github.com/kernel/hypeman/lib/snapshot"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -64,6 +68,59 @@ func TestSnapshotDefaultsFromConfigKeepsZstdLevel(t *testing.T) {
 	require.NotNil(t, defaults.Compression)
 	require.NotNil(t, defaults.Compression.Level)
 	assert.Equal(t, 5, *defaults.Compression.Level)
+}
+
+func TestBuilderRegistryURLRewritesLoopbackSpellings(t *testing.T) {
+	cfg := &config.Config{Network: config.NetworkConfig{SubnetCIDR: "10.100.0.0/16"}}
+	networkManager := network.NewManager(paths.New(t.TempDir()), cfg, nil)
+	defaultNetwork, err := networkManager.EffectiveDefaultNetwork()
+	require.NoError(t, err)
+	gateway := defaultNetwork.Gateway
+
+	for registryURL, want := range map[string]string{
+		"":                          gateway + ":4973",
+		"localhost:5000":            gateway + ":5000",
+		"127.0.0.1:4973":            gateway + ":4973",
+		"[::1]:4973":                gateway + ":4973",
+		"http://localhost:4973":     gateway + ":4973",
+		"http://[::1]:4973":         gateway + ":4973",
+		"https://localhost:4973":    "https://localhost:4973",
+		"registry.example.com:4973": "registry.example.com:4973",
+	} {
+		resolved, err := builderRegistryURL(registryURL, networkManager)
+		require.NoError(t, err)
+		assert.Equal(t, want, resolved, registryURL)
+	}
+}
+
+// config.Load cannot import lib/network, so check that both agree on the gateway.
+func TestRegistryAtDefaultGatewayDerivesInsecure(t *testing.T) {
+	for name, networkYAML := range map[string]string{
+		"default subnet":  "",
+		"custom subnet":   "network:\n  subnet_cidr: 172.30.5.0/24\n",
+		"unmasked subnet": "network:\n  subnet_cidr: 172.30.5.9/24\n",
+		"custom gateway":  "network:\n  subnet_cidr: 172.30.5.0/24\n  subnet_gateway: 172.30.5.254\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+			load := func(registryURL string) *config.Config {
+				yaml := networkYAML + "registry:\n  url: \"" + registryURL + "\"\n"
+				require.NoError(t, os.WriteFile(cfgPath, []byte(yaml), 0600))
+				cfg, err := config.Load(cfgPath)
+				require.NoError(t, err)
+				return cfg
+			}
+			networkManager := network.NewManager(paths.New(t.TempDir()), load(""), nil)
+			defaultNetwork, err := networkManager.EffectiveDefaultNetwork()
+			require.NoError(t, err)
+			gateway := defaultNetwork.Gateway
+
+			assert.True(t, load(gateway+":4973").Registry.Insecure)
+			assert.True(t, load("http://"+gateway+":4973").Registry.Insecure)
+			assert.False(t, load("https://"+gateway+":4973").Registry.Insecure)
+			assert.False(t, load(gateway+":5000").Registry.Insecure)
+		})
+	}
 }
 
 func intPtr(v int) *int {

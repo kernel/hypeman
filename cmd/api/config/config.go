@@ -633,7 +633,7 @@ func Load(configPath string) (*Config, error) {
 		return nil, fmt.Errorf("invalid oauth config: %w", err)
 	}
 	if !hasKeyFold(k, "registry.insecure") {
-		cfg.Registry.Insecure = usesEmbeddedRegistry(cfg.Registry)
+		cfg.Registry.Insecure = cfg.usesEmbeddedRegistry()
 	}
 	cfg.expandPathFields()
 
@@ -660,12 +660,42 @@ func hasKeyFold(k *koanf.Koanf, target string) bool {
 // usesEmbeddedRegistry reports whether the registry is the one served by the
 // API itself, which listens on plain HTTP. Builders must push to it over HTTP;
 // an HTTPS push fails with "server gave HTTP response to HTTPS client".
-// Mirrors the loopback rewrite in lib/providers.builderRegistryURL.
-func usesEmbeddedRegistry(r RegistryConfig) bool {
-	if r.CACertFile != "" {
+// Any other registry, including one on another loopback port, keeps TLS.
+func (c *Config) usesEmbeddedRegistry() bool {
+	if c.Registry.CACertFile != "" {
 		return false
 	}
-	return r.URL == "" || strings.HasPrefix(r.URL, "localhost:") || strings.HasPrefix(r.URL, "127.0.0.1:")
+	registryURL := c.Registry.URL
+	if registryURL == "" {
+		registryURL = "localhost:4973" // same fallback as lib/providers.builderRegistryURL
+	}
+	// An https:// URL does not parse as host:port, so it is never embedded.
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(registryURL, "http://"))
+	if err != nil || port != c.Port {
+		return false
+	}
+	switch host {
+	case "localhost", "127.0.0.1", "::1", c.defaultNetworkGateway():
+		return true
+	}
+	return false
+}
+
+// defaultNetworkGateway returns the host address guests see on the default
+// network. It mirrors lib/network's EffectiveDefaultNetwork, which imports this
+// package.
+func (c *Config) defaultNetworkGateway() string {
+	if runtime.GOOS == "darwin" {
+		return "192.168.64.1" // VZ shared NAT; the Linux bridge settings do not apply
+	}
+	if c.Network.SubnetGateway != "" {
+		return c.Network.SubnetGateway
+	}
+	subnet, err := netip.ParsePrefix(c.Network.SubnetCIDR)
+	if err != nil {
+		return ""
+	}
+	return subnet.Masked().Addr().Next().String()
 }
 
 func (c *Config) expandPathFields() {
