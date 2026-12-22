@@ -703,6 +703,16 @@ func TestLoadDerivesRegistryInsecureFromRegistryURL(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "explicit differently-cased Insecure false is respected",
+			yaml: "registry:\n  Insecure: false\n",
+			want: false,
+		},
+		{
+			name: "explicit differently-cased Registry.INSECURE false is respected",
+			yaml: "Registry:\n  INSECURE: false\n",
+			want: false,
+		},
+		{
 			name: "explicit insecure true is respected for external registry",
 			yaml: "registry:\n  url: registry.example.com:5000\n  insecure: true\n",
 			want: true,

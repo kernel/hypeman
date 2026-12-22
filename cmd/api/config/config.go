@@ -632,7 +632,7 @@ func Load(configPath string) (*Config, error) {
 	}}); err != nil {
 		return nil, fmt.Errorf("invalid oauth config: %w", err)
 	}
-	if !k.Exists("registry.insecure") {
+	if !hasKeyFold(k, "registry.insecure") {
 		cfg.Registry.Insecure = usesEmbeddedRegistry(cfg.Registry)
 	}
 	cfg.expandPathFields()
@@ -644,6 +644,17 @@ func Load(configPath string) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// hasKeyFold reports whether k contains any key matching target ignoring ASCII
+// case, matching mapstructure's case-insensitive field unmarshaling.
+func hasKeyFold(k *koanf.Koanf, target string) bool {
+	for _, key := range k.Keys() {
+		if strings.EqualFold(key, target) {
+			return true
+		}
+	}
+	return false
 }
 
 // usesEmbeddedRegistry reports whether the registry is the one served by the
