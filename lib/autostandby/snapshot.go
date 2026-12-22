@@ -24,8 +24,8 @@ type snapshotCheck struct {
 }
 
 func (c *Controller) planSnapshot(reconcile bool) *snapshotBatch {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	batch := &snapshotBatch{}
 	now := c.now()
 	for id, state := range c.states {
@@ -37,6 +37,7 @@ func (c *Controller) planSnapshot(reconcile bool) *snapshotBatch {
 		if !state.needsSeed && !due && !checkActive {
 			continue
 		}
+		state.snapshotPending = true
 		batch.checks = append(batch.checks, snapshotCheck{
 			id:       id,
 			ip:       state.ip,
@@ -97,7 +98,11 @@ func (c *Controller) applySnapshot(ctx context.Context, batch *snapshotBatch) {
 		state := c.states[check.id]
 		// A policy is compiled anew on each lifecycle refresh. Activity
 		// advances the revision; a hold can replace just the timer.
-		if state == nil || state.compiledPolicy != check.policy || state.activityRevision != check.revision || state.standbyExecuting {
+		if state == nil {
+			continue
+		}
+		state.snapshotPending = false
+		if state.compiledPolicy != check.policy || state.activityRevision != check.revision || state.standbyExecuting {
 			continue
 		}
 		var write runtimePersistence

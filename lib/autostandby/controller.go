@@ -116,6 +116,7 @@ type controllerState struct {
 	compiledPolicy   *compiledPolicy
 	ip               netip.Addr
 	needsSeed        bool
+	snapshotPending  bool
 	inventoryMiss    bool
 	activityRevision uint64
 	activeInbound    map[ConnectionKey]struct{}
@@ -335,7 +336,16 @@ func (c *Controller) Run(ctx context.Context) error {
 			pending = true
 		case batch := <-done:
 			reading = false
+			// A ready result can win the select over already buffered SYNs.
+			// Take just the current backlog and keep metadata I/O out of the drain.
+			var writes []runtimePersistence
+			for range len(streamEvents) {
+				writes = append(writes, c.recordConnectionEvent(ctx, <-streamEvents)...)
+			}
 			c.applySnapshot(workerCtx, batch)
+			for _, write := range writes {
+				_ = c.persistRuntime(ctx, write)
+			}
 		case <-reconcileTicker.C:
 			pending, reconcile = true, true
 		case <-snapshotTicker.C:
@@ -702,7 +712,22 @@ func (c *Controller) seedLocked(state *controllerState, activeSet map[Connection
 	return persistence
 }
 
+func (s *controllerState) noteActivity() {
+	s.activityRevision++
+	// The in-flight snapshot will be discarded and may be the only evidence
+	// of another flow. Don't start an idle window from a partial set.
+	if s.snapshotPending {
+		s.needsSeed = true
+	}
+}
+
 func (c *Controller) handleConnectionEvent(ctx context.Context, event ConnectionEvent) {
+	for _, write := range c.recordConnectionEvent(ctx, event) {
+		_ = c.persistRuntime(ctx, write)
+	}
+}
+
+func (c *Controller) recordConnectionEvent(ctx context.Context, event ConnectionEvent) []runtimePersistence {
 	ctx, span := c.startSpan(ctx, "AutoStandbyHandleConntrackEvent",
 		attribute.String("event", string(event.Type)),
 	)
@@ -729,7 +754,7 @@ func (c *Controller) handleConnectionEvent(ctx context.Context, event Connection
 			if !matchesInboundConnection(state.ip, state.compiledPolicy, event.Connection) {
 				continue
 			}
-			state.activityRevision++
+			state.noteActivity()
 			if state.activeInbound == nil {
 				state.activeInbound = make(map[ConnectionKey]struct{})
 			}
@@ -747,7 +772,7 @@ func (c *Controller) handleConnectionEvent(ctx context.Context, event Connection
 			if _, ok := state.activeInbound[key]; !ok {
 				continue
 			}
-			state.activityRevision++
+			state.noteActivity()
 			delete(state.activeInbound, key)
 			// Until a seed succeeds, the stream can be missing older flows.
 			if len(state.activeInbound) > 0 || state.needsSeed {
@@ -765,10 +790,7 @@ func (c *Controller) handleConnectionEvent(ctx context.Context, event Connection
 		}
 	}
 	c.mu.Unlock()
-
-	for _, persistence := range persistences {
-		_ = c.persistRuntime(ctx, persistence)
-	}
+	return persistences
 }
 
 // A confirmation must come from a read started after the deadline. A failed

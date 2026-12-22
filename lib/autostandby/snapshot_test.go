@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -97,6 +98,91 @@ func TestRunBatchesLifecycleAndConfirmationWhileProcessingLiveEvents(t *testing.
 	require.NotContains(t, store.standbyCalls(), "0")
 	require.NotContains(t, store.standbyCalls(), first.ID)
 	require.Empty(t, source.reads)
+}
+
+func TestQueuedConnectionsBeatCompletedConfirmation(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		expired := time.Now().Add(-time.Hour)
+		var guests []Instance
+		for i := range 10 {
+			guests = append(guests, idleTestInstance(fmt.Sprint(i), fmt.Sprintf("192.0.2.%d", i+1), expired))
+		}
+		store := newFakeInstanceStore(guests)
+		stream := &fakeConnectionStream{events: make(chan ConnectionEvent, len(guests))}
+		source := &gatedSource{stream: stream, reads: make(chan chan []Connection)}
+		c := NewController(store, source, ControllerOptions{})
+		done := make(chan error, 1)
+		go func() { done <- c.Run(ctx) }()
+		startup := <-source.reads
+		startup <- nil
+		confirmation := <-source.reads
+
+		// Stall the loop on the first write while the read finishes. All
+		// but the last guest get a connection before the loop resumes.
+		release := make(chan struct{})
+		store.setRuntimeHook = func(id string, _ *Runtime) {
+			if id == "0" {
+				<-release
+			}
+		}
+		connect := func(i int, state TCPState) {
+			stream.events <- ConnectionEvent{Type: ConnectionEventNew, Connection: Connection{
+				OriginalSourceIP:      mustAddr("198.51.100.1"),
+				OriginalDestinationIP: mustAddr(guests[i].IP),
+				TCPState:              state,
+			}}
+		}
+		connect(0, TCPStateEstablished)
+		synctest.Wait()
+		confirmation <- nil
+		for i := 1; i <= 8; i += 2 {
+			connect(i, TCPStateSynSent)
+			connect(i+1, TCPStateEstablished)
+		}
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		cancel()
+		require.NoError(t, <-done)
+		require.Equal(t, []string{"9"}, store.standbyCalls())
+	})
+}
+
+func TestCloseRacingReconcileRequiresFreshIdleWindow(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Now().UTC()
+	inst := idleTestInstance("busy", "192.0.2.1", now.Add(-time.Hour))
+	a := Connection{
+		OriginalSourceIP:      mustAddr("198.51.100.1"),
+		OriginalSourcePort:    50001,
+		OriginalDestinationIP: mustAddr(inst.IP),
+		TCPState:              TCPStateEstablished,
+	}
+	b := a
+	b.OriginalSourcePort++
+	source := &fakeConnectionSource{connections: []Connection{a}}
+	c := NewController(newFakeInstanceStore([]Instance{inst}), source, ControllerOptions{Now: func() time.Time { return now }})
+	defer c.stopAllTimers()
+	require.NoError(t, c.startupResync(ctx))
+
+	// B's NEW was lost. Only the reconcile saw B, but A's close races it.
+	source.connections = []Connection{a, b}
+	batch := c.planSnapshot(true)
+	batch.read(ctx, c)
+	c.handleConnectionEvent(ctx, ConnectionEvent{Type: ConnectionEventDestroy, Connection: a})
+	c.applySnapshot(ctx, batch)
+	require.Nil(t, c.Describe(inst).NextStandbyAt)
+	source.connections = []Connection{b}
+	c.flushSnapshot(ctx, true)
+	require.Equal(t, StatusActive, c.Describe(inst).Status)
+	now = now.Add(59 * time.Second)
+	c.handleConnectionEvent(ctx, ConnectionEvent{Type: ConnectionEventDestroy, Connection: b})
+	deadline := now.Add(time.Minute)
+	require.Equal(t, &deadline, c.Describe(inst).NextStandbyAt)
 }
 
 func TestSnapshotDiscardsDeletedAndDisabledInstances(t *testing.T) {
