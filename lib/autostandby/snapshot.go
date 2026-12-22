@@ -9,7 +9,6 @@ import (
 // A batch is frozen before ListConnections starts. In particular, a timer
 // expiring during the read must wait for the next dump to confirm idleness.
 type snapshotBatch struct {
-	queues          eventQueues
 	checks          []snapshotCheck
 	connectionCount int
 	err             error
@@ -114,7 +113,7 @@ func (c *Controller) applySnapshot(ctx context.Context, batch *snapshotBatch) {
 			}
 		case check.timer != nil:
 			if state.timer == check.timer && len(state.activeInbound) == 0 && !now.Before(*state.nextStandbyAt) {
-				write = c.confirmIdleLocked(ctx, check.id, state, check.active, batch.err, batch.queues)
+				write = c.confirmIdleLocked(ctx, check.id, state, check.active, batch.err)
 			}
 		case batch.err == nil && state.needsReconcile():
 			write = c.reconcileLocked(check.id, state, check.active, now)

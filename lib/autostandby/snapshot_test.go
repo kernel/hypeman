@@ -154,33 +154,42 @@ func TestQueuedConnectionsBeatCompletedConfirmation(t *testing.T) {
 	})
 }
 
-func TestStandbyWorkerDefersForEventsQueuedAfterConfirmation(t *testing.T) {
+func TestQueuedStandbyRechecksTargetWhenSlotOpens(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	inst := idleTestInstance("busy", "192.0.2.1", time.Now().Add(-time.Hour))
-	store := newFakeInstanceStore([]Instance{inst})
-	c := NewController(store, &fakeConnectionSource{}, ControllerOptions{MaxConcurrentStandbys: 1})
-	defer c.stopAllTimers()
-	require.NoError(t, c.startupResync(ctx))
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		expired := time.Now().Add(-time.Hour)
+		busy := idleTestInstance("busy", "192.0.2.1", expired)
+		idle := idleTestInstance("idle", "192.0.2.2", expired)
+		store := newFakeInstanceStore([]Instance{busy, idle})
+		stream := &fakeConnectionStream{events: make(chan ConnectionEvent, 4)}
+		source := &gatedSource{stream: stream, reads: make(chan chan []Connection)}
+		c := NewController(store, source, ControllerOptions{MaxConcurrentStandbys: 1})
+		c.standbySlots <- struct{}{}
+		done := make(chan error, 1)
+		go func() { done <- c.Run(ctx) }()
+		startup := <-source.reads
+		startup <- nil
+		confirmation := <-source.reads
+		confirmation <- nil
+		synctest.Wait()
+		require.Equal(t, StatusStandbyRequested, c.Describe(busy).Status)
 
-	// A SYN arrives after dispatch while the only worker slot is occupied.
-	c.standbySlots <- struct{}{}
-	events := make(chan ConnectionEvent, 1)
-	batch := c.planSnapshot(false)
-	batch.read(ctx, c)
-	batch.queues.connections = events
-	c.finishSnapshot(ctx, batch)
-	events <- ConnectionEvent{Type: ConnectionEventNew, Connection: Connection{
-		OriginalSourceIP:      mustAddr("198.51.100.1"),
-		OriginalDestinationIP: mustAddr(inst.IP),
-		TCPState:              TCPStateSynSent,
-	}}
-	<-c.standbySlots
-	c.standbyWG.Wait()
-	require.Empty(t, store.standbyCalls())
-	require.NotNil(t, c.Describe(inst).NextStandbyAt)
-	c.handleConnectionEvent(ctx, <-events)
-	require.Equal(t, StatusActive, c.Describe(inst).Status)
+		// Both guests have been confirmed idle. A pending SYN must veto
+		// just its own guest, without forcing a second read for the other.
+		stream.events <- ConnectionEvent{Type: ConnectionEventNew, Connection: Connection{
+			OriginalSourceIP:      mustAddr("198.51.100.1"),
+			OriginalDestinationIP: mustAddr(busy.IP),
+			TCPState:              TCPStateSynSent,
+		}}
+		<-c.standbySlots
+		synctest.Wait()
+		cancel()
+		require.NoError(t, <-done)
+		require.Equal(t, []string{idle.ID}, store.standbyCalls())
+		require.Equal(t, StatusActive, c.Describe(busy).Status)
+	})
 }
 
 func TestCloseRacingReconcileRequiresFreshIdleWindow(t *testing.T) {

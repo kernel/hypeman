@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/kernel/hypeman/lib/autostandby"
 	"github.com/kernel/hypeman/lib/guest"
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/instances/phasetracking"
@@ -41,6 +42,11 @@ func (m *manager) standbyInstance(
 	if err != nil {
 		log.ErrorContext(ctx, "failed to load instance metadata", "instance_id", id, "error", err)
 		return nil, err
+	}
+	// The controller may not have received a disable yet. This read is
+	// serialized with policy updates by the per-instance lock.
+	if req.RequireAutoStandby && (meta.AutoStandby == nil || !meta.AutoStandby.Enabled) {
+		return nil, autostandby.ErrPolicyDisabled
 	}
 	if err := m.admitGuestOperation(&meta.StoredMetadata); err != nil {
 		return nil, err

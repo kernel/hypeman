@@ -65,7 +65,7 @@ func (s autoStandbyInstanceStore) ListInstances(ctx context.Context) ([]autostan
 }
 
 func (s autoStandbyInstanceStore) StandbyInstance(ctx context.Context, id string) error {
-	_, err := s.manager.StandbyInstance(ctx, id, instances.StandbyInstanceRequest{})
+	_, err := s.manager.StandbyInstance(ctx, id, instances.StandbyInstanceRequest{RequireAutoStandby: true})
 	if errors.Is(err, instances.ErrNotFound) {
 		return fmt.Errorf("%w: %v", autostandby.ErrInstanceNotFound, err)
 	}

@@ -27,6 +27,10 @@ const (
 // controller drops its tracking state instead of re-arming the idle timer.
 var ErrInstanceNotFound = errors.New("instance not found")
 
+// ErrPolicyDisabled cancels an automatic standby when the manager finds
+// that the policy was disabled before it acquired the instance lock.
+var ErrPolicyDisabled = errors.New("auto-standby policy disabled")
+
 // ErrStandbyInProgress signals that a standby operation is already executing
 // and can no longer be cancelled.
 var ErrStandbyInProgress = errors.New("standby in progress")
@@ -155,6 +159,7 @@ type Controller struct {
 	timerFired           chan struct{}
 	streamReady          chan ConnectionStream
 	standbySlots         chan struct{}
+	standbyReady         chan string
 	standbyWG            sync.WaitGroup
 
 	// mu guards in-memory state only and must never be held across metadata
@@ -219,10 +224,6 @@ type eventQueues struct {
 	instances   <-chan InstanceEvent
 }
 
-func (q eventQueues) pending() bool {
-	return len(q.connections) > 0 || len(q.instances) > 0
-}
-
 // Run starts the controller and blocks until ctx is cancelled.
 func (c *Controller) Run(ctx context.Context) error {
 	log := c.log.With("tracking_mode", trackingModeConntrackEventsV4TCP)
@@ -231,6 +232,7 @@ func (c *Controller) Run(ctx context.Context) error {
 	// Workers outlive individual loop iterations; cancel them when the
 	// loop exits for any reason (not just ctx) and wait for in-flight work.
 	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	c.standbyReady = make(chan string)
 	defer c.stopAllTimers()
 	defer c.standbyWG.Wait()
 	defer cancelWorkers()
@@ -292,6 +294,7 @@ func (c *Controller) Run(ctx context.Context) error {
 			streamErrors = stream.Errors()
 		}
 
+		queues := eventQueues{connections: streamEvents, instances: instanceEvents}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -342,8 +345,11 @@ func (c *Controller) Run(ctx context.Context) error {
 			pending = true
 		case batch := <-done:
 			reading = false
-			batch.queues = eventQueues{connections: streamEvents, instances: instanceEvents}
-			if c.finishSnapshot(workerCtx, batch) {
+			if c.afterDrain(workerCtx, queues, func() { c.applySnapshot(workerCtx, batch) }) {
+				pending = true
+			}
+		case id := <-c.standbyReady:
+			if c.afterDrain(workerCtx, queues, func() { c.startStandby(workerCtx, id) }) {
 				pending = true
 			}
 		case <-reconcileTicker.C:
@@ -608,34 +614,38 @@ func (c *Controller) processInstanceEvent(ctx context.Context, event InstanceEve
 	}
 }
 
-// Drain both queues before applying a completed read. Each has one producer
-// that can be blocked sending beyond its buffer. Bound the work even if more
-// events keep arriving. Lifecycle changes need another snapshot.
-func (c *Controller) finishSnapshot(ctx context.Context, batch *snapshotBatch) bool {
-	q := batch.queues
+// Give each queue its own budget so a busy stream cannot crowd out the
+// other. Include the one producer that can be blocked beyond each buffer.
+// Lifecycle changes need another snapshot.
+func (c *Controller) afterDrain(ctx context.Context, q eventQueues, commit func()) bool {
 	var writes []runtimePersistence
 	changed := false
-drain:
-	for range cap(q.connections) + cap(q.instances) + 2 {
+instances:
+	for range cap(q.instances) + 1 {
 		select {
 		case event, ok := <-q.instances:
 			if !ok {
-				q.instances = nil
-				continue
+				break instances
 			}
 			c.processInstanceEvent(ctx, event)
 			changed = true
+		default:
+			break instances
+		}
+	}
+connections:
+	for range cap(q.connections) + 1 {
+		select {
 		case event, ok := <-q.connections:
 			if !ok {
-				q.connections = nil
-				continue
+				break connections
 			}
 			writes = append(writes, c.recordConnectionEvent(ctx, event)...)
 		default:
-			break drain
+			break connections
 		}
 	}
-	c.applySnapshot(ctx, batch)
+	commit()
 	for _, write := range writes {
 		_ = c.persistRuntime(ctx, write)
 	}
@@ -836,7 +846,7 @@ func (c *Controller) recordConnectionEvent(ctx context.Context, event Connection
 
 // A confirmation must come from a read started after the deadline. A failed
 // read restarts the countdown rather than assuming the instance is idle.
-func (c *Controller) confirmIdleLocked(ctx context.Context, id string, state *controllerState, activeSet map[ConnectionKey]struct{}, err error, queues eventQueues) runtimePersistence {
+func (c *Controller) confirmIdleLocked(ctx context.Context, id string, state *controllerState, activeSet map[ConnectionKey]struct{}, err error) runtimePersistence {
 	if err != nil {
 		idleSince := c.now().UTC()
 		state.idleSince = &idleSince
@@ -872,51 +882,47 @@ func (c *Controller) confirmIdleLocked(ctx context.Context, id string, state *co
 		case <-ctx.Done():
 			return
 		}
-		defer func() { <-c.standbySlots }()
-		c.executeStandby(ctx, id, instanceName, queues)
+		if c.standbyReady == nil {
+			c.startStandby(ctx, id)
+			return
+		}
+		select {
+		case c.standbyReady <- id:
+		case <-ctx.Done():
+			<-c.standbySlots
+		}
 	})
 	return runtimePersistence{}
 }
 
-func (c *Controller) executeStandby(ctx context.Context, id string, instanceName string, queues eventQueues) {
-	// The slot may have been acquired in the same instant shutdown began;
-	// never start a new standby after cancellation.
-	if ctx.Err() != nil {
-		return
-	}
-
-	ctx, span := c.startSpan(ctx, "AutoStandbyStandbyAttempt",
-		attribute.String("instance_id", id),
-	)
-	defer func() {
-		if span != nil {
-			span.End()
-		}
-	}()
-
+// Commit on the event loop after a slot opens, not on the worker. An event
+// cannot be between receive and application when we check the target here.
+func (c *Controller) startStandby(ctx context.Context, id string) {
 	c.mu.Lock()
 	state := c.states[id]
-	if state == nil || state.compiledPolicy == nil || len(state.activeInbound) > 0 || !state.standbyRequested || state.standbyExecuting {
-		if state != nil && len(state.activeInbound) > 0 {
-			state.standbyRequested = false
-		}
+	if ctx.Err() != nil || state == nil || state.compiledPolicy == nil || len(state.activeInbound) > 0 || !state.standbyRequested || state.standbyExecuting {
 		c.mu.Unlock()
-		return
-	}
-	// The drain may have hit its budget, or a connection or policy update
-	// arrived while waiting for a worker slot. Require a fresh confirmation.
-	if queues.pending() {
-		state.standbyRequested = false
-		c.armTimerLocked(id, state, c.now().UTC())
-		c.mu.Unlock()
+		<-c.standbySlots
 		return
 	}
 	// standbyExecuting survives state refreshes (which reset standbyRequested),
 	// so resyncs racing a running standby cannot dispatch a duplicate worker.
 	state.standbyExecuting = true
 	idleTimeout := state.idleTimeout
+	instanceName := state.instance.Name
 	c.standbyInFlight++
 	c.mu.Unlock()
+	c.standbyWG.Go(func() {
+		defer func() { <-c.standbySlots }()
+		c.executeStandby(ctx, id, instanceName, idleTimeout)
+	})
+}
+
+func (c *Controller) executeStandby(ctx context.Context, id, instanceName string, idleTimeout time.Duration) {
+	ctx, span := c.startSpan(ctx, "AutoStandbyStandbyAttempt", attribute.String("instance_id", id))
+	if span != nil {
+		defer span.End()
+	}
 	defer func() {
 		c.mu.Lock()
 		if state := c.states[id]; state != nil {
@@ -926,7 +932,8 @@ func (c *Controller) executeStandby(ctx context.Context, id string, instanceName
 		c.mu.Unlock()
 	}()
 
-	if err := c.store.StandbyInstance(ctx, id); err != nil {
+	err := c.store.StandbyInstance(ctx, id)
+	if err != nil && !errors.Is(err, ErrPolicyDisabled) {
 		recordSpanError(span, err)
 		c.recordStandbyAttempt("error")
 		c.recordControllerError("standby")
@@ -964,11 +971,13 @@ func (c *Controller) executeStandby(ctx context.Context, id string, instanceName
 		return
 	}
 
-	c.recordStandbyAttempt("success")
-	c.log.Info("instance entered standby due to inbound inactivity", "instance_id", id, "instance_name", instanceName, "idle_timeout", idleTimeout)
+	if err == nil {
+		c.recordStandbyAttempt("success")
+		c.log.Info("instance entered standby due to inbound inactivity", "instance_id", id, "instance_name", instanceName, "idle_timeout", idleTimeout)
+	}
 
 	c.mu.Lock()
-	state = c.states[id]
+	state := c.states[id]
 	var persistence runtimePersistence
 	if state != nil {
 		c.clearStateLocked(state)
