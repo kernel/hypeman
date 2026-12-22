@@ -214,6 +214,15 @@ func NewController(store InstanceStore, source ConnectionSource, opts Controller
 	return c
 }
 
+type eventQueues struct {
+	connections <-chan ConnectionEvent
+	instances   <-chan InstanceEvent
+}
+
+func (q eventQueues) pending() bool {
+	return len(q.connections) > 0 || len(q.instances) > 0
+}
+
 // Run starts the controller and blocks until ctx is cancelled.
 func (c *Controller) Run(ctx context.Context) error {
 	log := c.log.With("tracking_mode", trackingModeConntrackEventsV4TCP)
@@ -326,25 +335,16 @@ func (c *Controller) Run(ctx context.Context) error {
 			if !ok {
 				return nil
 			}
-			if err := c.handleInstanceEvent(ctx, event); err != nil {
-				c.recordObserverError("instance_event")
-				log.Warn("auto-standby instance event handling failed", "action", event.Action, "instance_id", event.InstanceID, "error", err)
-			}
+			c.processInstanceEvent(ctx, event)
 			pending = true
 		case <-c.timerFired:
 			// One wake covers all expired timers, including bursts larger than the channel.
 			pending = true
 		case batch := <-done:
 			reading = false
-			// A ready result can win the select over already buffered SYNs.
-			// Take just the current backlog and keep metadata I/O out of the drain.
-			var writes []runtimePersistence
-			for range len(streamEvents) {
-				writes = append(writes, c.recordConnectionEvent(ctx, <-streamEvents)...)
-			}
-			c.applySnapshot(workerCtx, batch)
-			for _, write := range writes {
-				_ = c.persistRuntime(ctx, write)
+			batch.queues = eventQueues{connections: streamEvents, instances: instanceEvents}
+			if c.finishSnapshot(workerCtx, batch) {
+				pending = true
 			}
 		case <-reconcileTicker.C:
 			pending, reconcile = true, true
@@ -601,6 +601,47 @@ func (c *Controller) loadInventory(ctx context.Context) error {
 	return nil
 }
 
+func (c *Controller) processInstanceEvent(ctx context.Context, event InstanceEvent) {
+	if err := c.handleInstanceEvent(ctx, event); err != nil {
+		c.recordObserverError("instance_event")
+		c.log.Warn("auto-standby instance event handling failed", "action", event.Action, "instance_id", event.InstanceID, "error", err)
+	}
+}
+
+// Drain both queues before applying a completed read. Each has one producer
+// that can be blocked sending beyond its buffer. Bound the work even if more
+// events keep arriving. Lifecycle changes need another snapshot.
+func (c *Controller) finishSnapshot(ctx context.Context, batch *snapshotBatch) bool {
+	q := batch.queues
+	var writes []runtimePersistence
+	changed := false
+drain:
+	for range cap(q.connections) + cap(q.instances) + 2 {
+		select {
+		case event, ok := <-q.instances:
+			if !ok {
+				q.instances = nil
+				continue
+			}
+			c.processInstanceEvent(ctx, event)
+			changed = true
+		case event, ok := <-q.connections:
+			if !ok {
+				q.connections = nil
+				continue
+			}
+			writes = append(writes, c.recordConnectionEvent(ctx, event)...)
+		default:
+			break drain
+		}
+	}
+	c.applySnapshot(ctx, batch)
+	for _, write := range writes {
+		_ = c.persistRuntime(ctx, write)
+	}
+	return changed
+}
+
 func (c *Controller) handleInstanceEvent(ctx context.Context, event InstanceEvent) error {
 	if event.Action == InstanceEventDelete {
 		c.mu.Lock()
@@ -795,7 +836,7 @@ func (c *Controller) recordConnectionEvent(ctx context.Context, event Connection
 
 // A confirmation must come from a read started after the deadline. A failed
 // read restarts the countdown rather than assuming the instance is idle.
-func (c *Controller) confirmIdleLocked(ctx context.Context, id string, state *controllerState, activeSet map[ConnectionKey]struct{}, err error) runtimePersistence {
+func (c *Controller) confirmIdleLocked(ctx context.Context, id string, state *controllerState, activeSet map[ConnectionKey]struct{}, err error, queues eventQueues) runtimePersistence {
 	if err != nil {
 		idleSince := c.now().UTC()
 		state.idleSince = &idleSince
@@ -832,12 +873,12 @@ func (c *Controller) confirmIdleLocked(ctx context.Context, id string, state *co
 			return
 		}
 		defer func() { <-c.standbySlots }()
-		c.executeStandby(ctx, id, instanceName)
+		c.executeStandby(ctx, id, instanceName, queues)
 	})
 	return runtimePersistence{}
 }
 
-func (c *Controller) executeStandby(ctx context.Context, id string, instanceName string) {
+func (c *Controller) executeStandby(ctx context.Context, id string, instanceName string, queues eventQueues) {
 	// The slot may have been acquired in the same instant shutdown began;
 	// never start a new standby after cancellation.
 	if ctx.Err() != nil {
@@ -859,6 +900,14 @@ func (c *Controller) executeStandby(ctx context.Context, id string, instanceName
 		if state != nil && len(state.activeInbound) > 0 {
 			state.standbyRequested = false
 		}
+		c.mu.Unlock()
+		return
+	}
+	// The drain may have hit its budget, or a connection or policy update
+	// arrived while waiting for a worker slot. Require a fresh confirmation.
+	if queues.pending() {
+		state.standbyRequested = false
+		c.armTimerLocked(id, state, c.now().UTC())
 		c.mu.Unlock()
 		return
 	}

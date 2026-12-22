@@ -107,11 +107,11 @@ func TestQueuedConnectionsBeatCompletedConfirmation(t *testing.T) {
 		defer cancel()
 		expired := time.Now().Add(-time.Hour)
 		var guests []Instance
-		for i := range 10 {
+		for i := range 11 {
 			guests = append(guests, idleTestInstance(fmt.Sprint(i), fmt.Sprintf("192.0.2.%d", i+1), expired))
 		}
 		store := newFakeInstanceStore(guests)
-		stream := &fakeConnectionStream{events: make(chan ConnectionEvent, len(guests))}
+		stream := &fakeConnectionStream{events: make(chan ConnectionEvent, 7)}
 		source := &gatedSource{stream: stream, reads: make(chan chan []Connection)}
 		c := NewController(store, source, ControllerOptions{})
 		done := make(chan error, 1)
@@ -120,8 +120,7 @@ func TestQueuedConnectionsBeatCompletedConfirmation(t *testing.T) {
 		startup <- nil
 		confirmation := <-source.reads
 
-		// Stall the loop on the first write while the read finishes. All
-		// but the last guest get a connection before the loop resumes.
+		// Stall the loop on the first write while the read finishes.
 		release := make(chan struct{})
 		store.setRuntimeHook = func(id string, _ *Runtime) {
 			if id == "0" {
@@ -138,17 +137,50 @@ func TestQueuedConnectionsBeatCompletedConfirmation(t *testing.T) {
 		connect(0, TCPStateEstablished)
 		synctest.Wait()
 		confirmation <- nil
-		for i := 1; i <= 8; i += 2 {
-			connect(i, TCPStateSynSent)
-			connect(i+1, TCPStateEstablished)
+		for i := 1; i <= cap(stream.events); i++ {
+			connect(i, TCPStateEstablished)
 		}
+		// The reader has already observed a SYN but is blocked on the full buffer.
+		go connect(8, TCPStateSynSent)
+		disabled := cloneInstance(guests[9])
+		disabled.AutoStandby.Enabled = false
+		store.events <- InstanceEvent{Action: InstanceEventUpdate, InstanceID: disabled.ID, Instance: &disabled}
 		synctest.Wait()
 		close(release)
 		synctest.Wait()
 		cancel()
 		require.NoError(t, <-done)
-		require.Equal(t, []string{"9"}, store.standbyCalls())
+		require.Equal(t, []string{"10"}, store.standbyCalls())
 	})
+}
+
+func TestStandbyWorkerDefersForEventsQueuedAfterConfirmation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	inst := idleTestInstance("busy", "192.0.2.1", time.Now().Add(-time.Hour))
+	store := newFakeInstanceStore([]Instance{inst})
+	c := NewController(store, &fakeConnectionSource{}, ControllerOptions{MaxConcurrentStandbys: 1})
+	defer c.stopAllTimers()
+	require.NoError(t, c.startupResync(ctx))
+
+	// A SYN arrives after dispatch while the only worker slot is occupied.
+	c.standbySlots <- struct{}{}
+	events := make(chan ConnectionEvent, 1)
+	batch := c.planSnapshot(false)
+	batch.read(ctx, c)
+	batch.queues.connections = events
+	c.finishSnapshot(ctx, batch)
+	events <- ConnectionEvent{Type: ConnectionEventNew, Connection: Connection{
+		OriginalSourceIP:      mustAddr("198.51.100.1"),
+		OriginalDestinationIP: mustAddr(inst.IP),
+		TCPState:              TCPStateSynSent,
+	}}
+	<-c.standbySlots
+	c.standbyWG.Wait()
+	require.Empty(t, store.standbyCalls())
+	require.NotNil(t, c.Describe(inst).NextStandbyAt)
+	c.handleConnectionEvent(ctx, <-events)
+	require.Equal(t, StatusActive, c.Describe(inst).Status)
 }
 
 func TestCloseRacingReconcileRequiresFreshIdleWindow(t *testing.T) {
