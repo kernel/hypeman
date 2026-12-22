@@ -650,11 +650,12 @@ func (c *Controller) seedLocked(state *controllerState, activeSet map[Connection
 	state.needsSeed = false
 	state.activeInbound = activeSet
 	runtime := cloneRuntime(inst.Runtime)
+	if runtime != nil && runtime.LastInboundActivityAt != nil && (state.lastInboundAt == nil || runtime.LastInboundActivityAt.After(*state.lastInboundAt)) {
+		state.lastInboundAt = cloneTimePtr(runtime.LastInboundActivityAt)
+	}
 	if len(activeSet) > 0 {
 		state.idleSince = nil
-		if runtime != nil && runtime.LastInboundActivityAt != nil && (state.lastInboundAt == nil || runtime.LastInboundActivityAt.After(*state.lastInboundAt)) {
-			state.lastInboundAt = cloneTimePtr(runtime.LastInboundActivityAt)
-		} else if state.lastInboundAt == nil {
+		if state.lastInboundAt == nil {
 			state.lastInboundAt = &now
 		}
 		c.cancelTimerLocked(state)
@@ -681,11 +682,6 @@ func (c *Controller) seedLocked(state *controllerState, activeSet map[Connection
 		}
 	} else {
 		state.idleSince = &now
-		if runtime != nil {
-			state.lastInboundAt = cloneTimePtr(runtime.LastInboundActivityAt)
-		} else {
-			state.lastInboundAt = nil
-		}
 		persistence = c.stageRuntimePersistenceLocked(inst.ID, state, &Runtime{
 			IdleSince:             cloneTimePtr(state.idleSince),
 			LastInboundActivityAt: cloneTimePtr(state.lastInboundAt),
@@ -726,7 +722,6 @@ func (c *Controller) handleConnectionEvent(ctx context.Context, event Connection
 			if state.activeInbound == nil {
 				state.activeInbound = make(map[ConnectionKey]struct{})
 			}
-			state.needsSeed = false
 			state.activeInbound[key] = struct{}{}
 			state.idleSince = nil
 			state.lastInboundAt = cloneTimePtr(&event.ObservedAt)
@@ -743,10 +738,10 @@ func (c *Controller) handleConnectionEvent(ctx context.Context, event Connection
 			}
 			state.activityRevision++
 			delete(state.activeInbound, key)
-			if len(state.activeInbound) > 0 {
+			// Until a seed succeeds, the stream can be missing older flows.
+			if len(state.activeInbound) > 0 || state.needsSeed {
 				continue
 			}
-			state.needsSeed = false
 			idleSince := event.ObservedAt.UTC()
 			state.idleSince = &idleSince
 			state.standbyRequested = false

@@ -139,6 +139,39 @@ func TestInventoryRepairsLostDelete(t *testing.T) {
 	require.Nil(t, state.timer)
 }
 
+func TestActivityDuringSeedDoesNotStartIdleBeforeOlderFlowCloses(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Now().UTC()
+	inst := idleTestInstance("busy", "192.0.2.1", now.Add(-time.Hour))
+	older := Connection{
+		OriginalSourceIP:      mustAddr("198.51.100.1"),
+		OriginalSourcePort:    50001,
+		OriginalDestinationIP: mustAddr(inst.IP),
+		TCPState:              TCPStateEstablished,
+	}
+	source := &fakeConnectionSource{connections: []Connection{older}}
+	c := NewController(newFakeInstanceStore(nil), source, ControllerOptions{Now: func() time.Time { return now }})
+	defer c.stopAllTimers()
+	require.NoError(t, c.trackInstance(ctx, inst))
+	batch := c.planSnapshot(false)
+	batch.read(ctx, c)
+
+	newer := older
+	newer.OriginalSourcePort++
+	c.handleConnectionEvent(ctx, ConnectionEvent{Type: ConnectionEventNew, Connection: newer})
+	c.applySnapshot(ctx, batch)
+	c.handleConnectionEvent(ctx, ConnectionEvent{Type: ConnectionEventDestroy, Connection: newer})
+	require.Nil(t, c.Describe(inst).NextStandbyAt, "the stream has not seen the older flow")
+
+	c.flushSnapshot(ctx, true)
+	require.Equal(t, StatusActive, c.Describe(inst).Status)
+	now = now.Add(45 * time.Second)
+	c.handleConnectionEvent(ctx, ConnectionEvent{Type: ConnectionEventDestroy, Connection: older})
+	deadline := now.Add(time.Minute)
+	require.Equal(t, &deadline, c.Describe(inst).NextStandbyAt)
+}
+
 func TestSeedRetriesAfterFailedDump(t *testing.T) {
 	t.Parallel()
 	inst := idleTestInstance("retry", "192.0.2.1", time.Now().Add(-time.Hour))
