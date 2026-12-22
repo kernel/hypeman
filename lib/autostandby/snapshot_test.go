@@ -135,6 +135,14 @@ func TestInventoryRepairsLostDelete(t *testing.T) {
 	require.Contains(t, c.states, inst.ID)
 	store.listErr = nil
 	require.NoError(t, c.loadInventory(ctx))
+	require.NotNil(t, state.timer, "a partial scan must not cancel the timer")
+	store.instances = []Instance{inst}
+	require.NoError(t, c.loadInventory(ctx))
+	c.flushSnapshot(ctx, false)
+	store.instances = nil
+	require.NoError(t, c.loadInventory(ctx))
+	require.Contains(t, c.states, inst.ID, "the intervening scan reset the miss")
+	require.NoError(t, c.loadInventory(ctx))
 	require.Empty(t, c.states)
 	require.Nil(t, state.timer)
 }
@@ -172,6 +180,37 @@ func TestActivityDuringSeedDoesNotStartIdleBeforeOlderFlowCloses(t *testing.T) {
 	require.Equal(t, &deadline, c.Describe(inst).NextStandbyAt)
 }
 
+func TestCloseDuringSeedInvalidatesPersistedIdle(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Now().UTC()
+	inst := idleTestInstance("busy", "192.0.2.1", now.Add(-time.Hour))
+	conn := Connection{
+		OriginalSourceIP:      mustAddr("198.51.100.1"),
+		OriginalDestinationIP: mustAddr(inst.IP),
+		TCPState:              TCPStateEstablished,
+	}
+	source := &fakeConnectionSource{connections: []Connection{conn}}
+	c := NewController(newFakeInstanceStore([]Instance{inst}), source, ControllerOptions{Now: func() time.Time { return now }})
+	defer c.stopAllTimers()
+	require.NoError(t, c.startupResync(ctx))
+
+	// The persisted idle timestamp predates the close, but not the open.
+	now = now.Add(time.Minute)
+	stale := idleTestInstance(inst.ID, inst.IP, now)
+	now = now.Add(time.Minute)
+	require.NoError(t, c.trackInstance(ctx, stale))
+	batch := c.planSnapshot(false)
+	batch.read(ctx, c)
+	c.handleConnectionEvent(ctx, ConnectionEvent{Type: ConnectionEventDestroy, Connection: conn})
+	c.applySnapshot(ctx, batch)
+	require.Nil(t, c.Describe(inst).NextStandbyAt)
+
+	source.connections = nil
+	c.flushSnapshot(ctx, true)
+	require.Equal(t, &now, c.Describe(inst).IdleSince)
+}
+
 func TestSeedRetriesAfterFailedDump(t *testing.T) {
 	t.Parallel()
 	inst := idleTestInstance("retry", "192.0.2.1", time.Now().Add(-time.Hour))
@@ -189,6 +228,30 @@ func TestSeedRetriesAfterFailedDump(t *testing.T) {
 	c.flushSnapshot(t.Context(), false)
 	c.standbyWG.Wait()
 	require.Equal(t, []string{inst.ID}, store.standbyCalls())
+}
+
+func TestRepeatedDumpFailuresPreserveCountdownAndReportDegraded(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	inst := idleTestInstance("idle", "192.0.2.1", time.Now())
+	source := &fakeConnectionSource{}
+	c := NewController(newFakeInstanceStore([]Instance{inst}), source, ControllerOptions{})
+	defer c.stopAllTimers()
+	require.NoError(t, c.startupResync(ctx))
+	deadline := c.Describe(inst).NextStandbyAt
+	require.NotNil(t, deadline)
+
+	source.listErr = errors.New("dump failed")
+	require.NoError(t, c.loadInventory(ctx))
+	c.flushSnapshot(ctx, false)
+	require.Equal(t, deadline, c.Describe(inst).NextStandbyAt)
+	c.flushSnapshot(ctx, true)
+	require.Equal(t, ReasonObserverError, c.Describe(inst).Reason)
+
+	source.listErr = nil
+	c.flushSnapshot(ctx, true)
+	require.Equal(t, StatusIdleCountdown, c.Describe(inst).Status)
+	require.Equal(t, deadline, c.Describe(inst).NextStandbyAt)
 }
 
 func BenchmarkSnapshotBatch(b *testing.B) {

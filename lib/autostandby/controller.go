@@ -116,6 +116,7 @@ type controllerState struct {
 	compiledPolicy   *compiledPolicy
 	ip               netip.Addr
 	needsSeed        bool
+	inventoryMiss    bool
 	activityRevision uint64
 	activeInbound    map[ConnectionKey]struct{}
 	idleTimeout      time.Duration
@@ -162,6 +163,8 @@ type Controller struct {
 	standbyInFlight   int
 	observerConnected bool
 	lastObserverErr   error
+	snapshotFailures  int
+	hasSnapshot       bool
 }
 
 // NewController creates a new event-driven auto-standby controller.
@@ -407,8 +410,9 @@ func (c *Controller) Describe(inst Instance) StatusSnapshot {
 
 	c.mu.RLock()
 	state := c.states[inst.ID]
-	observerConnected := c.observerConnected
-	lastObserverErr := c.lastObserverErr
+	observerFailed := !c.observerConnected && c.lastObserverErr != nil
+	// Tolerate a single failed refresh, but not a failed initial read.
+	dumpFailed := c.snapshotFailures >= 2 || (!c.hasSnapshot && c.snapshotFailures > 0)
 	if state != nil {
 		hasState = true
 		activeInboundCount = len(state.activeInbound)
@@ -442,7 +446,7 @@ func (c *Controller) Describe(inst Instance) StatusSnapshot {
 		}
 	}
 
-	if !observerConnected && lastObserverErr != nil {
+	if observerFailed || dumpFailed {
 		snapshot.Status = StatusError
 		snapshot.Reason = ReasonObserverError
 		return snapshot
@@ -518,7 +522,7 @@ func (c *Controller) HoldStandby(_ context.Context, inst Instance) (StatusSnapsh
 	holdUntil := now.Add(holdFor)
 	state.holdUntil = holdUntil
 	state.standbyRequested = false
-	if state.compiledPolicy != nil && !state.needsSeed {
+	if state.compiledPolicy != nil {
 		c.armTimerLocked(inst.ID, state, now)
 	}
 	c.mu.Unlock()
@@ -547,7 +551,6 @@ func (c *Controller) startupResync(ctx context.Context) error {
 		c.applySnapshot(ctx, batch)
 	}
 	if batch.err != nil {
-		c.setObserverError(batch.err)
 		c.recordStartupResync(start, "error")
 		recordSpanError(span, batch.err)
 		return batch.err
@@ -578,9 +581,12 @@ func (c *Controller) loadInventory(ctx context.Context) error {
 	defer c.mu.Unlock()
 	now := c.now()
 	for id, state := range c.states {
-		if !present[id] && !state.standbyExecuting && !state.holdUntil.After(now) {
+		// A metadata scan can omit a live instance on a transient stat error.
+		if !present[id] && state.inventoryMiss && !state.standbyExecuting && !state.holdUntil.After(now) {
 			c.removeStateLocked(id)
+			continue
 		}
+		state.inventoryMiss = !present[id]
 	}
 	return nil
 }
@@ -618,6 +624,7 @@ func (c *Controller) trackInstance(ctx context.Context, inst Instance) error {
 
 	c.mu.Lock()
 	state := c.ensureStateLocked(inst.ID)
+	state.inventoryMiss = false
 	if state.standbyExecuting {
 		c.mu.Unlock()
 		return nil
@@ -639,7 +646,8 @@ func (c *Controller) trackInstance(ctx context.Context, inst Instance) error {
 		state.idleTimeout = policy.idleTimeout
 		state.needsSeed = true
 		state.standbyRequested = false
-		c.cancelTimerLocked(state)
+		// Keep a known idle deadline visible. It cannot dispatch until seeded.
+		c.armTimerLocked(inst.ID, state, c.now().UTC())
 	}
 	c.mu.Unlock()
 	return c.persistRuntime(ctx, persistence)
@@ -647,6 +655,9 @@ func (c *Controller) trackInstance(ctx context.Context, inst Instance) error {
 
 func (c *Controller) seedLocked(state *controllerState, activeSet map[ConnectionKey]struct{}, now time.Time) runtimePersistence {
 	inst := state.instance
+	// A flow observed open can outlive a persisted idle timestamp. Until a
+	// complete seed sees it gone, we can't know when the instance went idle.
+	wasActive := state.idleSince == nil && state.lastInboundAt != nil
 	state.needsSeed = false
 	state.activeInbound = activeSet
 	runtime := cloneRuntime(inst.Runtime)
@@ -667,7 +678,7 @@ func (c *Controller) seedLocked(state *controllerState, activeSet map[Connection
 	var persistence runtimePersistence
 	if runtime != nil && runtime.IdleSince != nil {
 		stale := state.idleSince != nil && state.idleSince.After(*runtime.IdleSince)
-		if state.idleSince == nil && state.lastInboundAt != nil && !state.lastInboundAt.Before(*runtime.IdleSince) {
+		if wasActive {
 			state.idleSince = &now
 			stale = true
 		}

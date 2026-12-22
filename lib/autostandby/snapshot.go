@@ -86,6 +86,12 @@ func (c *Controller) applySnapshot(ctx context.Context, batch *snapshotBatch) {
 	}
 	var writes []runtimePersistence
 	c.mu.Lock()
+	if batch.err != nil {
+		c.snapshotFailures++
+	} else {
+		c.snapshotFailures = 0
+		c.hasSnapshot = true
+	}
 	now := c.now().UTC()
 	for _, check := range batch.checks {
 		state := c.states[check.id]
