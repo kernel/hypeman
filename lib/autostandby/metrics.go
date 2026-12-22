@@ -47,7 +47,7 @@ func newMetrics(meter metric.Meter, tracer trace.Tracer, controller *Controller)
 	}
 	reconcileDumpDuration, err := meter.Float64Histogram(
 		"hypeman_auto_standby_reconcile_dump_duration_seconds",
-		metric.WithDescription("Time spent dumping the conntrack table for an active connection reconcile"),
+		metric.WithDescription("Time spent reading a shared auto-standby conntrack snapshot"),
 		metric.WithUnit("s"),
 		metric.WithExplicitBucketBoundaries(hypotel.CommonDurationHistogramBuckets()...),
 	)

@@ -1,0 +1,181 @@
+package autostandby
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// Each read waits for the test to supply its snapshot.
+type gatedSource struct {
+	stream *fakeConnectionStream
+	reads  chan chan []Connection
+}
+
+func (s *gatedSource) OpenStream(context.Context) (ConnectionStream, error) {
+	return s.stream, nil
+}
+
+func (s *gatedSource) ListConnections(ctx context.Context) ([]Connection, error) {
+	reply := make(chan []Connection, 1)
+	select {
+	case s.reads <- reply:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case conns := <-reply:
+		return conns, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestRunBatchesLifecycleAndConfirmationWhileProcessingLiveEvents(t *testing.T) {
+	t.Parallel()
+	expired := time.Now().Add(-time.Hour)
+	first := idleTestInstance("first", "192.0.2.1", expired)
+	store := newFakeInstanceStore([]Instance{first})
+	store.events = make(chan InstanceEvent)
+	stream := &fakeConnectionStream{events: make(chan ConnectionEvent)}
+	source := &gatedSource{stream: stream, reads: make(chan chan []Connection, 4)}
+	c := NewController(store, source, ControllerOptions{ReconcileDelay: time.Hour})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	defer func() {
+		cancel()
+		require.NoError(t, <-done)
+	}()
+	nextRead := func() chan []Connection {
+		t.Helper()
+		select {
+		case r := <-source.reads:
+			return r
+		case <-ctx.Done():
+			t.Fatal("missing snapshot request")
+			return nil
+		}
+	}
+	nextRead() <- nil // startup
+	confirmation := nextRead()
+	// A NEW event racing a slow confirmation must win over its empty result.
+	conn := Connection{
+		OriginalSourceIP:      mustAddr("198.51.100.1"),
+		OriginalDestinationIP: mustAddr(first.IP),
+		TCPState:              TCPStateEstablished,
+	}
+	select {
+	case stream.events <- ConnectionEvent{Type: ConnectionEventNew, Connection: conn}:
+	case <-ctx.Done():
+		t.Fatal("blocked reading connection events")
+	}
+	for i := range 300 {
+		inst := idleTestInstance(fmt.Sprint(i), fmt.Sprintf("10.0.%d.%d", i/256, i%256), expired)
+		select {
+		case store.events <- InstanceEvent{Action: InstanceEventCreate, InstanceID: inst.ID, Instance: &inst}:
+		case <-ctx.Done():
+			t.Fatal("blocked reading lifecycle events")
+		}
+	}
+	require.Equal(t, StatusActive, c.Describe(first).Status)
+	require.Empty(t, source.reads, "only one dump can run at a time")
+	confirmation <- nil
+	nextRead() <- nil // all new instances share a seed
+	// The seed is not a standby confirmation. A missed NEW is found by
+	// the following read, shared across all 300 expired deadlines.
+	fresh := nextRead()
+	require.Empty(t, store.standbyCalls())
+	conn.OriginalDestinationIP = mustAddr("10.0.0.0")
+	fresh <- []Connection{conn}
+	require.Eventually(t, func() bool { return len(store.standbyCalls()) == 299 }, time.Second, time.Millisecond)
+	require.NotContains(t, store.standbyCalls(), "0")
+	require.NotContains(t, store.standbyCalls(), first.ID)
+	require.Empty(t, source.reads)
+}
+
+func TestSnapshotDiscardsDeletedAndDisabledInstances(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	a := idleTestInstance("deleted", "192.0.2.1", time.Now().Add(-time.Hour))
+	b := idleTestInstance("disabled", "192.0.2.2", time.Now().Add(-time.Hour))
+	store := newFakeInstanceStore([]Instance{a, b})
+	c := NewController(store, &fakeConnectionSource{}, ControllerOptions{})
+	require.NoError(t, c.startupResync(ctx))
+	batch := c.planSnapshot(false)
+	require.Len(t, batch.checks, 2)
+	batch.read(ctx, c)
+	require.NoError(t, c.handleInstanceEvent(ctx, InstanceEvent{Action: InstanceEventDelete, InstanceID: a.ID}))
+	b.AutoStandby.Enabled = false
+	require.NoError(t, c.trackInstance(ctx, b))
+	c.applySnapshot(ctx, batch)
+	c.standbyWG.Wait()
+	require.Empty(t, store.standbyCalls())
+	require.NotContains(t, c.states, a.ID)
+	require.Nil(t, c.states[b.ID].timer)
+}
+
+func TestInventoryRepairsLostDelete(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	inst := idleTestInstance("gone", "192.0.2.1", time.Now())
+	store := newFakeInstanceStore([]Instance{inst})
+	c := NewController(store, &fakeConnectionSource{}, ControllerOptions{})
+	require.NoError(t, c.startupResync(ctx))
+	state := c.states[inst.ID]
+	require.NotNil(t, state.timer)
+	store.instances = nil
+	store.listErr = errors.New("inventory unavailable")
+	require.Error(t, c.loadInventory(ctx))
+	require.Contains(t, c.states, inst.ID)
+	store.listErr = nil
+	require.NoError(t, c.loadInventory(ctx))
+	require.Empty(t, c.states)
+	require.Nil(t, state.timer)
+}
+
+func TestSeedRetriesAfterFailedDump(t *testing.T) {
+	t.Parallel()
+	inst := idleTestInstance("retry", "192.0.2.1", time.Now().Add(-time.Hour))
+	source := &fakeConnectionSource{listErr: errors.New("dump failed")}
+	store := newFakeInstanceStore(nil)
+	c := NewController(store, source, ControllerOptions{})
+	require.NoError(t, c.trackInstance(t.Context(), inst))
+	c.flushSnapshot(t.Context(), false)
+	require.Nil(t, c.Describe(inst).NextStandbyAt)
+
+	source.listErr = nil
+	c.flushSnapshot(t.Context(), true)
+	require.NotNil(t, c.Describe(inst).NextStandbyAt)
+	require.Empty(t, store.standbyCalls())
+	c.flushSnapshot(t.Context(), false)
+	c.standbyWG.Wait()
+	require.Equal(t, []string{inst.ID}, store.standbyCalls())
+}
+
+func BenchmarkSnapshotBatch(b *testing.B) {
+	conns := make([]Connection, 350_000)
+	for i := range conns {
+		conns[i] = Connection{
+			OriginalSourceIP:      mustAddr("198.51.100.1"),
+			OriginalDestinationIP: netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}),
+			TCPState:              TCPStateEstablished,
+		}
+	}
+	c := NewController(newFakeInstanceStore(nil), &fakeConnectionSource{connections: conns}, ControllerOptions{})
+	for i := range 128 {
+		inst := idleTestInstance(fmt.Sprint(i), conns[i].OriginalDestinationIP.String(), time.Now())
+		require.NoError(b, c.trackInstance(b.Context(), inst))
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		batch := c.planSnapshot(true)
+		batch.read(b.Context(), c)
+		c.applySnapshot(b.Context(), batch)
+	}
+}
