@@ -835,3 +835,30 @@ func TestLoadDerivesRegistryInsecureFromRegistryURL(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadResolvesEmptyRegistryURLToAPIListener(t *testing.T) {
+	for name, tt := range map[string]struct{ yaml, want string }{
+		"omitted url":                 {"listen_address: 10.0.0.5\n", "10.0.0.5:4973"},
+		"empty url":                   {"listen_address: 10.0.0.5\nregistry:\n  url: \"\"\n", "10.0.0.5:4973"},
+		"null url":                    {"listen_address: 10.0.0.5\nregistry:\n  url:\n", "10.0.0.5:4973"},
+		"empty url, custom port":      {"listen_address: 10.0.0.5\nport: \"8080\"\nregistry:\n  url: \"\"\n", "10.0.0.5:8080"},
+		"empty url on all interfaces": {"registry:\n  url: \"\"\n", "localhost:4973"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(cfgPath, []byte(tt.yaml), 0600); err != nil {
+				t.Fatalf("write temp config: %v", err)
+			}
+			cfg, err := Load(cfgPath)
+			if err != nil {
+				t.Fatalf("load config: %v", err)
+			}
+			if cfg.Registry.URL != tt.want {
+				t.Errorf("expected registry.url to be %q, got %q", tt.want, cfg.Registry.URL)
+			}
+			if !cfg.Registry.Insecure {
+				t.Error("expected registry.insecure to be true for the built-in registry")
+			}
+		})
+	}
+}

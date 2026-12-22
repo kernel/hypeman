@@ -3,6 +3,7 @@ package providers
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kernel/hypeman/cmd/api/config"
@@ -141,4 +142,47 @@ func TestBuilderRegistryURLForCustomPort(t *testing.T) {
 	resolved, err := builderRegistryURLForPort("", "8080", networkManager)
 	require.NoError(t, err)
 	assert.Equal(t, defaultNet.Gateway+":8080", resolved)
+}
+
+// The URL builders receive and registry.insecure must describe the same registry.
+func TestBuilderRegistryURLAgreesWithDerivedInsecure(t *testing.T) {
+	for name, tt := range map[string]struct {
+		yaml     string
+		want     string
+		insecure bool
+	}{
+		"empty url with specific listen_address": {"listen_address: 10.0.0.5\nregistry:\n  url: \"\"\n", "10.0.0.5:4973", true},
+		"mixed-case http loopback":               {"registry:\n  url: HTTP://localhost:4973\n", "10.100.0.1:4973", true},
+		"mixed-case http external":               {"registry:\n  url: Http://registry.example.com:5000\n", "http://registry.example.com:5000", true},
+		"mixed-case https loopback":              {"registry:\n  url: HTTPS://localhost:4973\n", "https://localhost:4973", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+			yaml := "network:\n  subnet_cidr: 10.100.0.0/16\n" + tt.yaml
+			require.NoError(t, os.WriteFile(cfgPath, []byte(yaml), 0600))
+			cfg, err := config.Load(cfgPath)
+			require.NoError(t, err)
+			networkManager := network.NewManager(paths.New(t.TempDir()), cfg, nil)
+			defaultNetwork, err := networkManager.EffectiveDefaultNetwork()
+			require.NoError(t, err)
+
+			resolved, err := builderRegistryURLForPort(cfg.Registry.URL, cfg.Port, networkManager)
+			require.NoError(t, err)
+			// The macOS gateway is fixed and ignores subnet_cidr.
+			want := strings.Replace(tt.want, "10.100.0.1", defaultNetwork.Gateway, 1)
+			assert.Equal(t, want, resolved)
+			assert.Equal(t, tt.insecure, cfg.Registry.Insecure)
+		})
+	}
+}
+
+func TestBuilderRegistryURLRewritesMixedCaseScheme(t *testing.T) {
+	cfg := &config.Config{Network: config.NetworkConfig{SubnetCIDR: "10.100.0.0/16"}}
+	networkManager := network.NewManager(paths.New(t.TempDir()), cfg, nil)
+	defaultNetwork, err := networkManager.EffectiveDefaultNetwork()
+	require.NoError(t, err)
+
+	resolved, err := builderRegistryURL("HTTP://localhost:4973", networkManager)
+	require.NoError(t, err)
+	assert.Equal(t, defaultNetwork.Gateway+":4973", resolved)
 }

@@ -484,13 +484,8 @@ func builderRegistryURL(configuredURL string, networkManager network.Manager) (s
 }
 
 func builderRegistryURLForPort(configuredURL, apiPort string, networkManager network.Manager) (string, error) {
-	registryURL := configuredURL
-	if registryURL == "" {
-		if apiPort == "" {
-			apiPort = "4973"
-		}
-		registryURL = net.JoinHostPort("localhost", apiPort)
-	}
+	// config.Load has already resolved an empty URL against listen_address.
+	registryURL := config.CanonicalRegistryURL(configuredURL, "", apiPort)
 	// An https:// URL does not parse as host:port and is left as configured.
 	host, port, err := net.SplitHostPort(strings.TrimPrefix(registryURL, "http://"))
 	if err != nil || (host != "localhost" && host != "127.0.0.1" && host != "::1") {

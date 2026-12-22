@@ -633,9 +633,7 @@ func Load(configPath string) (*Config, error) {
 	}}); err != nil {
 		return nil, fmt.Errorf("invalid oauth config: %w", err)
 	}
-	if !hasKeyFold(k, "registry.url") && cfg.Port != "" {
-		cfg.Registry.URL = net.JoinHostPort(defaultRegistryHost(cfg.ListenAddress), cfg.Port)
-	}
+	cfg.Registry.URL = CanonicalRegistryURL(cfg.Registry.URL, cfg.ListenAddress, cfg.Port)
 	if !hasKeyFold(k, "registry.insecure") {
 		cfg.Registry.Insecure = cfg.defaultRegistryInsecure()
 	}
@@ -661,8 +659,25 @@ func hasKeyFold(k *koanf.Koanf, target string) bool {
 	return false
 }
 
+// CanonicalRegistryURL resolves registry.url for both the registry.insecure
+// default and the builder VMs, so the two cannot disagree. An empty URL means
+// the built-in registry on the API listener. A scheme is lowercased, because
+// later code matches it case-sensitively.
+func CanonicalRegistryURL(registryURL, listenAddress, port string) string {
+	if registryURL == "" {
+		if port == "" {
+			port = "4973"
+		}
+		return net.JoinHostPort(defaultRegistryHost(listenAddress), port)
+	}
+	if scheme, rest, ok := strings.Cut(registryURL, "://"); ok {
+		return strings.ToLower(scheme) + "://" + rest
+	}
+	return registryURL
+}
+
 // defaultRegistryHost returns the host used for the built-in registry URL when
-// registry.url is omitted: localhost when the API binds all interfaces, or the
+// registry.url is empty: localhost when the API binds all interfaces, or the
 // specific ListenAddress otherwise.
 func defaultRegistryHost(listenAddress string) string {
 	addr := strings.Trim(listenAddress, "[]")
@@ -683,19 +698,11 @@ func (c *Config) defaultRegistryInsecure() bool {
 	if c.Registry.CACertFile != "" {
 		return false
 	}
-	registryURL := c.Registry.URL
-	if registryURL == "" {
-		port := c.Port
-		if port == "" {
-			port = "4973"
-		}
-		registryURL = net.JoinHostPort(defaultRegistryHost(c.ListenAddress), port)
-	}
-	lower := strings.ToLower(registryURL)
-	if strings.HasPrefix(lower, "http://") {
+	registryURL := CanonicalRegistryURL(c.Registry.URL, c.ListenAddress, c.Port)
+	if strings.HasPrefix(registryURL, "http://") {
 		return true
 	}
-	if strings.HasPrefix(lower, "https://") {
+	if strings.HasPrefix(registryURL, "https://") {
 		return false
 	}
 	host, port, err := net.SplitHostPort(registryURL)
