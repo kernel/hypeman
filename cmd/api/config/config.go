@@ -572,6 +572,7 @@ func Load(configPath string) (*Config, error) {
 	}
 	// registry.insecure has no static default: when left unset it is derived
 	// from the registry URL after the file and env layers are loaded.
+	k.Delete("registry.url")
 	k.Delete("registry.insecure")
 
 	// 2. Load from YAML config file
@@ -632,8 +633,11 @@ func Load(configPath string) (*Config, error) {
 	}}); err != nil {
 		return nil, fmt.Errorf("invalid oauth config: %w", err)
 	}
+	if !hasKeyFold(k, "registry.url") && cfg.Port != "" {
+		cfg.Registry.URL = net.JoinHostPort(defaultRegistryHost(cfg.ListenAddress), cfg.Port)
+	}
 	if !hasKeyFold(k, "registry.insecure") {
-		cfg.Registry.Insecure = cfg.usesEmbeddedRegistry()
+		cfg.Registry.Insecure = cfg.defaultRegistryInsecure()
 	}
 	cfg.expandPathFields()
 
@@ -657,28 +661,62 @@ func hasKeyFold(k *koanf.Koanf, target string) bool {
 	return false
 }
 
-// usesEmbeddedRegistry reports whether the registry is the one served by the
-// API itself, which listens on plain HTTP. Builders must push to it over HTTP;
-// an HTTPS push fails with "server gave HTTP response to HTTPS client".
-// Any other registry, including one on another loopback port, keeps TLS.
-func (c *Config) usesEmbeddedRegistry() bool {
+// defaultRegistryHost returns the host used for the built-in registry URL when
+// registry.url is omitted: localhost when the API binds all interfaces, or the
+// specific ListenAddress otherwise.
+func defaultRegistryHost(listenAddress string) string {
+	addr := strings.Trim(listenAddress, "[]")
+	switch addr {
+	case "", "0.0.0.0", "::":
+		return "localhost"
+	default:
+		return addr
+	}
+}
+
+// defaultRegistryInsecure reports whether builders should default to plain HTTP
+// when registry.insecure is omitted. A CA bundle or https:// URL keeps TLS; an
+// explicit http:// URL uses plain HTTP; otherwise bare host:port targets are
+// plain HTTP only when they match the API listener serving the built-in /v2
+// registry.
+func (c *Config) defaultRegistryInsecure() bool {
 	if c.Registry.CACertFile != "" {
 		return false
 	}
 	registryURL := c.Registry.URL
 	if registryURL == "" {
-		registryURL = "localhost:4973" // same fallback as lib/providers.builderRegistryURL
+		port := c.Port
+		if port == "" {
+			port = "4973"
+		}
+		registryURL = net.JoinHostPort(defaultRegistryHost(c.ListenAddress), port)
 	}
-	// An https:// URL does not parse as host:port, so it is never embedded.
-	host, port, err := net.SplitHostPort(strings.TrimPrefix(registryURL, "http://"))
+	lower := strings.ToLower(registryURL)
+	if strings.HasPrefix(lower, "http://") {
+		return true
+	}
+	if strings.HasPrefix(lower, "https://") {
+		return false
+	}
+	host, port, err := net.SplitHostPort(registryURL)
 	if err != nil || port != c.Port {
 		return false
 	}
-	switch host {
-	case "localhost", "127.0.0.1", "::1", c.defaultNetworkGateway():
-		return true
+	listenAddr := strings.Trim(c.ListenAddress, "[]")
+	switch listenAddr {
+	case "", "0.0.0.0", "::":
+		switch host {
+		case "localhost", "127.0.0.1", "::1":
+			return true
+		default:
+			gw := c.defaultNetworkGateway()
+			return gw != "" && host == gw
+		}
+	case "127.0.0.1", "::1", "localhost":
+		return host == listenAddr || host == "localhost"
+	default:
+		return host == listenAddr
 	}
-	return false
 }
 
 // defaultNetworkGateway returns the host address guests see on the default

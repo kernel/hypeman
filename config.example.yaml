@@ -215,10 +215,11 @@ data_dir: /var/lib/hypeman
 #                                   # destructive, empty = disabled
 
 # Registry that builders push to. The built-in registry is served by the API
-# over plain HTTP, so when url is empty, or is loopback or the default network
-# gateway on the API port, and ca_cert_file is unset, insecure defaults to true
-# (push over HTTP). Otherwise, including for any https:// url, it defaults to
-# false (HTTPS). Set it explicitly to override.
+# over plain HTTP, so when url is omitted/empty, uses http://, or targets the
+# API listener (loopback/gateway when bound to all interfaces, or listen_address)
+# on the API port, and ca_cert_file is unset, insecure defaults to true.
+# Otherwise, including for any https:// url, it defaults to false (HTTPS).
+# Set insecure explicitly to override.
 # registry:
 #   url: localhost:4973
 #   insecure: true

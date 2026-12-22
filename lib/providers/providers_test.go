@@ -126,3 +126,19 @@ func TestRegistryAtDefaultGatewayDerivesInsecure(t *testing.T) {
 func intPtr(v int) *int {
 	return &v
 }
+
+func TestBuilderRegistryURLForCustomPort(t *testing.T) {
+	cfg := &config.Config{
+		Port: "8080",
+		Network: config.NetworkConfig{
+			SubnetCIDR: "10.100.0.0/16",
+		},
+	}
+	networkManager := network.NewManager(paths.New(t.TempDir()), cfg, nil)
+	defaultNet, err := networkManager.EffectiveDefaultNetwork()
+	require.NoError(t, err)
+
+	resolved, err := builderRegistryURLForPort("", "8080", networkManager)
+	require.NoError(t, err)
+	assert.Equal(t, defaultNet.Gateway+":8080", resolved)
+}

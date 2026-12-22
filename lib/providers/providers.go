@@ -431,7 +431,7 @@ func ProvideBuildManager(p *paths.Paths, cfg *config.Config, instanceManager ins
 		log.Info("registry CA certificate loaded", "file", cfg.Registry.CACertFile)
 	}
 
-	registryURL, err := builderRegistryURL(cfg.Registry.URL, networkManager)
+	registryURL, err := builderRegistryURLForPort(cfg.Registry.URL, cfg.Port, networkManager)
 	if err != nil {
 		return nil, err
 	}
@@ -480,9 +480,16 @@ func ProvideBuildManager(p *paths.Paths, cfg *config.Config, instanceManager ins
 // builderRegistryURL rewrites loopback registry addresses to the host gateway
 // visible to guests. The network manager owns platform-specific gateway selection.
 func builderRegistryURL(configuredURL string, networkManager network.Manager) (string, error) {
+	return builderRegistryURLForPort(configuredURL, "4973", networkManager)
+}
+
+func builderRegistryURLForPort(configuredURL, apiPort string, networkManager network.Manager) (string, error) {
 	registryURL := configuredURL
 	if registryURL == "" {
-		registryURL = "localhost:4973"
+		if apiPort == "" {
+			apiPort = "4973"
+		}
+		registryURL = net.JoinHostPort("localhost", apiPort)
 	}
 	// An https:// URL does not parse as host:port and is left as configured.
 	host, port, err := net.SplitHostPort(strings.TrimPrefix(registryURL, "http://"))

@@ -768,8 +768,28 @@ func TestLoadDerivesRegistryInsecureFromRegistryURL(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "http loopback on another port keeps TLS",
+			name: "explicit http scheme on another port uses plain HTTP",
 			yaml: "registry:\n  url: \"http://127.0.0.1:5000\"\n",
+			want: true,
+		},
+		{
+			name: "explicit http scheme with CA cert keeps TLS",
+			yaml: "registry:\n  url: \"http://127.0.0.1:5000\"\n  ca_cert_file: /etc/hypeman/ca.pem\n",
+			want: false,
+		},
+		{
+			name: "custom api port with omitted registry url uses plain HTTP",
+			yaml: "port: \"8080\"\n",
+			want: true,
+		},
+		{
+			name: "specific listen_address matching registry url uses plain HTTP",
+			yaml: "listen_address: \"10.0.0.5\"\nregistry:\n  url: \"10.0.0.5:4973\"\n",
+			want: true,
+		},
+		{
+			name: "specific listen_address rejects gateway registry url as embedded",
+			yaml: "listen_address: \"127.0.0.1\"\nregistry:\n  url: \"10.100.0.1:4973\"\n",
 			want: false,
 		},
 		{
