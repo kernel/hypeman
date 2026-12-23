@@ -33,9 +33,14 @@ func validateArchivePath(name string) error {
 		return fmt.Errorf("%w: absolute path %q", ErrInvalidArchivePath, name)
 	}
 
-	// Reject paths with .. components
-	if strings.HasPrefix(cleaned, "..") || strings.Contains(cleaned, string(filepath.Separator)+"..") {
-		return fmt.Errorf("%w: path traversal in %q", ErrInvalidArchivePath, name)
+	// Reject paths with .. components. Compare whole components: names that
+	// merely start with two dots (..data, ..2024_01_01) are legitimate.
+	// Backslash is treated as a separator too, for archives written on Windows.
+	isSep := func(r rune) bool { return r == '/' || r == '\\' }
+	for _, part := range strings.FieldsFunc(cleaned, isSep) {
+		if part == ".." {
+			return fmt.Errorf("%w: path traversal in %q", ErrInvalidArchivePath, name)
+		}
 	}
 
 	return nil

@@ -411,3 +411,72 @@ func TestExtractTarGz_Attack_ZeroSizeClaimLargeContent(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrArchiveTooLarge)
 }
+
+func TestValidateArchivePath(t *testing.T) {
+	tests := []struct {
+		name    string
+		path    string
+		wantErr bool
+	}{
+		// Names that merely start with or contain two dots are not traversal.
+		{"kubernetes data symlink", "..data", false},
+		{"kubernetes timestamp dir", "..2024_01_01/file.txt", false},
+		{"nested dotdot prefix", "a/..b", false},
+		{"dotdot inside name", "x..y", false},
+		{"dotdot prefix in later component", "a/b..c/..d", false},
+		{"three dots", "...", false},
+		{"interior dotdot that stays inside", "a/../b", false},
+
+		// Real traversal and absolute paths.
+		{"parent", "..", true},
+		{"parent file", "../escape", true},
+		{"escapes after descending", "a/../../escape", true},
+		{"escapes deep", "a/b/../../../escape", true},
+		{"absolute", "/etc/passwd", true},
+		{"absolute dotdot prefix", "/..data", true},
+		{"backslash parent", "..\\escape", true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateArchivePath(tc.path)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, ErrInvalidArchivePath)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestExtractTarGz_DotDotPrefixedNames(t *testing.T) {
+	// Kubernetes ConfigMap/Secret volumes contain entries like ..data and
+	// ..2024_01_01_00_00_00.123/file. They are ordinary names, not traversal.
+	files := map[string][]byte{
+		"..data":                []byte("data"),
+		"..2024_01_01/file.txt": []byte("timestamped"),
+		"a/..b":                 []byte("ab"),
+		"x..y":                  []byte("xy"),
+		"a/b..c/..d":            []byte("deep"),
+	}
+	destDir := t.TempDir()
+	_, err := ExtractTarGz(createTestTarGz(t, files), destDir, 1024*1024)
+	require.NoError(t, err)
+
+	for name, want := range files {
+		got, err := os.ReadFile(filepath.Join(destDir, name))
+		require.NoError(t, err, name)
+		assert.Equal(t, string(want), string(got), name)
+	}
+}
+
+func TestExtractTarGz_TraversalStillRejected(t *testing.T) {
+	for _, name := range []string{"..", "../escape", "a/../../escape", "a/b/../../../escape", "/etc/passwd", "/..data"} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ExtractTarGz(createTestTarGz(t, map[string][]byte{name: []byte("x")}), t.TempDir(), 1024*1024)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrInvalidArchivePath)
+		})
+	}
+}
