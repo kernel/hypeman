@@ -36,8 +36,10 @@ When the active inbound TCP connection count reaches zero, Hypeman starts an idl
 Standby operations execute on background workers so the controller keeps processing
 conntrack and instance lifecycle events while snapshots are written. Concurrency is
 capped by `auto_standby.max_concurrent` in the server config (default 16); demand
-above the cap queues. Inbound activity observed while an instance's standby is
-queued cancels that attempt.
+above the cap queues. Inbound activity observed while queued cancels the attempt.
+After acquiring a slot, each worker checks conntrack again before suspending the
+VM. A failed read restarts the idle countdown. The controller serializes table
+reads; only lifecycle events already buffered together share a read.
 
 The idle timestamps are also persisted in instance metadata.
 

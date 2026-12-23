@@ -286,15 +286,35 @@ func TestLifecycleBatchContinuesCleanupAfterReadError(t *testing.T) {
 	disabled := cloneInstance(inst)
 	disabled.AutoStandby.Enabled = false
 	err := controller.handleInstanceEvents(ctx,
+		InstanceEvent{Action: InstanceEventCreate, InstanceID: inst.ID, Instance: &inst},
 		InstanceEvent{Action: InstanceEventUpdate, InstanceID: inst.ID, Instance: &inst},
 		InstanceEvent{Action: InstanceEventUpdate, InstanceID: inst.ID, Instance: &disabled},
 		InstanceEvent{Action: InstanceEventDelete, InstanceID: inst.ID},
 	)
 	require.ErrorIs(t, err, failed)
-	require.Equal(t, 2, source.listCalls(), "disable and delete need no conntrack read")
+	require.Equal(t, 2, source.listCalls(), "one failed read for the batch, plus startup")
 	require.Contains(t, store.persistedRuntime, inst.ID)
 	require.Nil(t, store.persistedRuntime[inst.ID])
 	require.Empty(t, controller.states)
+}
+
+func TestLifecycleBatchStopsOnCancellation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store := newFakeInstanceStore(nil)
+	store.setRuntimeHook = func(string, *Runtime) { cancel() }
+	c := NewController(store, &fakeConnectionSource{}, ControllerOptions{})
+	defer c.stopAllTimers()
+	first := idleTestInstance("first", "192.0.2.1", time.Now())
+	first.Runtime = nil
+	second := idleTestInstance("second", "192.0.2.2", time.Now())
+	err := c.handleInstanceEvents(ctx,
+		InstanceEvent{Action: InstanceEventCreate, InstanceID: first.ID, Instance: &first},
+		InstanceEvent{Action: InstanceEventCreate, InstanceID: second.ID, Instance: &second},
+	)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotContains(t, c.states, second.ID)
 }
 
 func TestInstanceEventClearsPersistedRuntimeWhenInstanceBecomesIneligible(t *testing.T) {
@@ -1079,8 +1099,7 @@ func TestHandleStandbyTimerAbortsWhenTimerRearmedDuringConfirmation(t *testing.T
 
 	require.NoError(t, controller.startupResync(context.Background()))
 
-	// A standby worker failing mid-confirmation restarts the countdown, the same
-	// way executeStandby's failure path does.
+	// Simulate a new countdown superseding the timer being confirmed.
 	var rearmed *time.Timer
 	source.hook = func() {
 		controller.mu.Lock()
@@ -1096,7 +1115,8 @@ func TestHandleStandbyTimerAbortsWhenTimerRearmedDuringConfirmation(t *testing.T
 
 	assert.Empty(t, store.standbyCalls())
 	require.NotNil(t, rearmed)
-	assert.False(t, rearmed.Stop(), "the timer armed during confirmation should have been replaced, not left running")
+	assert.Same(t, rearmed, controller.states[inst.ID].timer, "the stale confirmation must leave the newer timer intact")
+	assert.False(t, controller.states[inst.ID].standbyRequested)
 
 	status := controller.Describe(inst)
 	require.NotNil(t, status.NextStandbyAt)
@@ -1121,7 +1141,7 @@ func TestHandleStandbyTimerAbortsWhenHoldPlacedDuringConfirmation(t *testing.T) 
 	// delivery already passed the deadline check.
 	source.hook = func() {
 		_, err := controller.HoldStandby(context.Background(), inst)
-		require.NoError(t, err)
+		assert.NoError(t, err)
 	}
 
 	controller.handleStandbyTimer(context.Background(), "inst-hold-race")
@@ -1381,6 +1401,37 @@ func TestStandbyExecutionBoundedByMaxConcurrent(t *testing.T) {
 	close(store.standbyRelease)
 	controller.standbyWG.Wait()
 	assert.Len(t, store.standbyCalls(), 4)
+}
+
+func TestStandbyConfirmsAfterSlotOpens(t *testing.T) {
+	for _, tcpState := range []TCPState{TCPStateSynSent, TCPStateEstablished} {
+		t.Run(fmt.Sprint(tcpState), func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			inst := idleTestInstance("queued", "192.0.2.2", time.Now().Add(-time.Hour))
+			store := newFakeInstanceStore([]Instance{inst})
+			source := &restoreConnectionSource{}
+			c := NewController(store, source, ControllerOptions{MaxConcurrentStandbys: 1})
+			require.NoError(t, c.startupResync(ctx))
+
+			// Occupy the only slot, then connect without delivering a NEW event.
+			c.standbySlots <- struct{}{}
+			c.handleStandbyTimer(ctx, inst.ID)
+			readsWhileQueued := source.listCalls()
+			source.setConnections([]Connection{{
+				OriginalSourceIP:      mustAddr("198.51.100.1"),
+				OriginalDestinationIP: mustAddr(inst.IP),
+				TCPState:              tcpState,
+			}})
+			<-c.standbySlots
+			c.standbyWG.Wait()
+
+			require.Empty(t, store.standbyCalls())
+			require.Equal(t, StatusActive, c.Describe(inst).Status)
+			require.Equal(t, 1, readsWhileQueued, "only the startup read")
+			require.Equal(t, 2, source.listCalls(), "one fresh confirmation")
+		})
+	}
 }
 
 func TestStandbyCancelledByInboundActivityWhileQueued(t *testing.T) {
