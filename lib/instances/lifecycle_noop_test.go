@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kernel/hypeman/lib/autostandby"
 	"github.com/kernel/hypeman/lib/devices"
 	"github.com/kernel/hypeman/lib/guest"
 	"github.com/kernel/hypeman/lib/hypervisor"
@@ -153,25 +152,6 @@ func TestLifecycleNoopStartWithOverridesStillRejectsActiveInstance(t *testing.T)
 	_, err := m.StartInstance(context.Background(), id, StartInstanceRequest{Cmd: []string{"echo", "hello"}})
 	require.ErrorIs(t, err, ErrInvalidState)
 	assertNoLifecycleEvent(t, events)
-}
-
-func TestAutoStandbyRechecksPolicyBeforePause(t *testing.T) {
-	m, id := newLifecycleNoopManagerWithInstance(t, StateRunning, time.Now().UTC())
-	meta, err := m.loadMetadata(id)
-	require.NoError(t, err)
-	meta.AutoStandby = &autostandby.Policy{Enabled: true, IdleTimeout: "1m"}
-	require.NoError(t, m.saveMetadata(meta))
-	events, cancel := m.SubscribeLifecycleEvents(LifecycleEventConsumerAutoStandby)
-	defer cancel()
-
-	// Disable the policy but leave the update queued behind the controller's read.
-	_, err = m.UpdateInstance(t.Context(), id, UpdateInstanceRequest{
-		AutoStandby: &autostandby.PolicyUpdate{Enabled: new(false)},
-	})
-	require.NoError(t, err)
-	_, err = m.StandbyInstance(t.Context(), id, StandbyInstanceRequest{RequireAutoStandby: true})
-	require.ErrorIs(t, err, autostandby.ErrPolicyDisabled)
-	require.Len(t, events, 1)
 }
 
 func TestLifecycleNoopStandbyWithOptionsStillRejectsStandbyInstance(t *testing.T) {

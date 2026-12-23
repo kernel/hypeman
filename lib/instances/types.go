@@ -369,9 +369,8 @@ type StopInstanceRequest struct {
 
 // StandbyInstanceRequest is the domain request for putting an instance into standby.
 type StandbyInstanceRequest struct {
-	RequireAutoStandby bool                                // Recheck the automatic standby policy under the instance lock.
-	Compression        *snapshot.SnapshotCompressionConfig // Optional compression override
-	CompressionDelay   *time.Duration                      // Optional standby-only compression delay override
+	Compression      *snapshot.SnapshotCompressionConfig // Optional compression override
+	CompressionDelay *time.Duration                      // Optional standby-only compression delay override
 }
 
 // RestoreSnapshotRequest is the domain request for restoring a snapshot in-place.

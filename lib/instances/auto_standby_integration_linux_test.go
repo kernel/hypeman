@@ -54,7 +54,7 @@ func (s integrationAutoStandbyStore) ListInstances(ctx context.Context) ([]autos
 }
 
 func (s integrationAutoStandbyStore) StandbyInstance(ctx context.Context, id string) error {
-	_, err := s.manager.StandbyInstance(ctx, id, StandbyInstanceRequest{RequireAutoStandby: true})
+	_, err := s.manager.StandbyInstance(ctx, id, StandbyInstanceRequest{})
 	return err
 }
 
