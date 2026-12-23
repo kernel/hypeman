@@ -679,3 +679,186 @@ func TestValidateMacOSSubnetCIDR(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadDerivesRegistryInsecureFromRegistryURL(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		env  map[string]string
+		want bool
+	}{
+		{
+			name: "default embedded registry is plain HTTP",
+			yaml: "{}\n",
+			want: true,
+		},
+		{
+			name: "loopback ip registry is plain HTTP",
+			yaml: "registry:\n  url: 127.0.0.1:4973\n",
+			want: true,
+		},
+		{
+			name: "explicit insecure false is respected",
+			yaml: "registry:\n  insecure: false\n",
+			want: false,
+		},
+		{
+			name: "explicit differently-cased Insecure false is respected",
+			yaml: "registry:\n  Insecure: false\n",
+			want: false,
+		},
+		{
+			name: "explicit differently-cased Registry.INSECURE false is respected",
+			yaml: "Registry:\n  INSECURE: false\n",
+			want: false,
+		},
+		{
+			name: "explicit insecure true is respected for external registry",
+			yaml: "registry:\n  url: registry.example.com:5000\n  insecure: true\n",
+			want: true,
+		},
+		{
+			name: "external registry keeps TLS",
+			yaml: "registry:\n  url: registry.example.com:443\n",
+			want: false,
+		},
+		{
+			name: "loopback registry with CA certificate keeps TLS",
+			yaml: "registry:\n  ca_cert_file: /etc/hypeman/registry-ca.pem\n",
+			want: false,
+		},
+		{
+			name: "empty url is the embedded registry",
+			yaml: "registry:\n  url: \"\"\n",
+			want: true,
+		},
+		{
+			name: "localhost on the api port is plain HTTP",
+			yaml: "registry:\n  url: \"localhost:4973\"\n",
+			want: true,
+		},
+		{
+			name: "http scheme on the api port is plain HTTP",
+			yaml: "registry:\n  url: \"http://localhost:4973\"\n",
+			want: true,
+		},
+		{
+			name: "ipv6 loopback on the api port is plain HTTP",
+			yaml: "registry:\n  url: \"[::1]:4973\"\n",
+			want: true,
+		},
+		{
+			name: "loopback follows a custom api port",
+			yaml: "port: \"8080\"\nregistry:\n  url: \"localhost:8080\"\n",
+			want: true,
+		},
+		{
+			name: "https scheme keeps TLS on the api port",
+			yaml: "registry:\n  url: \"https://localhost:4973\"\n",
+			want: false,
+		},
+		{
+			name: "https ipv6 loopback keeps TLS on the api port",
+			yaml: "registry:\n  url: \"https://[::1]:4973\"\n",
+			want: false,
+		},
+		{
+			name: "loopback on another port keeps TLS",
+			yaml: "registry:\n  url: \"localhost:5000\"\n",
+			want: false,
+		},
+		{
+			name: "explicit http scheme on another port uses plain HTTP",
+			yaml: "registry:\n  url: \"http://127.0.0.1:5000\"\n",
+			want: true,
+		},
+		{
+			name: "explicit http scheme with CA cert keeps TLS",
+			yaml: "registry:\n  url: \"http://127.0.0.1:5000\"\n  ca_cert_file: /etc/hypeman/ca.pem\n",
+			want: false,
+		},
+		{
+			name: "custom api port with omitted registry url uses plain HTTP",
+			yaml: "port: \"8080\"\n",
+			want: true,
+		},
+		{
+			name: "specific listen_address matching registry url uses plain HTTP",
+			yaml: "listen_address: \"10.0.0.5\"\nregistry:\n  url: \"10.0.0.5:4973\"\n",
+			want: true,
+		},
+		{
+			name: "specific listen_address rejects gateway registry url as embedded",
+			yaml: "listen_address: \"127.0.0.1\"\nregistry:\n  url: \"10.100.0.1:4973\"\n",
+			want: false,
+		},
+		{
+			name: "default port keeps TLS when the api listens elsewhere",
+			yaml: "port: \"8080\"\nregistry:\n  url: \"localhost:4973\"\n",
+			want: false,
+		},
+		{
+			name: "external registry on the api port keeps TLS",
+			yaml: "registry:\n  url: \"registry.example.com:4973\"\n",
+			want: false,
+		},
+		{
+			name: "explicit insecure false wins over http scheme",
+			yaml: "registry:\n  url: \"http://localhost:4973\"\n  insecure: false\n",
+			want: false,
+		},
+		{
+			name: "env override false is respected",
+			yaml: "{}\n",
+			env:  map[string]string{"REGISTRY__INSECURE": "false"},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(cfgPath, []byte(tt.yaml), 0600); err != nil {
+				t.Fatalf("write temp config: %v", err)
+			}
+
+			cfg, err := Load(cfgPath)
+			if err != nil {
+				t.Fatalf("load config: %v", err)
+			}
+			if cfg.Registry.Insecure != tt.want {
+				t.Fatalf("expected registry.insecure to be %t, got %t", tt.want, cfg.Registry.Insecure)
+			}
+		})
+	}
+}
+
+func TestLoadResolvesEmptyRegistryURLToAPIListener(t *testing.T) {
+	for name, tt := range map[string]struct{ yaml, want string }{
+		"omitted url":                 {"listen_address: 10.0.0.5\n", "10.0.0.5:4973"},
+		"empty url":                   {"listen_address: 10.0.0.5\nregistry:\n  url: \"\"\n", "10.0.0.5:4973"},
+		"null url":                    {"listen_address: 10.0.0.5\nregistry:\n  url:\n", "10.0.0.5:4973"},
+		"empty url, custom port":      {"listen_address: 10.0.0.5\nport: \"8080\"\nregistry:\n  url: \"\"\n", "10.0.0.5:8080"},
+		"empty url on all interfaces": {"registry:\n  url: \"\"\n", "localhost:4973"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(cfgPath, []byte(tt.yaml), 0600); err != nil {
+				t.Fatalf("write temp config: %v", err)
+			}
+			cfg, err := Load(cfgPath)
+			if err != nil {
+				t.Fatalf("load config: %v", err)
+			}
+			if cfg.Registry.URL != tt.want {
+				t.Errorf("expected registry.url to be %q, got %q", tt.want, cfg.Registry.URL)
+			}
+			if !cfg.Registry.Insecure {
+				t.Error("expected registry.insecure to be true for the built-in registry")
+			}
+		})
+	}
+}

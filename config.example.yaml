@@ -214,6 +214,17 @@ data_dir: /var/lib/hypeman
 #   idle_ttl: ""                    # delete builders idle this long (e.g. "24h");
 #                                   # destructive, empty = disabled
 
+# Registry that builders push to. The built-in registry is served by the API
+# over plain HTTP, so when url is omitted/empty, uses http://, or targets the
+# API listener (loopback/gateway when bound to all interfaces, or listen_address)
+# on the API port, and ca_cert_file is unset, insecure defaults to true.
+# Otherwise, including for any https:// url, it defaults to false (HTTPS).
+# Set insecure explicitly to override.
+# registry:
+#   url: localhost:4973
+#   insecure: true
+#   ca_cert_file: ""             # CA bundle for an HTTPS registry
+
 # gpu:
 #   profile_cache_ttl: 30m          # vGPU profile metadata cache TTL
 #   vf_quarantine_threshold: 2      # distinct instance assignments that must report

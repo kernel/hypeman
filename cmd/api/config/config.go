@@ -570,6 +570,10 @@ func Load(configPath string) (*Config, error) {
 	if err := k.Load(structs.Provider(defaults, "koanf"), nil); err != nil {
 		return nil, fmt.Errorf("failed to load default config: %w", err)
 	}
+	// registry.insecure has no static default: when left unset it is derived
+	// from the registry URL after the file and env layers are loaded.
+	k.Delete("registry.url")
+	k.Delete("registry.insecure")
 
 	// 2. Load from YAML config file
 	explicitPath := configPath != ""
@@ -629,6 +633,10 @@ func Load(configPath string) (*Config, error) {
 	}}); err != nil {
 		return nil, fmt.Errorf("invalid oauth config: %w", err)
 	}
+	cfg.Registry.URL = CanonicalRegistryURL(cfg.Registry.URL, cfg.ListenAddress, cfg.Port)
+	if !hasKeyFold(k, "registry.insecure") {
+		cfg.Registry.Insecure = cfg.defaultRegistryInsecure()
+	}
 	cfg.expandPathFields()
 
 	// Empty is allowed here (the server fails later); a shipped placeholder is
@@ -638,6 +646,101 @@ func Load(configPath string) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// hasKeyFold reports whether k contains any key matching target ignoring ASCII
+// case, matching mapstructure's case-insensitive field unmarshaling.
+func hasKeyFold(k *koanf.Koanf, target string) bool {
+	for _, key := range k.Keys() {
+		if strings.EqualFold(key, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// CanonicalRegistryURL resolves registry.url for both the registry.insecure
+// default and the builder VMs, so the two cannot disagree. An empty URL means
+// the built-in registry on the API listener. A scheme is lowercased, because
+// later code matches it case-sensitively.
+func CanonicalRegistryURL(registryURL, listenAddress, port string) string {
+	if registryURL == "" {
+		if port == "" {
+			port = "4973"
+		}
+		return net.JoinHostPort(defaultRegistryHost(listenAddress), port)
+	}
+	if scheme, rest, ok := strings.Cut(registryURL, "://"); ok {
+		return strings.ToLower(scheme) + "://" + rest
+	}
+	return registryURL
+}
+
+// defaultRegistryHost returns the host used for the built-in registry URL when
+// registry.url is empty: localhost when the API binds all interfaces, or the
+// specific ListenAddress otherwise.
+func defaultRegistryHost(listenAddress string) string {
+	addr := strings.Trim(listenAddress, "[]")
+	switch addr {
+	case "", "0.0.0.0", "::":
+		return "localhost"
+	default:
+		return addr
+	}
+}
+
+// defaultRegistryInsecure reports whether builders should default to plain HTTP
+// when registry.insecure is omitted. A CA bundle or https:// URL keeps TLS; an
+// explicit http:// URL uses plain HTTP; otherwise bare host:port targets are
+// plain HTTP only when they match the API listener serving the built-in /v2
+// registry.
+func (c *Config) defaultRegistryInsecure() bool {
+	if c.Registry.CACertFile != "" {
+		return false
+	}
+	registryURL := CanonicalRegistryURL(c.Registry.URL, c.ListenAddress, c.Port)
+	if strings.HasPrefix(registryURL, "http://") {
+		return true
+	}
+	if strings.HasPrefix(registryURL, "https://") {
+		return false
+	}
+	host, port, err := net.SplitHostPort(registryURL)
+	if err != nil || port != c.Port {
+		return false
+	}
+	listenAddr := strings.Trim(c.ListenAddress, "[]")
+	switch listenAddr {
+	case "", "0.0.0.0", "::":
+		switch host {
+		case "localhost", "127.0.0.1", "::1":
+			return true
+		default:
+			gw := c.defaultNetworkGateway()
+			return gw != "" && host == gw
+		}
+	case "127.0.0.1", "::1", "localhost":
+		return host == listenAddr || host == "localhost"
+	default:
+		return host == listenAddr
+	}
+}
+
+// defaultNetworkGateway returns the host address guests see on the default
+// network. It mirrors lib/network's EffectiveDefaultNetwork, which imports this
+// package.
+func (c *Config) defaultNetworkGateway() string {
+	if runtime.GOOS == "darwin" {
+		return "192.168.64.1" // VZ shared NAT; the Linux bridge settings do not apply
+	}
+	if c.Network.SubnetGateway != "" {
+		return c.Network.SubnetGateway
+	}
+	subnet, err := netip.ParsePrefix(c.Network.SubnetCIDR)
+	if err != nil {
+		return ""
+	}
+	return subnet.Masked().Addr().Next().String()
 }
 
 func (c *Config) expandPathFields() {

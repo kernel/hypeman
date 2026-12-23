@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"os"
 	"strconv"
@@ -430,7 +431,7 @@ func ProvideBuildManager(p *paths.Paths, cfg *config.Config, instanceManager ins
 		log.Info("registry CA certificate loaded", "file", cfg.Registry.CACertFile)
 	}
 
-	registryURL, err := builderRegistryURL(cfg.Registry.URL, networkManager)
+	registryURL, err := builderRegistryURLForPort(cfg.Registry.URL, cfg.Port, networkManager)
 	if err != nil {
 		return nil, err
 	}
@@ -479,11 +480,15 @@ func ProvideBuildManager(p *paths.Paths, cfg *config.Config, instanceManager ins
 // builderRegistryURL rewrites loopback registry addresses to the host gateway
 // visible to guests. The network manager owns platform-specific gateway selection.
 func builderRegistryURL(configuredURL string, networkManager network.Manager) (string, error) {
-	registryURL := configuredURL
-	if registryURL == "" {
-		registryURL = "localhost:4973"
-	}
-	if !strings.HasPrefix(registryURL, "localhost:") && !strings.HasPrefix(registryURL, "127.0.0.1:") {
+	return builderRegistryURLForPort(configuredURL, "4973", networkManager)
+}
+
+func builderRegistryURLForPort(configuredURL, apiPort string, networkManager network.Manager) (string, error) {
+	// config.Load has already resolved an empty URL against listen_address.
+	registryURL := config.CanonicalRegistryURL(configuredURL, "", apiPort)
+	// An https:// URL does not parse as host:port and is left as configured.
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(registryURL, "http://"))
+	if err != nil || (host != "localhost" && host != "127.0.0.1" && host != "::1") {
 		return registryURL, nil
 	}
 
@@ -491,7 +496,6 @@ func builderRegistryURL(configuredURL string, networkManager network.Manager) (s
 	if err != nil {
 		return "", fmt.Errorf("get effective default network for registry URL rewrite: %w", err)
 	}
-	port := strings.SplitN(registryURL, ":", 2)[1]
 	return defaultNetwork.Gateway + ":" + port, nil
 }
 
