@@ -233,6 +233,173 @@ func TestPeriodicSnapshotSyncRefreshesTrackedState(t *testing.T) {
 	require.Equal(t, 1, status.ActiveInboundCount)
 }
 
+func TestLifecycleBatchSharesReadButStandbyConfirmsFresh(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	first := idleTestInstance("first", "192.0.2.1", time.Now())
+	first.Runtime = nil // force a runtime write during the batch
+	middle := idleTestInstance("middle", "192.0.2.2", time.Now())
+	last := idleTestInstance("last", "192.0.2.3", time.Now().Add(-time.Hour))
+	store := newFakeInstanceStore(nil)
+	source := &restoreConnectionSource{streams: make(chan *fakeConnectionStream, 1)}
+	controller := NewController(store, source, ControllerOptions{ReconcileDelay: time.Hour})
+	store.events <- InstanceEvent{Action: InstanceEventCreate, InstanceID: first.ID, Instance: &first}
+	store.events <- InstanceEvent{Action: InstanceEventUpdate, InstanceID: middle.ID, Instance: &middle}
+	store.events <- InstanceEvent{Action: InstanceEventUpdate, InstanceID: last.ID, Instance: &last}
+
+	// The handshake starts after the batch read. Even if its NEW event is
+	// lost, the expired timer must see the SYN in a separate confirmation.
+	store.setRuntimeHook = func(id string, _ *Runtime) {
+		if id == first.ID {
+			source.setConnections([]Connection{{
+				OriginalSourceIP:      mustAddr("198.51.100.1"),
+				OriginalDestinationIP: mustAddr(last.IP),
+				TCPState:              TCPStateSynSent,
+			}})
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- controller.Run(ctx) }()
+	defer func() {
+		cancel()
+		require.NoError(t, <-done)
+	}()
+	require.Eventually(t, func() bool {
+		return controller.Describe(last).Status == StatusActive
+	}, time.Second, time.Millisecond)
+	require.NotNil(t, controller.Describe(middle).NextStandbyAt)
+	require.Equal(t, 3, source.listCalls(), "startup, one lifecycle batch, one confirmation")
+	require.Empty(t, store.standbyCalls())
+}
+
+func TestLifecycleBatchContinuesCleanupAfterReadError(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	inst := idleTestInstance("running", "192.0.2.1", time.Now())
+	store := newFakeInstanceStore([]Instance{inst})
+	source := &restoreConnectionSource{}
+	controller := NewController(store, source, ControllerOptions{})
+	defer controller.stopAllTimers()
+	require.NoError(t, controller.startupResync(ctx))
+	failed := errors.New("conntrack unavailable")
+	source.setListErr(failed)
+	disabled := cloneInstance(inst)
+	disabled.AutoStandby.Enabled = false
+	err := controller.handleInstanceEvents(ctx,
+		InstanceEvent{Action: InstanceEventCreate, InstanceID: inst.ID, Instance: &inst},
+		InstanceEvent{Action: InstanceEventUpdate, InstanceID: inst.ID, Instance: &inst},
+		InstanceEvent{Action: InstanceEventUpdate, InstanceID: inst.ID, Instance: &disabled},
+		InstanceEvent{Action: InstanceEventDelete, InstanceID: inst.ID},
+	)
+	require.ErrorIs(t, err, failed)
+	require.Equal(t, 2, source.listCalls(), "one failed read for the batch, plus startup")
+	require.Contains(t, store.persistedRuntime, inst.ID)
+	require.Nil(t, store.persistedRuntime[inst.ID])
+	require.Empty(t, controller.states)
+}
+
+func TestFailedLifecycleBatchRetriesTogetherOnReconcile(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Now().UTC()
+	updated := idleTestInstance("updated", "192.0.2.1", now.Add(-time.Hour))
+	created := idleTestInstance("created", "192.0.2.2", now.Add(-time.Hour))
+	store := newFakeInstanceStore([]Instance{updated})
+	source := &restoreConnectionSource{}
+	c := NewController(store, source, ControllerOptions{Now: func() time.Time { return now }})
+	defer c.stopAllTimers()
+	require.NoError(t, c.startupResync(ctx))
+
+	disabled := idleTestInstance("disabled", "192.0.2.5", now.Add(-time.Hour))
+	deleted := idleTestInstance("deleted", "192.0.2.6", now.Add(-time.Hour))
+	updated.IP = "192.0.2.3"
+	source.setListErr(errors.New("dump failed"))
+	require.Error(t, c.handleInstanceEvents(ctx,
+		InstanceEvent{Action: InstanceEventUpdate, InstanceID: updated.ID, Instance: &updated},
+		InstanceEvent{Action: InstanceEventCreate, InstanceID: created.ID, Instance: &created},
+		InstanceEvent{Action: InstanceEventCreate, InstanceID: disabled.ID, Instance: &disabled},
+		InstanceEvent{Action: InstanceEventCreate, InstanceID: deleted.ID, Instance: &deleted},
+	))
+	require.Equal(t, 2, source.listCalls())
+	require.Nil(t, c.Describe(updated).NextStandbyAt, "do not park using the old IP")
+	require.Equal(t, ReasonObserverError, c.Describe(created).Reason)
+
+	// A newer address and disable were not delivered to the controller.
+	updated.IP = "192.0.2.4"
+	disabled = cloneInstance(disabled)
+	disabled.AutoStandby.Enabled = false
+	store.instances = []Instance{updated, created, disabled}
+	source.setListErr(nil)
+	source.setConnections([]Connection{{
+		OriginalSourceIP:      mustAddr("198.51.100.1"),
+		OriginalDestinationIP: mustAddr(updated.IP),
+		TCPState:              TCPStateSynSent,
+	}})
+	c.reconcileActiveInstances(ctx)
+	require.Equal(t, 3, source.listCalls())
+	require.NotContains(t, c.states, deleted.ID)
+	require.Nil(t, c.states[disabled.ID].timer)
+	require.False(t, c.states[disabled.ID].retryRefresh)
+	require.Equal(t, StatusActive, c.Describe(updated).Status)
+	require.Equal(t, &now, c.Describe(created).IdleSince)
+}
+
+func TestInvalidRefreshDiscardsIdleWindowAcrossRestart(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Now().UTC()
+	inst := idleTestInstance("busy", "192.0.2.1", now.Add(-time.Hour))
+	store := newFakeInstanceStore([]Instance{inst})
+	c := NewController(store, &fakeConnectionSource{}, ControllerOptions{})
+	require.NoError(t, c.startupResync(ctx))
+	invalid := inst
+	invalid.IP = "invalid"
+	require.Error(t, c.handleInstanceEvents(ctx, InstanceEvent{Action: InstanceEventUpdate, InstanceID: inst.ID, Instance: &invalid}))
+	c.stopAllTimers()
+
+	restarted := NewController(store, &fakeConnectionSource{}, ControllerOptions{Now: func() time.Time { return now }})
+	defer restarted.stopAllTimers()
+	require.NoError(t, restarted.startupResync(ctx))
+	require.Equal(t, &now, restarted.Describe(inst).IdleSince)
+}
+
+func TestFailedLifecycleRetryWaitsForPeriodicSync(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	inst := idleTestInstance("retry", "192.0.2.1", time.Now())
+	source := &restoreConnectionSource{listErr: errors.New("dump failed")}
+	c := NewController(newFakeInstanceStore([]Instance{inst}), source, ControllerOptions{})
+	defer c.stopAllTimers()
+	require.Error(t, c.handleInstanceEvents(ctx, InstanceEvent{Action: InstanceEventCreate, InstanceID: inst.ID, Instance: &inst}))
+	c.reconcileActiveInstances(ctx)
+	c.reconcileActiveInstances(ctx)
+	require.Equal(t, 2, source.listCalls(), "one batch attempt and one retry")
+	require.Equal(t, ReasonObserverError, c.Describe(inst).Reason)
+
+	source.setListErr(nil)
+	require.NoError(t, c.periodicSnapshotSync(ctx))
+	require.NotNil(t, c.Describe(inst).NextStandbyAt)
+}
+
+func TestLifecycleBatchStopsOnCancellation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store := newFakeInstanceStore(nil)
+	store.setRuntimeHook = func(string, *Runtime) { cancel() }
+	c := NewController(store, &fakeConnectionSource{}, ControllerOptions{})
+	defer c.stopAllTimers()
+	first := idleTestInstance("first", "192.0.2.1", time.Now())
+	first.Runtime = nil
+	second := idleTestInstance("second", "192.0.2.2", time.Now())
+	err := c.handleInstanceEvents(ctx,
+		InstanceEvent{Action: InstanceEventCreate, InstanceID: first.ID, Instance: &first},
+		InstanceEvent{Action: InstanceEventCreate, InstanceID: second.ID, Instance: &second},
+	)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotContains(t, c.states, second.ID)
+}
+
 func TestInstanceEventClearsPersistedRuntimeWhenInstanceBecomesIneligible(t *testing.T) {
 	t.Parallel()
 
@@ -256,7 +423,7 @@ func TestInstanceEventClearsPersistedRuntimeWhenInstanceBecomesIneligible(t *tes
 
 	require.NoError(t, controller.startupResync(context.Background()))
 
-	require.NoError(t, controller.handleInstanceEvent(context.Background(), InstanceEvent{
+	require.NoError(t, controller.handleInstanceEvents(context.Background(), InstanceEvent{
 		Action:     InstanceEventUpdate,
 		InstanceID: "inst-ineligible",
 		Instance: &Instance{
@@ -1015,8 +1182,7 @@ func TestHandleStandbyTimerAbortsWhenTimerRearmedDuringConfirmation(t *testing.T
 
 	require.NoError(t, controller.startupResync(context.Background()))
 
-	// A standby worker failing mid-confirmation restarts the countdown, the same
-	// way executeStandby's failure path does.
+	// Simulate a new countdown superseding the timer being confirmed.
 	var rearmed *time.Timer
 	source.hook = func() {
 		controller.mu.Lock()
@@ -1032,7 +1198,8 @@ func TestHandleStandbyTimerAbortsWhenTimerRearmedDuringConfirmation(t *testing.T
 
 	assert.Empty(t, store.standbyCalls())
 	require.NotNil(t, rearmed)
-	assert.False(t, rearmed.Stop(), "the timer armed during confirmation should have been replaced, not left running")
+	assert.Same(t, rearmed, controller.states[inst.ID].timer, "the stale confirmation must leave the newer timer intact")
+	assert.False(t, controller.states[inst.ID].standbyRequested)
 
 	status := controller.Describe(inst)
 	require.NotNil(t, status.NextStandbyAt)
@@ -1057,7 +1224,7 @@ func TestHandleStandbyTimerAbortsWhenHoldPlacedDuringConfirmation(t *testing.T) 
 	// delivery already passed the deadline check.
 	source.hook = func() {
 		_, err := controller.HoldStandby(context.Background(), inst)
-		require.NoError(t, err)
+		assert.NoError(t, err)
 	}
 
 	controller.handleStandbyTimer(context.Background(), "inst-hold-race")
@@ -1319,6 +1486,37 @@ func TestStandbyExecutionBoundedByMaxConcurrent(t *testing.T) {
 	assert.Len(t, store.standbyCalls(), 4)
 }
 
+func TestStandbyConfirmsAfterSlotOpens(t *testing.T) {
+	for _, tcpState := range []TCPState{TCPStateSynSent, TCPStateEstablished} {
+		t.Run(fmt.Sprint(tcpState), func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			inst := idleTestInstance("queued", "192.0.2.2", time.Now().Add(-time.Hour))
+			store := newFakeInstanceStore([]Instance{inst})
+			source := &restoreConnectionSource{}
+			c := NewController(store, source, ControllerOptions{MaxConcurrentStandbys: 1})
+			require.NoError(t, c.startupResync(ctx))
+
+			// Occupy the only slot, then connect without delivering a NEW event.
+			c.standbySlots <- struct{}{}
+			c.handleStandbyTimer(ctx, inst.ID)
+			readsWhileQueued := source.listCalls()
+			source.setConnections([]Connection{{
+				OriginalSourceIP:      mustAddr("198.51.100.1"),
+				OriginalDestinationIP: mustAddr(inst.IP),
+				TCPState:              tcpState,
+			}})
+			<-c.standbySlots
+			c.standbyWG.Wait()
+
+			require.Empty(t, store.standbyCalls())
+			require.Equal(t, StatusActive, c.Describe(inst).Status)
+			require.Equal(t, 1, readsWhileQueued, "only the startup read")
+			require.Equal(t, 2, source.listCalls(), "one fresh confirmation")
+		})
+	}
+}
+
 func TestStandbyCancelledByInboundActivityWhileQueued(t *testing.T) {
 	t.Parallel()
 
@@ -1425,7 +1623,7 @@ func TestResyncDuringExecutingStandbyDoesNotDoubleDispatch(t *testing.T) {
 	// A lifecycle refresh while the standby executes resets standbyRequested
 	// and re-arms an already-elapsed idle timer.
 	refreshed := cloneInstance(inst)
-	require.NoError(t, controller.handleInstanceEvent(context.Background(), InstanceEvent{
+	require.NoError(t, controller.handleInstanceEvents(context.Background(), InstanceEvent{
 		Action:     InstanceEventUpdate,
 		InstanceID: "inst-racing",
 		Instance:   &refreshed,
@@ -1525,7 +1723,7 @@ func TestShutdownCancelsQueuedStandbyAndDrainsWorkers(t *testing.T) {
 		"queued standby must be abandoned on shutdown, in-flight one must drain")
 }
 
-func TestErroringRefreshDoesNotCancelQueuedStandby(t *testing.T) {
+func TestInvalidRefreshCancelsStandbyForOldAddress(t *testing.T) {
 	t.Parallel()
 
 	idleSince := time.Date(2026, 4, 6, 10, 55, 0, 0, time.UTC)
@@ -1546,10 +1744,9 @@ func TestErroringRefreshDoesNotCancelQueuedStandby(t *testing.T) {
 	require.Equal(t, "inst-holder", <-store.standbyStarted)
 	controller.handleStandbyTimer(context.Background(), "inst-refresh-err")
 
-	// A refresh that errors after the queued dispatch (invalid instance IP
-	// fails connection matching) must leave the queued attempt intact.
+	// A confirmation against the old address cannot prove the guest is idle.
 	broken := idleTestInstance("inst-refresh-err", "not-an-ip", idleSince)
-	require.Error(t, controller.handleInstanceEvent(context.Background(), InstanceEvent{
+	require.Error(t, controller.handleInstanceEvents(context.Background(), InstanceEvent{
 		Action:     InstanceEventUpdate,
 		InstanceID: "inst-refresh-err",
 		Instance:   &broken,
@@ -1557,12 +1754,13 @@ func TestErroringRefreshDoesNotCancelQueuedStandby(t *testing.T) {
 
 	controller.mu.RLock()
 	require.NotNil(t, controller.states["inst-refresh-err"])
-	assert.True(t, controller.states["inst-refresh-err"].standbyRequested)
+	assert.False(t, controller.states["inst-refresh-err"].standbyRequested)
 	controller.mu.RUnlock()
 
 	close(store.standbyRelease)
 	controller.standbyWG.Wait()
-	assert.ElementsMatch(t, []string{"inst-holder", "inst-refresh-err"}, store.standbyCalls())
+	assert.Equal(t, []string{"inst-holder"}, store.standbyCalls())
+	assert.Equal(t, ReasonObserverError, controller.Describe(broken).Reason)
 }
 
 func TestRefreshPersistFailureStillArmsIdleTimer(t *testing.T) {
@@ -1586,7 +1784,7 @@ func TestRefreshPersistFailureStillArmsIdleTimer(t *testing.T) {
 	// Fresh idle state forces the persist that fails; the countdown must be
 	// armed regardless.
 	refreshed := cloneInstance(inst)
-	require.NoError(t, controller.handleInstanceEvent(context.Background(), InstanceEvent{
+	require.NoError(t, controller.handleInstanceEvents(context.Background(), InstanceEvent{
 		Action:     InstanceEventCreate,
 		InstanceID: "inst-persist-err",
 		Instance:   &refreshed,
@@ -1760,7 +1958,7 @@ func TestHoldStandbyReplacesLongerHold(t *testing.T) {
 	now = idleSince.Add(time.Minute)
 	shortPolicy := longPolicy
 	shortPolicy.AutoStandby = &Policy{Enabled: true, IdleTimeout: "1m"}
-	require.NoError(t, controller.handleInstanceEvent(context.Background(), InstanceEvent{
+	require.NoError(t, controller.handleInstanceEvents(context.Background(), InstanceEvent{
 		Action:     InstanceEventUpdate,
 		InstanceID: shortPolicy.ID,
 		Instance:   &shortPolicy,
@@ -1804,7 +2002,7 @@ func TestHoldStandbyCappedAtMaxHold(t *testing.T) {
 	// go to standby once the capped hold lapses, not ten minutes later.
 	shortPolicy := inst
 	shortPolicy.AutoStandby = &Policy{Enabled: true, IdleTimeout: "3s"}
-	require.NoError(t, controller.handleInstanceEvent(context.Background(), InstanceEvent{
+	require.NoError(t, controller.handleInstanceEvents(context.Background(), InstanceEvent{
 		Action:     InstanceEventUpdate,
 		InstanceID: shortPolicy.ID,
 		Instance:   &shortPolicy,

@@ -114,6 +114,8 @@ type controllerState struct {
 
 	instance         Instance
 	compiledPolicy   *compiledPolicy
+	refreshFailed    bool
+	retryRefresh     bool
 	activeInbound    map[ConnectionKey]struct{}
 	idleTimeout      time.Duration
 	idleSince        *time.Time
@@ -151,6 +153,7 @@ type Controller struct {
 	streamReady          chan ConnectionStream
 	standbySlots         chan struct{}
 	standbyWG            sync.WaitGroup
+	dumpMu               sync.Mutex // Serialize host-wide reads across workers and the event loop.
 
 	// mu guards in-memory state only and must never be held across metadata
 	// or conntrack I/O; HoldStandby latency depends on it.
@@ -215,6 +218,7 @@ func (c *Controller) Run(ctx context.Context) error {
 	// Standby workers outlive individual loop iterations; cancel them when the
 	// loop exits for any reason (not just ctx) and wait for in-flight work.
 	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	defer c.stopAllTimers()
 	defer c.standbyWG.Wait()
 	defer cancelWorkers()
 
@@ -242,7 +246,6 @@ func (c *Controller) Run(ctx context.Context) error {
 		return err
 	}
 	defer unsubscribe()
-	defer c.stopAllTimers()
 	if stream != nil {
 		defer stream.Close()
 	}
@@ -306,10 +309,14 @@ func (c *Controller) Run(ctx context.Context) error {
 			if !ok {
 				return nil
 			}
-			if err := c.handleInstanceEvent(ctx, event); err != nil {
-				c.recordObserverError("instance_event")
-				log.Warn("auto-standby instance event handling failed", "action", event.Action, "instance_id", event.InstanceID, "error", err)
+			// Only include events already buffered. Events arriving during the
+			// read need a newer snapshot, and timers must get another turn.
+			batch := make([]InstanceEvent, 1+len(instanceEvents))
+			batch[0] = event
+			for i := 1; i < len(batch); i++ {
+				batch[i] = <-instanceEvents
 			}
+			c.handleInstanceEvents(ctx, batch...)
 		case id := <-c.timerFired:
 			c.handleStandbyTimer(workerCtx, id)
 		case <-reconcileTicker.C:
@@ -387,6 +394,7 @@ func (c *Controller) Describe(inst Instance) StatusSnapshot {
 	state := c.states[inst.ID]
 	observerConnected := c.observerConnected
 	lastObserverErr := c.lastObserverErr
+	refreshFailed := state != nil && state.refreshFailed
 	if state != nil {
 		hasState = true
 		activeInboundCount = len(state.activeInbound)
@@ -420,7 +428,7 @@ func (c *Controller) Describe(inst Instance) StatusSnapshot {
 		}
 	}
 
-	if !observerConnected && lastObserverErr != nil {
+	if refreshFailed || (!observerConnected && lastObserverErr != nil) {
 		snapshot.Status = StatusError
 		snapshot.Reason = ReasonObserverError
 		return snapshot
@@ -520,7 +528,7 @@ func (c *Controller) startupResync(ctx context.Context) error {
 		recordSpanError(span, err)
 		return err
 	}
-	conns, err := c.source.ListConnections(ctx)
+	conns, err := c.listConnections(ctx)
 	if err != nil {
 		c.setObserverError(err)
 		c.recordObserverError("startup_resync")
@@ -546,7 +554,7 @@ func (c *Controller) periodicSnapshotSync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	conns, err := c.source.ListConnections(ctx)
+	conns, err := c.listConnections(ctx)
 	if err != nil {
 		return err
 	}
@@ -565,35 +573,68 @@ func (c *Controller) seedInstanceState(ctx context.Context, inst Instance, conns
 	c.mu.Lock()
 	persistence, err := c.refreshInstanceLocked(inst, conns, now)
 	c.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	return c.persistRuntime(ctx, persistence)
+	return errors.Join(err, c.persistRuntime(ctx, persistence))
 }
 
-func (c *Controller) handleInstanceEvent(ctx context.Context, event InstanceEvent) error {
-	if event.Action == InstanceEventDelete {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.removeStateLocked(event.InstanceID)
-		return nil
-	}
-	if event.Instance == nil {
-		return nil
-	}
+func (c *Controller) listConnections(ctx context.Context) ([]Connection, error) {
+	c.dumpMu.Lock()
+	defer c.dumpMu.Unlock()
+	return c.source.ListConnections(ctx)
+}
 
-	conns, err := c.source.ListConnections(ctx)
-	if err != nil {
-		return err
+func (c *Controller) handleInstanceEvents(ctx context.Context, events ...InstanceEvent) error {
+	read := sync.OnceValues(func() ([]Connection, error) { return c.listConnections(ctx) })
+	var errs []error
+	for _, event := range events {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if event.Action == InstanceEventDelete {
+			c.mu.Lock()
+			c.removeStateLocked(event.InstanceID)
+			c.mu.Unlock()
+			continue
+		}
+		if event.Instance == nil {
+			continue
+		}
+		var conns []Connection
+		var err error
+		if eligible(*event.Instance) {
+			conns, err = read()
+		}
+		if err != nil {
+			c.mu.Lock()
+			write := c.invalidateRefreshLocked(event.Instance.ID, true)
+			c.mu.Unlock()
+			err = errors.Join(err, c.persistRuntime(ctx, write))
+		} else {
+			err = c.seedInstanceState(ctx, *event.Instance, conns, c.now().UTC())
+		}
+		if err != nil {
+			c.recordObserverError("instance_event")
+			c.log.Warn("auto-standby instance event handling failed", "action", event.Action, "instance_id", event.InstanceID, "error", err)
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
+}
 
-	c.mu.Lock()
-	persistence, err := c.refreshInstanceLocked(*event.Instance, conns, c.now().UTC())
-	c.mu.Unlock()
-	if err != nil {
-		return err
+// Never confirm standby against an old address or policy. A failed dump
+// gets one retry on the next tick; invalid settings need a newer update.
+func (c *Controller) invalidateRefreshLocked(id string, retry bool) runtimePersistence {
+	state := c.ensureStateLocked(id)
+	if state.standbyExecuting {
+		return runtimePersistence{}
 	}
-	return c.persistRuntime(ctx, persistence)
+	state.refreshFailed = true
+	state.retryRefresh = retry
+	state.compiledPolicy = nil
+	state.activeInbound = nil
+	state.idleSince = nil
+	state.standbyRequested = false
+	c.cancelTimerLocked(state)
+	return c.stageRuntimePersistenceLocked(id, state, nil, false, "discard unverified idle window")
 }
 
 func (c *Controller) refreshInstanceLocked(inst Instance, conns []Connection, now time.Time) (runtimePersistence, error) {
@@ -604,9 +645,8 @@ func (c *Controller) refreshInstanceLocked(inst Instance, conns []Connection, no
 	if state.standbyExecuting {
 		return runtimePersistence{}, nil
 	}
-	state.instance = cloneInstance(inst)
-
 	if !eligible(inst) {
+		state.instance = cloneInstance(inst)
 		hadRuntime := inst.Runtime != nil || state.idleSince != nil || state.lastInboundAt != nil
 		c.clearStateLocked(state)
 		if hadRuntime {
@@ -617,18 +657,21 @@ func (c *Controller) refreshInstanceLocked(inst Instance, conns []Connection, no
 
 	compiled, err := compilePolicy(inst.AutoStandby)
 	if err != nil {
-		return runtimePersistence{}, err
+		return c.invalidateRefreshLocked(inst.ID, false), err
 	}
-	state.compiledPolicy = compiled
-	state.idleTimeout = compiled.idleTimeout
-
 	activeSet, err := matchingConnections(inst, compiled, conns)
 	if err != nil {
-		return runtimePersistence{}, err
+		return c.invalidateRefreshLocked(inst.ID, false), err
 	}
-	// Cancel any queued standby attempt only once the refresh is guaranteed to
-	// re-establish a countdown or reconcile below; an erroring refresh above
-	// leaves the queued attempt to proceed on the last known idle state.
+	if state.refreshFailed {
+		// Start a fresh idle window even if a newer update beats the retry.
+		inst.Runtime = nil
+		state.refreshFailed = false
+		state.retryRefresh = false
+	}
+	state.instance = cloneInstance(inst)
+	state.compiledPolicy = compiled
+	state.idleTimeout = compiled.idleTimeout
 	state.standbyRequested = false
 	state.activeInbound = activeSet
 
@@ -763,20 +806,35 @@ func (c *Controller) handleConnectionEvent(ctx context.Context, event Connection
 	}
 }
 
-// confirmIdleBeforeStandby re-reads the conntrack table and reports whether the
-// instance is still idle. activeInbound is built from the event stream, so a
-// dropped NEW event leaves it empty while the guest holds a live connection; the
-// table is authoritative. When the instance turns out to be busy the reconcile
-// loop takes the state back over, and when the table cannot be read the instance
-// is treated as busy so an unconfirmed guest is never taken away.
-func (c *Controller) confirmIdleBeforeStandby(ctx context.Context, id string) bool {
+// The expired timer identifies this attempt even if another standby for
+// the same instance has been queued in the meantime.
+func (s *controllerState) pendingStandby(timer *time.Timer) bool {
+	return s != nil && s.timer == timer && s.standbyRequested && !s.standbyExecuting && len(s.activeInbound) == 0
+}
+
+// Confirm after acquiring a slot: a client may have connected while queued
+// without its NEW event reaching the loop. Keep the guest awake on read errors.
+func (c *Controller) confirmIdleBeforeStandby(ctx context.Context, id string, timer *time.Timer) bool {
+	// Skip work cancelled while waiting for a slot or another dump.
+	c.dumpMu.Lock()
+	c.mu.RLock()
+	current := c.states[id].pendingStandby(timer)
+	c.mu.RUnlock()
+	if !current || ctx.Err() != nil {
+		c.dumpMu.Unlock()
+		return false
+	}
 	conns, listErr := c.source.ListConnections(ctx)
+	c.dumpMu.Unlock()
 
 	c.mu.Lock()
 	state := c.states[id]
-	// Activity can land between the timer firing and this check, and it already
-	// owns idleSince and the reconcile loop; the paths below must not clobber it.
-	if state == nil || state.compiledPolicy == nil || len(state.activeInbound) > 0 {
+	// A hold, refresh or new connection may have cancelled this attempt.
+	if !state.pendingStandby(timer) || ctx.Err() != nil {
+		c.mu.Unlock()
+		return false
+	}
+	if !c.standbyDeadlineElapsedLocked(id, state) {
 		c.mu.Unlock()
 		return false
 	}
@@ -801,11 +859,15 @@ func (c *Controller) confirmIdleBeforeStandby(ctx context.Context, id string) bo
 		return false
 	}
 	if len(activeSet) == 0 {
+		c.cancelTimerLocked(state)
+		state.standbyExecuting = true
+		c.standbyInFlight++
 		c.mu.Unlock()
 		return true
 	}
 
 	now := c.now().UTC()
+	state.standbyRequested = false
 	state.activeInbound = activeSet
 	state.idleSince = nil
 	state.lastInboundAt = &now
@@ -848,29 +910,10 @@ func (c *Controller) handleStandbyTimer(ctx context.Context, id string) {
 		c.mu.Unlock()
 		return
 	}
-	c.mu.Unlock()
-
-	if !c.confirmIdleBeforeStandby(ctx, id) {
-		return
-	}
-
-	c.mu.Lock()
-	state = c.states[id]
-	if state == nil || state.compiledPolicy == nil || len(state.activeInbound) > 0 || state.standbyRequested || state.standbyExecuting {
-		c.mu.Unlock()
-		return
-	}
-	// Checked again because the confirmation released the lock: a hold placed
-	// while it ran pushes the deadline back out.
-	if !c.standbyDeadlineElapsedLocked(id, state) {
-		c.mu.Unlock()
-		return
-	}
-	// Cancelled rather than dropped: a failing standby worker may have armed a
-	// replacement timer during the confirmation.
-	c.cancelTimerLocked(state)
 	state.standbyRequested = true
+	timer := state.timer
 	instanceName := state.instance.Name
+	idleTimeout := state.idleTimeout
 	c.mu.Unlock()
 
 	c.log.Info("auto-standby standby timer fired", "instance_id", id, "instance_name", instanceName)
@@ -884,17 +927,13 @@ func (c *Controller) handleStandbyTimer(ctx context.Context, id string) {
 			return
 		}
 		defer func() { <-c.standbySlots }()
-		c.executeStandby(ctx, id, instanceName)
+		if c.confirmIdleBeforeStandby(ctx, id, timer) {
+			c.executeStandby(ctx, id, instanceName, idleTimeout)
+		}
 	}()
 }
 
-func (c *Controller) executeStandby(ctx context.Context, id string, instanceName string) {
-	// The slot may have been acquired in the same instant shutdown began;
-	// never start a new standby after cancellation.
-	if ctx.Err() != nil {
-		return
-	}
-
+func (c *Controller) executeStandby(ctx context.Context, id string, instanceName string, idleTimeout time.Duration) {
 	ctx, span := c.startSpan(ctx, "AutoStandbyStandbyAttempt",
 		attribute.String("instance_id", id),
 	)
@@ -904,21 +943,6 @@ func (c *Controller) executeStandby(ctx context.Context, id string, instanceName
 		}
 	}()
 
-	c.mu.Lock()
-	state := c.states[id]
-	if state == nil || state.compiledPolicy == nil || len(state.activeInbound) > 0 || !state.standbyRequested || state.standbyExecuting {
-		if state != nil && len(state.activeInbound) > 0 {
-			state.standbyRequested = false
-		}
-		c.mu.Unlock()
-		return
-	}
-	// standbyExecuting survives state refreshes (which reset standbyRequested),
-	// so resyncs racing a running standby cannot dispatch a duplicate worker.
-	state.standbyExecuting = true
-	idleTimeout := state.idleTimeout
-	c.standbyInFlight++
-	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
 		if state := c.states[id]; state != nil {
@@ -970,7 +994,7 @@ func (c *Controller) executeStandby(ctx context.Context, id string, instanceName
 	c.log.Info("instance entered standby due to inbound inactivity", "instance_id", id, "instance_name", instanceName, "idle_timeout", idleTimeout)
 
 	c.mu.Lock()
-	state = c.states[id]
+	state := c.states[id]
 	var persistence runtimePersistence
 	if state != nil {
 		c.clearStateLocked(state)
@@ -987,10 +1011,14 @@ func (c *Controller) executeStandby(ctx context.Context, id string, instanceName
 // of the whole host table and is shared by all instances: its cost per pass
 // does not grow with how many are checked.
 func (c *Controller) reconcileActiveInstances(ctx context.Context) {
-	c.mu.RLock()
+	c.mu.Lock()
 	var queued, busy []string
+	retry := make(map[string]bool)
 	for id, state := range c.states {
 		switch {
+		case state.retryRefresh:
+			retry[id] = true
+			state.retryRefresh = false
 		case !needsReconcile(state):
 		case state.standbyRequested:
 			queued = append(queued, id)
@@ -998,13 +1026,13 @@ func (c *Controller) reconcileActiveInstances(ctx context.Context) {
 			busy = append(busy, id)
 		}
 	}
-	c.mu.RUnlock()
-	if len(queued)+len(busy) == 0 {
+	c.mu.Unlock()
+	if len(queued)+len(busy)+len(retry) == 0 {
 		return
 	}
 
 	dumpStart := time.Now()
-	conns, err := c.source.ListConnections(ctx)
+	conns, err := c.listConnections(ctx)
 	if err != nil {
 		c.recordReconcileDump(dumpStart, "error")
 		c.recordControllerError("reconcile")
@@ -1013,10 +1041,7 @@ func (c *Controller) reconcileActiveInstances(ctx context.Context) {
 	}
 	c.recordReconcileDump(dumpStart, "success")
 
-	// A queued standby starts as soon as a worker slot frees up, after which
-	// the snapshot can no longer cancel it. Apply the snapshot to queued
-	// instances first and keep metadata writes out of the way until every
-	// instance has been updated in memory.
+	// Cancel queued requests first, before doing any metadata writes.
 	now := c.now().UTC()
 	var persistences []runtimePersistence
 	for _, id := range append(queued, busy...) {
@@ -1025,12 +1050,40 @@ func (c *Controller) reconcileActiveInstances(ctx context.Context) {
 	for _, persistence := range persistences {
 		_ = c.persistRuntime(ctx, persistence)
 	}
+	if len(retry) > 0 {
+		c.retryLifecycleEvents(ctx, retry, conns)
+	}
 }
 
-// needsReconcile reports whether lost conntrack events could leave the
-// instance in the wrong state: it is believed busy, or it is waiting for a
-// standby worker, which acts on in-memory state alone. An executing standby
-// owns the state until it finishes.
+// A later update or delete may have been dropped. Retry from the current
+// inventory, never from the event that failed.
+func (c *Controller) retryLifecycleEvents(ctx context.Context, retry map[string]bool, conns []Connection) {
+	instances, err := c.store.ListInstances(ctx)
+	if err != nil {
+		c.recordControllerError("reconcile")
+		c.log.Warn("auto-standby refresh retry failed", "error", err)
+		return
+	}
+	for _, inst := range instances {
+		if !retry[inst.ID] {
+			continue
+		}
+		delete(retry, inst.ID)
+		if err := c.seedInstanceState(ctx, inst, conns, c.now().UTC()); err != nil {
+			c.recordControllerError("reconcile")
+			c.log.Warn("auto-standby refresh retry failed", "instance_id", inst.ID, "error", err)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id := range retry {
+		if state := c.states[id]; state != nil && state.refreshFailed && !state.holdUntil.After(c.now()) {
+			c.removeStateLocked(id)
+		}
+	}
+}
+
+// An executing standby owns the state until it finishes.
 func needsReconcile(state *controllerState) bool {
 	if state == nil || state.compiledPolicy == nil || state.standbyExecuting {
 		return false
@@ -1136,6 +1189,8 @@ func (c *Controller) removeStateLocked(id string) {
 }
 
 func (c *Controller) clearStateLocked(state *controllerState) {
+	state.refreshFailed = false
+	state.retryRefresh = false
 	state.compiledPolicy = nil
 	state.activeInbound = nil
 	state.idleTimeout = 0
@@ -1148,6 +1203,7 @@ func (c *Controller) clearStateLocked(state *controllerState) {
 }
 
 func (c *Controller) armTimerLocked(id string, state *controllerState, now time.Time) {
+	state.standbyRequested = false
 	if state.idleSince == nil || state.idleTimeout <= 0 {
 		c.cancelTimerLocked(state)
 		return
