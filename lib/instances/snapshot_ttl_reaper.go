@@ -3,6 +3,7 @@ package instances
 import (
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	"github.com/kernel/hypeman/lib/logger"
@@ -13,25 +14,41 @@ import (
 // reapExpiredSnapshots deletes snapshots past their expiration time. Instances
 // forked from or restored from a snapshot keep their own copy of its payload,
 // so they are unaffected. A snapshot that a fork or restore is still reading is
-// skipped and deleted on a later sweep.
+// skipped and deleted on a later sweep, and so is one whose metadata can't be
+// read, so a single bad entry doesn't stop the rest from expiring.
 func (m *manager) reapExpiredSnapshots(ctx context.Context) {
 	log := logger.FromContext(ctx)
-	snapshots, err := m.snapshotStore().List(nil)
+	entries, err := os.ReadDir(m.paths.SnapshotStoreDir())
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
 	if err != nil {
 		log.ErrorContext(ctx, "snapshot ttl reaper failed to list snapshots", "error", err)
 		return
 	}
 
 	now := m.nowUTC()
-	for i := range snapshots {
+	for _, entry := range entries {
 		if ctx.Err() != nil {
 			return
 		}
-		if !snapshotExpired(&snapshots[i], now) {
+		if !entry.IsDir() {
 			continue
 		}
 
-		id := snapshots[i].Id
+		id := entry.Name()
+		rec, err := m.loadSnapshotRecord(id)
+		if errors.Is(err, ErrSnapshotNotFound) {
+			continue
+		}
+		if err != nil {
+			log.ErrorContext(ctx, "snapshot ttl reaper failed to load snapshot", "snapshot_id", id, "error", err)
+			continue
+		}
+		if !snapshotExpired(&rec.Snapshot, now) {
+			continue
+		}
+
 		deleted, err := runTTLReaperDelete(ctx, m.instanceTTLReaperDeleteTimeout(), func(ctx context.Context) (bool, error) {
 			return m.reapExpiredSnapshot(ctx, id)
 		})

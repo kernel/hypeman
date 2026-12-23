@@ -420,6 +420,19 @@ func (m *manager) getSnapshotLock(snapshotID string) *sync.RWMutex {
 	return lock.(*sync.RWMutex)
 }
 
+// withSnapshotReadLock runs fn holding the snapshot's lock shared and drops the
+// lock entry when the snapshot doesn't exist, so unknown IDs don't accumulate.
+func (m *manager) withSnapshotReadLock(snapshotID string, fn func() (*Instance, error)) (*Instance, error) {
+	lock := m.getSnapshotLock(snapshotID)
+	lock.RLock()
+	inst, err := fn()
+	lock.RUnlock()
+	if errors.Is(err, ErrSnapshotNotFound) {
+		m.snapshotLocks.Delete(snapshotID)
+	}
+	return inst, err
+}
+
 func (m *manager) loadOrStoreInstanceLock(id string) (*sync.RWMutex, bool) {
 	lock, loaded := m.instanceLocks.LoadOrStore(id, &sync.RWMutex{})
 	return lock.(*sync.RWMutex), !loaded
@@ -625,10 +638,9 @@ func (m *manager) applyForkTargetStateWithSourceLock(ctx context.Context, source
 }
 
 func (m *manager) ForkSnapshot(ctx context.Context, snapshotID string, req ForkSnapshotRequest) (*Instance, error) {
-	snapshotLock := m.getSnapshotLock(snapshotID)
-	snapshotLock.RLock()
-	inst, err := m.forkSnapshot(ctx, snapshotID, req)
-	snapshotLock.RUnlock()
+	inst, err := m.withSnapshotReadLock(snapshotID, func() (*Instance, error) {
+		return m.forkSnapshot(ctx, snapshotID, req)
+	})
 	if err == nil {
 		m.notifyLifecycleEvent(ctx, LifecycleEventFork, inst)
 	}
@@ -720,10 +732,9 @@ func (m *manager) RestoreInstance(ctx context.Context, id string) (*Instance, er
 func (m *manager) RestoreSnapshot(ctx context.Context, id string, snapshotID string, req RestoreSnapshotRequest) (*Instance, error) {
 	unlock := m.lockPreemptingExports(id)
 	defer unlock()
-	snapshotLock := m.getSnapshotLock(snapshotID)
-	snapshotLock.RLock()
-	inst, err := m.restoreSnapshot(ctx, id, snapshotID, req)
-	snapshotLock.RUnlock()
+	inst, err := m.withSnapshotReadLock(snapshotID, func() (*Instance, error) {
+		return m.restoreSnapshot(ctx, id, snapshotID, req)
+	})
 	if err == nil {
 		m.notifyLifecycleEvent(ctx, LifecycleEventRestore, inst)
 	}

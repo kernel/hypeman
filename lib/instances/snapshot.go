@@ -184,7 +184,9 @@ func (m *manager) createSnapshot(ctx context.Context, id string, req CreateSnaps
 			},
 			StoredMetadata: cloneStoredMetadataForSnapshot(meta.StoredMetadata),
 		}
-		rec.Snapshot.ExpiresAt = snapshotExpiresAt(req, rec.Snapshot.CreatedAt)
+		if rec.Snapshot.ExpiresAt, err = m.snapshotExpiresAt(req, rec.Snapshot.CreatedAt); err != nil {
+			return nil, err
+		}
 		sizeBytes, err := snapshotstore.DirectoryFileSize(snapshotGuestDir)
 		if err != nil {
 			return nil, err
@@ -237,7 +239,9 @@ func (m *manager) createSnapshot(ctx context.Context, id string, req CreateSnaps
 			},
 			StoredMetadata: cloneStoredMetadataForSnapshot(meta.StoredMetadata),
 		}
-		rec.Snapshot.ExpiresAt = snapshotExpiresAt(req, rec.Snapshot.CreatedAt)
+		if rec.Snapshot.ExpiresAt, err = m.snapshotExpiresAt(req, rec.Snapshot.CreatedAt); err != nil {
+			return nil, err
+		}
 		sizeBytes, err := snapshotstore.DirectoryFileSize(snapshotGuestDir)
 		if err != nil {
 			return nil, err
@@ -684,17 +688,21 @@ func validateCreateSnapshotRequest(req CreateSnapshotRequest) error {
 }
 
 // snapshotExpiresAt resolves a create request's expiration against the
-// snapshot's creation time. Nil means the snapshot never expires.
-func snapshotExpiresAt(req CreateSnapshotRequest, createdAt time.Time) *time.Time {
+// snapshot's creation time. Nil means the snapshot never expires. An absolute
+// expires_at is checked again here because the snapshot copy can outlast it.
+func (m *manager) snapshotExpiresAt(req CreateSnapshotRequest, createdAt time.Time) (*time.Time, error) {
 	if req.ExpiresAt != nil {
+		if !req.ExpiresAt.After(m.nowUTC()) {
+			return nil, fmt.Errorf("%w: passed while the snapshot was being created", ErrInvalidExpiresAt)
+		}
 		expiresAt := req.ExpiresAt.UTC()
-		return &expiresAt
+		return &expiresAt, nil
 	}
 	if req.TTL == nil || *req.TTL == 0 {
-		return nil
+		return nil, nil
 	}
 	expiresAt := createdAt.Add(*req.TTL).UTC()
-	return &expiresAt
+	return &expiresAt, nil
 }
 
 func validateForkSnapshotRequest(req ForkSnapshotRequest) error {

@@ -2,6 +2,7 @@ package instances
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,18 +17,31 @@ func TestSnapshotExpiresAt(t *testing.T) {
 	t.Parallel()
 
 	createdAt := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	m := &manager{now: func() time.Time { return createdAt }}
 	ttl := 72 * time.Hour
 	zero := time.Duration(0)
 	absolute := createdAt.Add(time.Hour)
 
-	got := snapshotExpiresAt(CreateSnapshotRequest{TTL: &ttl}, createdAt)
+	got, err := m.snapshotExpiresAt(CreateSnapshotRequest{TTL: &ttl}, createdAt)
+	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, createdAt.Add(72*time.Hour), *got)
-	assert.Nil(t, snapshotExpiresAt(CreateSnapshotRequest{TTL: &zero}, createdAt))
-	assert.Nil(t, snapshotExpiresAt(CreateSnapshotRequest{}, createdAt))
-	got = snapshotExpiresAt(CreateSnapshotRequest{ExpiresAt: &absolute}, createdAt)
+	got, err = m.snapshotExpiresAt(CreateSnapshotRequest{TTL: &zero}, createdAt)
+	require.NoError(t, err)
+	assert.Nil(t, got)
+	got, err = m.snapshotExpiresAt(CreateSnapshotRequest{}, createdAt)
+	require.NoError(t, err)
+	assert.Nil(t, got)
+	got, err = m.snapshotExpiresAt(CreateSnapshotRequest{ExpiresAt: &absolute}, createdAt)
+	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, absolute, *got)
+
+	// expires_at was in the future when the request was validated but passed
+	// while the payload was being copied.
+	m.now = func() time.Time { return absolute }
+	_, err = m.snapshotExpiresAt(CreateSnapshotRequest{ExpiresAt: &absolute}, createdAt)
+	require.ErrorIs(t, err, ErrInvalidExpiresAt)
 
 	negative := -time.Hour
 	require.ErrorIs(t, validateCreateSnapshotRequest(CreateSnapshotRequest{Kind: SnapshotKindStandby, TTL: &negative}), ErrInvalidRequest)
@@ -146,4 +160,39 @@ func TestSnapshotTTLReaperSkipsMissingSnapshot(t *testing.T) {
 	deleted, err := m.reapExpiredSnapshot(context.Background(), "gone")
 	require.ErrorIs(t, err, ErrSnapshotNotFound)
 	assert.False(t, deleted)
+}
+
+func TestSnapshotTTLReaperSkipsUnreadableSnapshot(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
+	m := newSnapshotReaperTestManager(t, now)
+	expiredAt := now.Add(-time.Minute)
+	saveTestSnapshot(t, m, "a-corrupt", &expiredAt)
+	saveTestSnapshot(t, m, "b-expired", &expiredAt)
+	require.NoError(t, os.WriteFile(m.paths.SnapshotMetadata("a-corrupt"), []byte("{not json"), 0644))
+
+	m.reapExpiredSnapshots(context.Background())
+
+	_, err := os.Stat(m.paths.SnapshotDir("a-corrupt"))
+	require.NoError(t, err)
+	_, err = os.Stat(m.paths.SnapshotDir("b-expired"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestSnapshotReadLockDroppedForMissingSnapshot(t *testing.T) {
+	t.Parallel()
+
+	m := newSnapshotReaperTestManager(t, time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC))
+	_, err := m.withSnapshotReadLock("gone", func() (*Instance, error) {
+		return nil, fmt.Errorf("load snapshot: %w", ErrSnapshotNotFound)
+	})
+	require.ErrorIs(t, err, ErrSnapshotNotFound)
+	_, ok := m.snapshotLocks.Load("gone")
+	assert.False(t, ok)
+
+	_, err = m.withSnapshotReadLock("exists", func() (*Instance, error) { return nil, nil })
+	require.NoError(t, err)
+	_, ok = m.snapshotLocks.Load("exists")
+	assert.True(t, ok)
 }
