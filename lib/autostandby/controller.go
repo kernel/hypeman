@@ -573,10 +573,7 @@ func (c *Controller) seedInstanceState(ctx context.Context, inst Instance, conns
 	c.mu.Lock()
 	persistence, err := c.refreshInstanceLocked(inst, conns, now)
 	c.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	return c.persistRuntime(ctx, persistence)
+	return errors.Join(err, c.persistRuntime(ctx, persistence))
 }
 
 func (c *Controller) listConnections(ctx context.Context) ([]Connection, error) {
@@ -608,8 +605,9 @@ func (c *Controller) handleInstanceEvents(ctx context.Context, events ...Instanc
 		}
 		if err != nil {
 			c.mu.Lock()
-			c.invalidateRefreshLocked(c.ensureStateLocked(event.Instance.ID), true)
+			write := c.invalidateRefreshLocked(event.Instance.ID, true)
 			c.mu.Unlock()
+			err = errors.Join(err, c.persistRuntime(ctx, write))
 		} else {
 			err = c.seedInstanceState(ctx, *event.Instance, conns, c.now().UTC())
 		}
@@ -624,9 +622,10 @@ func (c *Controller) handleInstanceEvents(ctx context.Context, events ...Instanc
 
 // Never confirm standby against an old address or policy. A failed dump
 // gets one retry on the next tick; invalid settings need a newer update.
-func (c *Controller) invalidateRefreshLocked(state *controllerState, retry bool) {
+func (c *Controller) invalidateRefreshLocked(id string, retry bool) runtimePersistence {
+	state := c.ensureStateLocked(id)
 	if state.standbyExecuting {
-		return
+		return runtimePersistence{}
 	}
 	state.refreshFailed = true
 	state.retryRefresh = retry
@@ -635,6 +634,7 @@ func (c *Controller) invalidateRefreshLocked(state *controllerState, retry bool)
 	state.idleSince = nil
 	state.standbyRequested = false
 	c.cancelTimerLocked(state)
+	return c.stageRuntimePersistenceLocked(id, state, nil, false, "discard unverified idle window")
 }
 
 func (c *Controller) refreshInstanceLocked(inst Instance, conns []Connection, now time.Time) (runtimePersistence, error) {
@@ -657,13 +657,11 @@ func (c *Controller) refreshInstanceLocked(inst Instance, conns []Connection, no
 
 	compiled, err := compilePolicy(inst.AutoStandby)
 	if err != nil {
-		c.invalidateRefreshLocked(state, false)
-		return runtimePersistence{}, err
+		return c.invalidateRefreshLocked(inst.ID, false), err
 	}
 	activeSet, err := matchingConnections(inst, compiled, conns)
 	if err != nil {
-		c.invalidateRefreshLocked(state, false)
-		return runtimePersistence{}, err
+		return c.invalidateRefreshLocked(inst.ID, false), err
 	}
 	if state.refreshFailed {
 		// Start a fresh idle window even if a newer update beats the retry.

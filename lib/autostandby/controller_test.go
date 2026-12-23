@@ -344,6 +344,25 @@ func TestFailedLifecycleBatchRetriesTogetherOnReconcile(t *testing.T) {
 	require.Equal(t, &now, c.Describe(created).IdleSince)
 }
 
+func TestInvalidRefreshDiscardsIdleWindowAcrossRestart(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Now().UTC()
+	inst := idleTestInstance("busy", "192.0.2.1", now.Add(-time.Hour))
+	store := newFakeInstanceStore([]Instance{inst})
+	c := NewController(store, &fakeConnectionSource{}, ControllerOptions{})
+	require.NoError(t, c.startupResync(ctx))
+	invalid := inst
+	invalid.IP = "invalid"
+	require.Error(t, c.handleInstanceEvents(ctx, InstanceEvent{Action: InstanceEventUpdate, InstanceID: inst.ID, Instance: &invalid}))
+	c.stopAllTimers()
+
+	restarted := NewController(store, &fakeConnectionSource{}, ControllerOptions{Now: func() time.Time { return now }})
+	defer restarted.stopAllTimers()
+	require.NoError(t, restarted.startupResync(ctx))
+	require.Equal(t, &now, restarted.Describe(inst).IdleSince)
+}
+
 func TestFailedLifecycleRetryWaitsForPeriodicSync(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
