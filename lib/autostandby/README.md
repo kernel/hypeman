@@ -39,7 +39,10 @@ capped by `auto_standby.max_concurrent` in the server config (default 16); deman
 above the cap queues. Inbound activity observed while queued cancels the attempt.
 After acquiring a slot, each worker checks conntrack again before suspending the
 VM. A failed read restarts the idle countdown. The controller serializes table
-reads; only lifecycle events already buffered together share a read.
+reads. Buffered lifecycle events share a read, never a standby confirmation.
+If that read fails, affected guests stay awake and retry together on the next
+reconcile tick using current inventory. If the retry also fails, they wait for
+a lifecycle update or full sync. Recovery starts a fresh idle window.
 
 The idle timestamps are also persisted in instance metadata.
 

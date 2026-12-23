@@ -310,16 +310,25 @@ func TestFailedLifecycleBatchRetriesTogetherOnReconcile(t *testing.T) {
 	defer c.stopAllTimers()
 	require.NoError(t, c.startupResync(ctx))
 
+	disabled := idleTestInstance("disabled", "192.0.2.5", now.Add(-time.Hour))
+	deleted := idleTestInstance("deleted", "192.0.2.6", now.Add(-time.Hour))
 	updated.IP = "192.0.2.3"
 	source.setListErr(errors.New("dump failed"))
 	require.Error(t, c.handleInstanceEvents(ctx,
 		InstanceEvent{Action: InstanceEventUpdate, InstanceID: updated.ID, Instance: &updated},
 		InstanceEvent{Action: InstanceEventCreate, InstanceID: created.ID, Instance: &created},
+		InstanceEvent{Action: InstanceEventCreate, InstanceID: disabled.ID, Instance: &disabled},
+		InstanceEvent{Action: InstanceEventCreate, InstanceID: deleted.ID, Instance: &deleted},
 	))
 	require.Equal(t, 2, source.listCalls())
 	require.Nil(t, c.Describe(updated).NextStandbyAt, "do not park using the old IP")
 	require.Equal(t, ReasonObserverError, c.Describe(created).Reason)
 
+	// A newer address and disable were not delivered to the controller.
+	updated.IP = "192.0.2.4"
+	disabled = cloneInstance(disabled)
+	disabled.AutoStandby.Enabled = false
+	store.instances = []Instance{updated, created, disabled}
 	source.setListErr(nil)
 	source.setConnections([]Connection{{
 		OriginalSourceIP:      mustAddr("198.51.100.1"),
@@ -328,8 +337,29 @@ func TestFailedLifecycleBatchRetriesTogetherOnReconcile(t *testing.T) {
 	}})
 	c.reconcileActiveInstances(ctx)
 	require.Equal(t, 3, source.listCalls())
+	require.NotContains(t, c.states, deleted.ID)
+	require.Nil(t, c.states[disabled.ID].timer)
+	require.False(t, c.states[disabled.ID].retryRefresh)
 	require.Equal(t, StatusActive, c.Describe(updated).Status)
 	require.Equal(t, &now, c.Describe(created).IdleSince)
+}
+
+func TestFailedLifecycleRetryWaitsForPeriodicSync(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	inst := idleTestInstance("retry", "192.0.2.1", time.Now())
+	source := &restoreConnectionSource{listErr: errors.New("dump failed")}
+	c := NewController(newFakeInstanceStore([]Instance{inst}), source, ControllerOptions{})
+	defer c.stopAllTimers()
+	require.Error(t, c.handleInstanceEvents(ctx, InstanceEvent{Action: InstanceEventCreate, InstanceID: inst.ID, Instance: &inst}))
+	c.reconcileActiveInstances(ctx)
+	c.reconcileActiveInstances(ctx)
+	require.Equal(t, 2, source.listCalls(), "one batch attempt and one retry")
+	require.Equal(t, ReasonObserverError, c.Describe(inst).Reason)
+
+	source.setListErr(nil)
+	require.NoError(t, c.periodicSnapshotSync(ctx))
+	require.NotNil(t, c.Describe(inst).NextStandbyAt)
 }
 
 func TestLifecycleBatchStopsOnCancellation(t *testing.T) {
@@ -1674,7 +1704,7 @@ func TestShutdownCancelsQueuedStandbyAndDrainsWorkers(t *testing.T) {
 		"queued standby must be abandoned on shutdown, in-flight one must drain")
 }
 
-func TestErroringRefreshDoesNotCancelQueuedStandby(t *testing.T) {
+func TestInvalidRefreshCancelsStandbyForOldAddress(t *testing.T) {
 	t.Parallel()
 
 	idleSince := time.Date(2026, 4, 6, 10, 55, 0, 0, time.UTC)
@@ -1695,8 +1725,7 @@ func TestErroringRefreshDoesNotCancelQueuedStandby(t *testing.T) {
 	require.Equal(t, "inst-holder", <-store.standbyStarted)
 	controller.handleStandbyTimer(context.Background(), "inst-refresh-err")
 
-	// A refresh that errors after the queued dispatch (invalid instance IP
-	// fails connection matching) must leave the queued attempt intact.
+	// A confirmation against the old address cannot prove the guest is idle.
 	broken := idleTestInstance("inst-refresh-err", "not-an-ip", idleSince)
 	require.Error(t, controller.handleInstanceEvents(context.Background(), InstanceEvent{
 		Action:     InstanceEventUpdate,
@@ -1706,12 +1735,13 @@ func TestErroringRefreshDoesNotCancelQueuedStandby(t *testing.T) {
 
 	controller.mu.RLock()
 	require.NotNil(t, controller.states["inst-refresh-err"])
-	assert.True(t, controller.states["inst-refresh-err"].standbyRequested)
+	assert.False(t, controller.states["inst-refresh-err"].standbyRequested)
 	controller.mu.RUnlock()
 
 	close(store.standbyRelease)
 	controller.standbyWG.Wait()
-	assert.ElementsMatch(t, []string{"inst-holder", "inst-refresh-err"}, store.standbyCalls())
+	assert.Equal(t, []string{"inst-holder"}, store.standbyCalls())
+	assert.Equal(t, ReasonObserverError, controller.Describe(broken).Reason)
 }
 
 func TestRefreshPersistFailureStillArmsIdleTimer(t *testing.T) {
