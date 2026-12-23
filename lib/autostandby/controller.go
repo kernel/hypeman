@@ -114,6 +114,7 @@ type controllerState struct {
 
 	instance         Instance
 	compiledPolicy   *compiledPolicy
+	retryRefresh     bool
 	activeInbound    map[ConnectionKey]struct{}
 	idleTimeout      time.Duration
 	idleSince        *time.Time
@@ -392,6 +393,7 @@ func (c *Controller) Describe(inst Instance) StatusSnapshot {
 	state := c.states[inst.ID]
 	observerConnected := c.observerConnected
 	lastObserverErr := c.lastObserverErr
+	retrying := state != nil && state.retryRefresh
 	if state != nil {
 		hasState = true
 		activeInboundCount = len(state.activeInbound)
@@ -425,7 +427,7 @@ func (c *Controller) Describe(inst Instance) StatusSnapshot {
 		}
 	}
 
-	if !observerConnected && lastObserverErr != nil {
+	if retrying || (!observerConnected && lastObserverErr != nil) {
 		snapshot.Status = StatusError
 		snapshot.Reason = ReasonObserverError
 		return snapshot
@@ -603,7 +605,9 @@ func (c *Controller) handleInstanceEvents(ctx context.Context, events ...Instanc
 		if eligible(*event.Instance) {
 			conns, err = read()
 		}
-		if err == nil {
+		if err != nil {
+			c.deferRefresh(*event.Instance)
+		} else {
 			err = c.seedInstanceState(ctx, *event.Instance, conns, c.now().UTC())
 		}
 		if err != nil {
@@ -613,6 +617,24 @@ func (c *Controller) handleInstanceEvents(ctx context.Context, events ...Instanc
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// Retry failed lifecycle reads on the next shared reconcile. The old policy
+// or IP may no longer apply, so don't trust its idle window in the meantime.
+func (c *Controller) deferRefresh(inst Instance) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.ensureStateLocked(inst.ID)
+	if state.standbyExecuting {
+		return
+	}
+	state.instance = cloneInstance(inst)
+	state.retryRefresh = true
+	state.compiledPolicy = nil
+	state.activeInbound = nil
+	state.idleSince = nil
+	state.standbyRequested = false
+	c.cancelTimerLocked(state)
 }
 
 func (c *Controller) refreshInstanceLocked(inst Instance, conns []Connection, now time.Time) (runtimePersistence, error) {
@@ -640,6 +662,11 @@ func (c *Controller) refreshInstanceLocked(inst Instance, conns []Connection, no
 	activeSet, err := matchingConnections(inst, compiled, conns)
 	if err != nil {
 		return runtimePersistence{}, err
+	}
+	if state.retryRefresh {
+		// Start a fresh idle window even if a newer update beats the retry.
+		inst.Runtime = nil
+		state.retryRefresh = false
 	}
 	state.instance = cloneInstance(inst)
 	state.compiledPolicy = compiled
@@ -1019,18 +1046,22 @@ func (c *Controller) reconcileActiveInstances(ctx context.Context) {
 		persistences = append(persistences, c.reconcileInstance(id, conns, now))
 	}
 	for _, persistence := range persistences {
-		_ = c.persistRuntime(ctx, persistence)
+		if err := c.persistRuntime(ctx, persistence); err != nil {
+			c.recordControllerError("persist_runtime")
+			c.log.Warn("auto-standby failed to persist runtime", "instance_id", persistence.id, "error", err)
+		}
 	}
 }
 
-// needsReconcile reports whether lost conntrack events could leave the
-// instance in the wrong state: it is believed busy or waiting for a
-// standby worker. An executing standby owns the state until it finishes.
+// An executing standby owns the state until it finishes.
 func needsReconcile(state *controllerState) bool {
-	if state == nil || state.compiledPolicy == nil || state.standbyExecuting {
+	if state == nil || state.standbyExecuting {
 		return false
 	}
-	return len(state.activeInbound) > 0 || state.standbyRequested
+	if state.retryRefresh {
+		return true
+	}
+	return state.compiledPolicy != nil && (len(state.activeInbound) > 0 || state.standbyRequested)
 }
 
 func (c *Controller) reconcileInstance(id string, conns []Connection, now time.Time) runtimePersistence {
@@ -1040,6 +1071,14 @@ func (c *Controller) reconcileInstance(id string, conns []Connection, now time.T
 	state := c.states[id]
 	if !needsReconcile(state) {
 		return runtimePersistence{}
+	}
+	if state.retryRefresh {
+		persistence, err := c.refreshInstanceLocked(state.instance, conns, now)
+		if err != nil {
+			c.recordControllerError("reconcile")
+			c.log.Warn("auto-standby refresh retry failed", "instance_id", id, "error", err)
+		}
+		return persistence
 	}
 
 	activeSet, err := matchingConnections(state.instance, state.compiledPolicy, conns)
@@ -1131,6 +1170,7 @@ func (c *Controller) removeStateLocked(id string) {
 }
 
 func (c *Controller) clearStateLocked(state *controllerState) {
+	state.retryRefresh = false
 	state.compiledPolicy = nil
 	state.activeInbound = nil
 	state.idleTimeout = 0

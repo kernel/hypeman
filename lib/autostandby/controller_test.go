@@ -298,6 +298,40 @@ func TestLifecycleBatchContinuesCleanupAfterReadError(t *testing.T) {
 	require.Empty(t, controller.states)
 }
 
+func TestFailedLifecycleBatchRetriesTogetherOnReconcile(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Now().UTC()
+	updated := idleTestInstance("updated", "192.0.2.1", now.Add(-time.Hour))
+	created := idleTestInstance("created", "192.0.2.2", now.Add(-time.Hour))
+	store := newFakeInstanceStore([]Instance{updated})
+	source := &restoreConnectionSource{}
+	c := NewController(store, source, ControllerOptions{Now: func() time.Time { return now }})
+	defer c.stopAllTimers()
+	require.NoError(t, c.startupResync(ctx))
+
+	updated.IP = "192.0.2.3"
+	source.setListErr(errors.New("dump failed"))
+	require.Error(t, c.handleInstanceEvents(ctx,
+		InstanceEvent{Action: InstanceEventUpdate, InstanceID: updated.ID, Instance: &updated},
+		InstanceEvent{Action: InstanceEventCreate, InstanceID: created.ID, Instance: &created},
+	))
+	require.Equal(t, 2, source.listCalls())
+	require.Nil(t, c.Describe(updated).NextStandbyAt, "do not park using the old IP")
+	require.Equal(t, ReasonObserverError, c.Describe(created).Reason)
+
+	source.setListErr(nil)
+	source.setConnections([]Connection{{
+		OriginalSourceIP:      mustAddr("198.51.100.1"),
+		OriginalDestinationIP: mustAddr(updated.IP),
+		TCPState:              TCPStateSynSent,
+	}})
+	c.reconcileActiveInstances(ctx)
+	require.Equal(t, 3, source.listCalls())
+	require.Equal(t, StatusActive, c.Describe(updated).Status)
+	require.Equal(t, &now, c.Describe(created).IdleSince)
+}
+
 func TestLifecycleBatchStopsOnCancellation(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
