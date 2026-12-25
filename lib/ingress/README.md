@@ -101,6 +101,8 @@ To rotate a value, delete and recreate the ingress with the replacement value. C
 5. If valid, persists ingress to `/var/lib/hypeman/ingresses/{id}.json`
 6. Applies config via Caddy's admin API (live reload, no restart needed)
 
+WebSockets and other upgraded streams stay open across a reload for up to 24 hours (`stream_close_delay`). This includes streams through an ingress that was deleted, or recreated with a new `request_header_auth` value. New connections always use the current config.
+
 ### TLS / HTTPS
 
 When `tls: true` is set on a rule:
