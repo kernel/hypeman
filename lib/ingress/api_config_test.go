@@ -64,6 +64,7 @@ func TestGenerateConfig_APIListenPorts(t *testing.T) {
 				} else {
 					assert.Equal(t, "reverse_proxy", handler["handler"])
 					assert.Equal(t, []map[string]interface{}{{"dial": "127.0.0.1:8080"}}, handler["upstreams"])
+					assert.Equal(t, streamCloseDelay, handler["stream_close_delay"])
 					if tt.tls {
 						assert.Equal(t, true, https["disable_redirects"])
 						assert.NotContains(t, https, "disable")

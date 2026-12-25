@@ -101,6 +101,12 @@ To rotate a value, delete and recreate the ingress with the replacement value. C
 5. If valid, persists ingress to `/var/lib/hypeman/ingresses/{id}.json`
 6. Applies config via Caddy's admin API (live reload, no restart needed)
 
+WebSockets and other upgraded streams stay open across a reload for up to 24 hours (`stream_close_delay`). This includes streams through an ingress that was deleted, or recreated with a new `request_header_auth` value. New connections always use the current config.
+
+To close those streams sooner, for example after rotating a leaked `request_header_auth` value, stop Caddy with `POST /stop` on its admin API and restart hypeman, which starts Caddy again. This closes every stream on the host, without a WebSocket close frame.
+
+If a VM dies without closing its connections, streams to it stay open until TCP gives up: about 5 minutes when idle, or 15 minutes if the client keeps sending.
+
 ### TLS / HTTPS
 
 When `tls: true` is set on a rule:
