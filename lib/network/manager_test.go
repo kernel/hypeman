@@ -347,3 +347,22 @@ func TestFormatTcRate(t *testing.T) {
 		})
 	}
 }
+
+func TestPendingIdentitySurvivesPreviousAddressOnDisk(t *testing.T) {
+	p := paths.New(t.TempDir())
+	cfg := &config.Config{Network: config.NetworkConfig{SubnetCIDR: "10.64.0.0/16"}}
+	m := NewManager(p, cfg, nil).(*manager)
+	const id = "restarting"
+	require.NoError(t, os.MkdirAll(p.InstanceDir(id), 0755))
+	require.NoError(t, os.WriteFile(p.InstanceMetadata(id), []byte(`{"Name":"guest","NetworkEnabled":true,"IP":"10.64.0.2","MAC":"02:00:00:00:00:01"}`), 0644))
+	m.rememberPendingAllocationLocked(Allocation{InstanceID: id, InstanceName: "guest", IP: "10.64.0.3", MAC: "02:00:00:00:00:02"})
+	allocs, err := m.listAllocationsWithPendingLocked(t.Context())
+	require.NoError(t, err)
+	require.Len(t, allocs, 2)
+	require.Equal(t, "10.64.0.3", allocs[1].IP)
+	require.NoError(t, os.WriteFile(p.InstanceMetadata(id), []byte(`{"Name":"guest","NetworkEnabled":true,"IP":"10.64.0.3","MAC":"02:00:00:00:00:02"}`), 0644))
+	allocs, err = m.listAllocationsWithPendingLocked(t.Context())
+	require.NoError(t, err)
+	require.Len(t, allocs, 1)
+	require.Empty(t, m.pendingAllocations)
+}

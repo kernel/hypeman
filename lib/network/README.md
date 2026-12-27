@@ -126,9 +126,14 @@ Hypeman provides a single default network that all instances can optionally conn
 
 ### Name Uniqueness
 
-Instance names must be globally unique:
-- Enforced at allocation time by checking all running/standby instances
-- Simpler than per-network scoping
+Forks and standby imports check guest names again under the same lock when
+publishing their metadata. This includes stopped guests without an address.
+
+The instance manager indexes names and assigned IP/MAC pairs from guest metadata
+at startup, then updates the index on metadata writes, imports and deletes. If
+it cannot load the full inventory, admission falls back to disk scans. Network
+reservations not yet in metadata are checked under the allocation mutex. The
+public allocation list still derives live state and traffic classes from disk.
 
 ### DNS Configuration
 
@@ -314,7 +319,7 @@ identity reservation.
 - **TAP creation**: Runs outside the allocation mutex so concurrent forks can create TAPs in parallel
 - **RecreateAllocation**: Safe without allocation lock - protected by instance-level locking, doesn't allocate IPs
 - **ReleaseAllocation**: Safe without allocation lock - deletes TAP device and serializes with tc updates
-- **Read operations** (GetAllocation, ListAllocations, NameExists): No lock needed - eventual consistency is acceptable
+- **ListAllocations**: Reads committed guest metadata without the allocation mutex
 
 ### Why This Works
 - Pending reservations are visible to reads until metadata is persisted

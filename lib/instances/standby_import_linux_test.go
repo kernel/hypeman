@@ -207,6 +207,10 @@ func TestStandbyImportAtomicPublish(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, allocations, 1)
 	require.Equal(t, inst.IP, allocations[0].IP)
+	require.ErrorIs(t, m.ensureImportNameAvailable(ctx, inst.Name), ErrAlreadyExists)
+	indexed := m.identities.NetworkIdentities()
+	require.Len(t, indexed, 1)
+	require.Equal(t, inst.IP, indexed[0].IP)
 
 	again, started, err := m.StartStandbyImport(ctx, req)
 	require.NoError(t, err)
