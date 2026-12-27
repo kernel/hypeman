@@ -364,6 +364,16 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 		}
 		prepareMacOSSnapshotRestoreMetadata(&restored, &sourceMeta.StoredMetadata, rec.Snapshot.Kind, targetState)
 	}
+	if restored.usesLinuxNetwork() && restored.IP != "" && restored.MAC != "" {
+		release, err := m.reserveSnapshotIdentity(ctx, &restored)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { retErr = m.finishSnapshotIdentity(id, release, retErr) }()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// The restored record carries the address the snapshot was taken with. If another
 	// instance has since taken it, a cold boot gets a new address; saved memory
 	// cannot change address, so its restore is refused. The current address is held

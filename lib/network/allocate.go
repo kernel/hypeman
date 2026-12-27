@@ -816,3 +816,31 @@ func (m *manager) ReserveIdentity(ctx context.Context, req AllocateRequest) (*Ne
 	}
 	return identity, func() { m.forgetPendingAllocation(req.InstanceID) }, nil
 }
+
+// ReserveSnapshotIdentity protects the exact pair a checkpoint will publish.
+// The allocator mutex is not held during the copy or guest startup.
+func (m *manager) ReserveSnapshotIdentity(ctx context.Context, target Allocation) (func(), error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	allocations, err := m.listAllocationsWithPendingLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, busy := m.pendingAllocations[target.InstanceID]; busy {
+		return nil, ErrIdentityInUse
+	}
+	for _, a := range allocations {
+		if a.InstanceID != target.InstanceID && (a.IP == target.IP || strings.EqualFold(a.MAC, target.MAC)) {
+			return nil, ErrIdentityInUse
+		}
+	}
+	m.pendingAllocations[target.InstanceID] = pendingAllocation{allocation: target, restoring: true}
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		// A cold boot may already have reserved a different address for this ID.
+		if m.pendingAllocations[target.InstanceID].restoring {
+			delete(m.pendingAllocations, target.InstanceID)
+		}
+	}, nil
+}
