@@ -16,6 +16,9 @@ var (
 	ErrGuestMemoryDisabled      = errors.New("guest memory reclaim is disabled")
 )
 
+// idlePassInterval is how often an idle host still gets a reconcile pass.
+const idlePassInterval = 30 * time.Second
+
 // ActiveBallooningConfig controls host-driven balloon reclaim behavior.
 type ActiveBallooningConfig struct {
 	Enabled bool
@@ -182,6 +185,13 @@ type syncState struct {
 	manualHold    *manualHold
 	lastApplied   map[string]time.Time
 	newClient     func(hypervisor.Type, string) (hypervisor.Hypervisor, error)
+
+	// Outcome of the last pass. settled means the host was healthy and no guest's
+	// memory target needed changing.
+	settled        bool
+	lastPass       time.Time
+	eligibleVMs    int
+	appliedReclaim int64
 }
 
 type manualHold struct {

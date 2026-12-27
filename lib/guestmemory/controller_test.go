@@ -14,12 +14,14 @@ import (
 )
 
 type stubSource struct {
-	vms []BalloonVM
-	err error
+	vms   []BalloonVM
+	err   error
+	lists int
 }
 
 func (s *stubSource) ListBalloonVMs(ctx context.Context) ([]BalloonVM, error) {
 	_ = ctx
+	s.lists++
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -296,4 +298,52 @@ func TestTriggerReclaimSkipsMacOSGuestsAsUnsupported(t *testing.T) {
 	assert.Equal(t, "unsupported", resp.Actions[0].Status)
 	assert.Zero(t, resp.PlannedReclaimBytes)
 	assert.Equal(t, int64(4096*mib), hv.target, "a macOS guest's balloon target must not be read or changed")
+}
+
+func TestPollSkipsVMsWhileHostIsIdle(t *testing.T) {
+	const mib = int64(1024 * 1024)
+	src := &stubSource{vms: []BalloonVM{{ID: "a", HypervisorType: hypervisor.TypeCloudHypervisor, AssignedMemoryBytes: 1024 * mib}}}
+	hv := &stubHypervisor{target: 1024 * mib, capabilities: hypervisor.Capabilities{SupportsBalloonControl: true}}
+	healthy := HostPressureSample{TotalBytes: 4096 * mib, AvailableBytes: 2048 * mib, AvailablePercent: 50}
+	pressured := HostPressureSample{TotalBytes: 4096 * mib, AvailableBytes: 200 * mib, AvailablePercent: 5}
+	sampler := &stubSampler{sample: healthy}
+	c := NewControllerWithSampler(Policy{Enabled: true, ReclaimEnabled: true}, ActiveBallooningConfig{Enabled: true, PerVMCooldown: time.Nanosecond}, src, sampler, slog.New(slog.DiscardHandler)).(*controller)
+	c.reconcileMu.newClient = func(hypervisor.Type, string) (hypervisor.Hypervisor, error) { return hv, nil }
+	// poll returns whether the pass went through the VMs.
+	poll := func() bool {
+		before := src.lists
+		c.poll(t.Context())
+		return src.lists > before
+	}
+
+	require.True(t, poll(), "the first pass has to look for guests left short of memory")
+	require.False(t, poll())
+	require.False(t, poll())
+
+	sampler.sample = pressured
+	require.True(t, poll(), "pressure is acted on at once")
+	require.Less(t, hv.target, 1024*mib)
+	sampler.sample = healthy
+	for hv.target < 1024*mib {
+		require.True(t, poll(), "no pass is skipped until the guest has its memory back")
+	}
+	require.True(t, poll())
+	require.False(t, poll())
+
+	// A guest restored with an inflated balloon is found by the next periodic pass.
+	hv.target = 512 * mib
+	require.False(t, poll())
+	c.reconcileMu.lastPass = time.Now().Add(-idlePassInterval)
+	require.True(t, poll())
+	require.Greater(t, hv.target, 512*mib)
+	require.True(t, poll())
+}
+
+func TestPollKeepsCheckingAfterVMError(t *testing.T) {
+	src := &stubSource{vms: []BalloonVM{{ID: "a", AssignedMemoryBytes: 1 << 30}}}
+	c := NewControllerWithSampler(Policy{Enabled: true, ReclaimEnabled: true}, ActiveBallooningConfig{Enabled: true}, src, &stubSampler{sample: HostPressureSample{TotalBytes: 4 << 30, AvailableBytes: 2 << 30, AvailablePercent: 50}}, slog.New(slog.DiscardHandler)).(*controller)
+	c.reconcileMu.newClient = func(hypervisor.Type, string) (hypervisor.Hypervisor, error) { return nil, errors.New("no socket") }
+	c.poll(t.Context())
+	c.poll(t.Context())
+	require.Equal(t, 2, src.lists)
 }
