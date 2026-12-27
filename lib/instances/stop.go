@@ -267,10 +267,10 @@ func (m *manager) stopInstance(
 		}
 	}
 
-	// 8. Drop connections, sockets and snapshots that belong to this VM incarnation.
+	// 8-9. Drop connections, sockets and snapshots that belong to this VM incarnation.
 	m.clearRuntimeState(ctx, stored)
 
-	// 9. Update metadata (clear PID, set StoppedAt)
+	// 10. Update metadata (clear PID, set StoppedAt)
 	now := time.Now().UTC()
 	stored.StoppedAt = &now
 	if stored.MacOS != nil {
@@ -289,7 +289,7 @@ func (m *manager) stopInstance(
 		return nil, fmt.Errorf("save metadata: %w", err)
 	}
 
-	// 10. Persist exit info from serial console (under lock, safe from races)
+	// 11. Persist exit info from serial console (under lock, safe from races)
 	m.persistExitInfo(ctx, id)
 
 	// Record metrics

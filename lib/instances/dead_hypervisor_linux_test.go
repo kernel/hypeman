@@ -69,6 +69,29 @@ func TestDeadHypervisorIsStopped(t *testing.T) {
 	}
 }
 
+// The retained snapshot base is guest memory from the boot that died. It is only
+// removed when the guest is started again, so copies must not take it along.
+func TestDeadHypervisorMemoryIsNotCopied(t *testing.T) {
+	m, _ := setupTestManager(t)
+	ctx := context.Background()
+	const id = "dead"
+	createStoppedSnapshotSourceFixture(t, m, id, id, hypervisor.TypeFirecracker)
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	staleSocket(t, meta.SocketPath)
+	base := m.paths.InstanceSnapshotBase(id)
+	require.NoError(t, os.MkdirAll(base, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(base, "memory"), []byte("memory"), 0644))
+
+	fork, err := m.ForkInstance(ctx, id, ForkInstanceRequest{Name: "fork", TargetState: StateStopped})
+	require.NoError(t, err)
+	require.NoDirExists(t, m.paths.InstanceSnapshotBase(fork.Id))
+
+	snapshot, err := m.CreateSnapshot(ctx, id, CreateSnapshotRequest{Kind: SnapshotKindStopped})
+	require.NoError(t, err)
+	require.NoDirExists(t, filepath.Join(m.paths.SnapshotGuestDir(snapshot.Id), "snapshots", "snapshot-base"))
+}
+
 func TestFirecrackerRestartsAfterHypervisorDies(t *testing.T) {
 	t.Parallel()
 	requireFirecrackerIntegrationPrereqs(t)
