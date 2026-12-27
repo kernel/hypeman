@@ -181,6 +181,7 @@ func (m *manager) deleteInstanceData(id string) error {
 		return fmt.Errorf("remove instance directory: %w", err)
 	}
 
+	m.identities.remove(id)
 	m.deleteAdmissionAllocation(id)
 
 	return nil

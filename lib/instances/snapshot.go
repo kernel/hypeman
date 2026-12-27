@@ -461,7 +461,7 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 		return nil, fmt.Errorf("%w: snapshot requires readonly volume attachments: %v", ErrNotSupported, err)
 	}
 
-	if err := m.ensureInstanceNameAvailableForSnapshotFork(ctx, req.Name, rec.StoredMetadata.usesLinuxNetwork()); err != nil {
+	if err := m.checkForkName(ctx, req.Name, "snapshot_create", rec.StoredMetadata.usesLinuxNetwork()); err != nil {
 		return nil, err
 	}
 
@@ -570,8 +570,8 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 		if err := m.saveMacOSSnapshotFork(ctx, newMeta); err != nil {
 			return nil, err
 		}
-	} else if err := m.saveMetadata(newMeta); err != nil {
-		return nil, fmt.Errorf("save fork metadata: %w", err)
+	} else if err := m.saveForkMetadata(ctx, newMeta); err != nil {
+		return nil, err
 	}
 
 	cu.Release()
@@ -691,26 +691,6 @@ func (m *manager) ensureSnapshotNameAvailable(sourceInstanceID, snapshotName str
 			return fmt.Errorf("%w: %v", ErrAlreadyExists, err)
 		}
 		return err
-	}
-	return nil
-}
-
-func (m *manager) ensureInstanceNameAvailableForSnapshotFork(ctx context.Context, name string, networkEnabled bool) error {
-	existsByMetadata, err := m.instanceNameExists(ctx, name, "snapshot_create")
-	if err != nil {
-		return fmt.Errorf("check instance name availability: %w", err)
-	}
-	if existsByMetadata {
-		return fmt.Errorf("%w: instance name '%s' already exists", ErrAlreadyExists, name)
-	}
-	if networkEnabled {
-		exists, err := m.networkManager.NameExists(ctx, name, "")
-		if err != nil {
-			return fmt.Errorf("check instance name availability: %w", err)
-		}
-		if exists {
-			return fmt.Errorf("%w: instance name '%s' already exists in network", ErrAlreadyExists, name)
-		}
 	}
 	return nil
 }

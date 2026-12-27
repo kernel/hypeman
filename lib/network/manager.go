@@ -61,6 +61,18 @@ type Manager interface {
 	GetDownloadBurstMultiplier() int
 }
 
+// IdentitySource supplies persisted identities for admission. NetworkIdentities
+// returns a fresh slice with only instance IDs, names, IPs and MACs.
+type IdentitySource interface {
+	NetworkNameExists(name, excludeID string) bool
+	NetworkIdentities() []Allocation
+}
+
+// IdentitySourceSetter is optional for managers that derive allocations from disk.
+type IdentitySourceSetter interface {
+	SetIdentitySource(IdentitySource)
+}
+
 // manager implements the Manager interface
 type manager struct {
 	paths              *paths.Paths
@@ -69,6 +81,7 @@ type manager struct {
 	networkMu          sync.RWMutex
 	defaultNetwork     *Network
 	pendingAllocations map[string]pendingAllocation
+	identities         IdentitySource
 	tcMu               sync.Mutex // Serializes shared bridge tc mutations.
 	neighMu            sync.Mutex // Serializes pinning and unpinning guest neighbor entries.
 	metrics            *Metrics
@@ -100,6 +113,12 @@ func NewManager(p *paths.Paths, cfg *config.Config, meter metric.Meter) Manager 
 	}
 
 	return m
+}
+
+func (m *manager) SetIdentitySource(source IdentitySource) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.identities = source
 }
 
 // Initialize initializes the network manager and creates default network.

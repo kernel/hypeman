@@ -973,6 +973,11 @@ func (m *manager) instanceNameExists(ctx context.Context, name, caller string) (
 	)
 	defer span.End()
 
+	if m.identities != nil {
+		exists := m.identities.hasName(name)
+		span.SetAttributes(attribute.Bool("exists", exists))
+		return exists, nil
+	}
 	_, err := m.findInstanceMetadataByExactName(ctx, name)
 	if err == nil {
 		span.SetAttributes(attribute.Bool("exists", true))

@@ -149,6 +149,15 @@ func (m *manager) NameExists(ctx context.Context, name string, excludeInstanceID
 		checkSpanEnd(checkErr)
 	}()
 
+	if m.identities != nil {
+		for id, pending := range m.pendingAllocations {
+			if id != excludeInstanceID && pending.allocation.InstanceName == name {
+				return true, nil
+			}
+		}
+		return m.identities.NetworkNameExists(name, excludeInstanceID), nil
+	}
+
 	listCtx, listSpanEnd := startNetworkStep(checkCtx, "network.list_allocations",
 		attribute.String("operation", "list_allocations"),
 		attribute.String("caller", "name_exists"),
@@ -164,25 +173,25 @@ func (m *manager) NameExists(ctx context.Context, name string, excludeInstanceID
 }
 
 func (m *manager) listAllocationsWithPendingLocked(ctx context.Context) ([]Allocation, error) {
-	allocations, err := m.ListAllocations(ctx)
-	if err != nil {
-		return nil, err
+	var allocations []Allocation
+	if m.identities != nil {
+		allocations = m.identities.NetworkIdentities()
+	} else {
+		var err error
+		allocations, err = m.ListAllocations(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
-
-	seen := make(map[string]struct{}, len(allocations))
+	// A cold start can reserve a new address while the same ID still has
+	// its previous address on disk. Keep both occupied until publication.
 	for _, alloc := range allocations {
-		seen[alloc.InstanceID] = struct{}{}
-		delete(m.pendingAllocations, alloc.InstanceID)
+		if pending, ok := m.pendingAllocations[alloc.InstanceID]; ok && pending.allocation.IP == alloc.IP && pending.allocation.MAC == alloc.MAC {
+			delete(m.pendingAllocations, alloc.InstanceID)
+		}
 	}
-	for id, pending := range m.pendingAllocations {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		alloc := pending.allocation
-		if alloc.ClassID == "" {
-			alloc.ClassID = m.loadClassID(id)
-		}
-		allocations = append(allocations, alloc)
+	for _, pending := range m.pendingAllocations {
+		allocations = append(allocations, pending.allocation)
 	}
 	return allocations, nil
 }

@@ -179,6 +179,7 @@ type manager struct {
 	activeExports             map[string]context.CancelFunc
 	instanceMutations         map[string]int
 	forkMetadataMu            sync.Mutex
+	identities                *identityIndex
 	macOSBootMu               sync.Mutex // Serialize admission for preserved Mac identities.
 	macOSGuestSubnet          netip.Prefix
 	macOSAddressMu            sync.Mutex
@@ -327,13 +328,15 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 	m.lifecycleEvents.onDrop = func(ctx context.Context, consumer LifecycleEventConsumer) {
 		m.recordLifecycleEventDropped(ctx, consumer, lifecycleEventDropReasonBufferFull)
 	}
-	if err := m.recoverPendingStandbyCompressionJobs(context.Background()); err != nil {
-		logger.FromContext(context.Background()).WarnContext(context.Background(), "failed to recover pending standby compression jobs", "error", err)
-	}
 	// An interrupted macOS restore can leave the previous disk parked in staging. Failure
 	// is logged here; each restore retries recovery for its own instance before swapping.
 	if err := m.recoverMacOSRestoreStaging(""); err != nil {
 		logger.FromContext(context.Background()).ErrorContext(context.Background(), "macOS restore staging recovery failed", "error", err)
+	} else if err := m.initIdentityIndex(); err != nil {
+		logger.FromContext(context.Background()).WarnContext(context.Background(), "falling back to metadata scans for identity checks", "error", err)
+	}
+	if err := m.recoverPendingStandbyCompressionJobs(context.Background()); err != nil {
+		logger.FromContext(context.Background()).WarnContext(context.Background(), "failed to recover pending standby compression jobs", "error", err)
 	}
 
 	return m
