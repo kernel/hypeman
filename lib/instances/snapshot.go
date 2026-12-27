@@ -393,13 +393,13 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 		if err := m.replaceMacOSInstanceWithSnapshotPayload(snapshotID, restoredMeta); err != nil {
 			return nil, err
 		}
+		m.syncAdmissionAllocation(restoredMeta)
 	} else {
 		keepMemory := rec.Snapshot.Kind == SnapshotKindStandby && targetState != StateStopped
 		if err := m.replaceInstanceWithSnapshotPayload(ctx, snapshotID, restoredMeta, keepMemory); err != nil {
 			return nil, err
 		}
 	}
-	m.syncAdmissionAllocation(restoredMeta)
 
 	switch rec.Snapshot.Kind {
 	case SnapshotKindStandby:

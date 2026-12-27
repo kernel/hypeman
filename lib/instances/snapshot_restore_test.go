@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
@@ -54,4 +55,56 @@ func TestRestoreSnapshotRejectsMissingOverlay(t *testing.T) {
 	_, err = m.RestoreSnapshot(t.Context(), id, snap.Id, RestoreSnapshotRequest{})
 	require.Error(t, err)
 	require.FileExists(t, m.paths.InstanceOverlay(id))
+}
+
+func TestRestoreSnapshotRejectsIncompleteCheckpointBeforeSwap(t *testing.T) {
+	m, _ := setupTestManager(t)
+	const id = "standby-source"
+	// Exercise the file checks even on hosts that cannot launch Firecracker.
+	m.vmStarters[hypervisor.TypeFirecracker] = concurrentForkPrepareTestStarter{}
+	createStandbySnapshotSourceFixture(t, m, id, id, hypervisor.TypeFirecracker)
+	writeGuestFiles(t, m.paths.InstanceSnapshotLatest(id), map[string]string{"memory": "saved memory"})
+	snap, err := m.CreateSnapshot(t.Context(), id, CreateSnapshotRequest{Kind: SnapshotKindStandby})
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(m.paths.SnapshotGuestDir(snap.Id), "snapshots", "snapshot-latest", "memory")))
+	require.NoError(t, os.WriteFile(m.paths.InstanceOverlay(id), []byte("newer data"), 0644))
+	for _, target := range []State{StateStandby, StateRunning} {
+		_, err = m.RestoreSnapshot(t.Context(), id, snap.Id, RestoreSnapshotRequest{TargetState: target})
+		require.ErrorContains(t, err, "memory")
+		data, err := os.ReadFile(m.paths.InstanceOverlay(id))
+		require.NoError(t, err)
+		require.Equal(t, "newer data", string(data))
+		require.FileExists(t, filepath.Join(m.paths.InstanceSnapshotLatest(id), "memory"))
+	}
+	// A disk-only restore does not consume the missing RAM.
+	stopped, err := m.RestoreSnapshot(t.Context(), id, snap.Id, RestoreSnapshotRequest{TargetState: StateStopped})
+	require.NoError(t, err)
+	require.Equal(t, StateStopped, stopped.State)
+}
+
+func TestStagedCheckpointRequiresBackendFiles(t *testing.T) {
+	for _, tc := range []struct {
+		backend hypervisor.Type
+		files   map[string]string
+	}{
+		{hypervisor.TypeFirecracker, map[string]string{"state": "state", "memory": "memory"}},
+		{hypervisor.TypeCloudHypervisor, map[string]string{"config.json": "{}", "state.json": "{}", "memory-ranges.zst": "compressed"}},
+		{hypervisor.TypeQEMU, map[string]string{"qemu-config.json": "{}", "memory.lz4": "compressed"}},
+		{hypervisor.TypeQEMUMicroVM, map[string]string{"qemu-config.json": "{}", "memory": "memory"}},
+		{hypervisor.TypeVZ, map[string]string{"config.json": "{}", "machine-state.vzm": "memory"}},
+	} {
+		t.Run(string(tc.backend), func(t *testing.T) {
+			dir := t.TempDir()
+			writeGuestFiles(t, dir, tc.files)
+			require.NoError(t, validateStagedCheckpoint(dir, tc.backend))
+			for name, contents := range tc.files {
+				path := filepath.Join(dir, name)
+				require.NoError(t, os.Remove(path))
+				require.Error(t, validateStagedCheckpoint(dir, tc.backend), "missing %s", name)
+				require.NoError(t, os.WriteFile(path, nil, 0600))
+				require.Error(t, validateStagedCheckpoint(dir, tc.backend), "empty %s", name)
+				require.NoError(t, os.WriteFile(path, []byte(contents), 0600))
+			}
+		})
+	}
 }
