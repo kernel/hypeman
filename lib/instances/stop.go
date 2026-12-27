@@ -318,8 +318,10 @@ func (m *manager) stopInstance(
 		return nil, fmt.Errorf("save metadata: %w", err)
 	}
 
-	// 11. Persist exit info from serial console (under lock, safe from races)
-	m.persistExitInfo(ctx, id)
+	finalInst := m.toInstance(ctx, meta)
+	if finalInst.ExitCode != nil {
+		m.persistExitInfo(ctx, &finalInst)
+	}
 
 	// Record metrics
 	if m.metrics != nil {
@@ -327,8 +329,6 @@ func (m *manager) stopInstance(
 		m.recordStateTransition(ctx, string(inst.State), string(StateStopped), stored.HypervisorType)
 	}
 
-	// Return instance with derived state (should be Stopped now)
-	finalInst := m.toInstance(ctx, meta)
 	log.InfoContext(ctx, "instance stopped successfully", "instance_id", id, "state", finalInst.State)
 	return &finalInst, nil
 }

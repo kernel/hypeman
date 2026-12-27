@@ -40,6 +40,7 @@ func TestSnapshotForkStartsFreshPhaseHistory(t *testing.T) {
 			require.Equal(t, tc.phase, fork.Phases.Current)
 			require.Equal(t, fork.CreatedAt, fork.Phases.Since)
 			require.Empty(t, fork.Phases.Cumulative)
+			require.Contains(t, fork.Phases.Snapshot(fork.CreatedAt), phasetracking.PhaseRunning)
 		})
 	}
 }
@@ -64,4 +65,84 @@ func TestRestoreSnapshotKeepsInstancePhaseHistory(t *testing.T) {
 	require.Equal(t, phasetracking.PhaseStopped, restored.Phases.Current)
 	require.Equal(t, (2 * time.Minute).Milliseconds(), restored.Phases.Cumulative[phasetracking.PhaseRunning])
 	require.GreaterOrEqual(t, restored.Phases.Cumulative[phasetracking.PhaseStandby], (2 * time.Minute).Milliseconds())
+}
+
+func TestRestoreSnapshotExcludesTimeAfterObservedExit(t *testing.T) {
+	for _, read := range []string{"get", "list", "stop"} {
+		t.Run(read, func(t *testing.T) {
+			m, _ := setupTestManager(t)
+			ctx := t.Context()
+			const id = "exited"
+			createStoppedSnapshotSourceFixture(t, m, id, id, m.defaultHypervisor)
+			snap, err := m.CreateSnapshot(ctx, id, CreateSnapshotRequest{Kind: SnapshotKindStopped})
+			require.NoError(t, err)
+			meta, err := m.loadMetadata(id)
+			require.NoError(t, err)
+			start := time.Now().UTC()
+			meta.StartedAt = &start
+			meta.StoppedAt = nil
+			meta.Phases.Record(phasetracking.PhaseRunning, start)
+			require.NoError(t, m.saveMetadata(meta))
+			now := start.Add(10 * time.Second)
+			m.now = func() time.Time { return now }
+			var stopped *Instance
+			switch read {
+			case "get":
+				require.NoError(t, os.WriteFile(m.paths.InstanceAppLog(id), []byte("HYPEMAN-EXIT code=0\n"), 0644))
+				stopped, err = m.GetInstance(ctx, id)
+				require.NoError(t, err)
+				require.NotNil(t, stopped.ExitCode)
+			case "list":
+				listed, err := m.ListInstances(ctx, nil)
+				require.NoError(t, err)
+				require.Len(t, listed, 1)
+				stopped = &listed[0]
+			case "stop":
+				stopped, err = m.StopInstance(ctx, id, StopInstanceRequest{})
+				require.NoError(t, err)
+			}
+			require.Equal(t, StateStopped, stopped.State)
+			require.Equal(t, phasetracking.PhaseStopped, stopped.Phases.Current)
+			require.Equal(t, now, stopped.Phases.Since)
+			now = now.Add(5 * time.Minute)
+			restored, err := m.RestoreSnapshot(ctx, id, snap.Id, RestoreSnapshotRequest{TargetState: StateStopped})
+			require.NoError(t, err)
+			require.Equal(t, int64(10000), restored.Phases.Cumulative[phasetracking.PhaseRunning])
+			require.Equal(t, int64(300000), restored.Phases.Cumulative[phasetracking.PhaseStopped])
+		})
+	}
+}
+
+func TestStaleExitObservationDoesNotCloseNewRun(t *testing.T) {
+	const id = "restart"
+	m, _ := newMetadataScanTestManager(t, id)
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	start := time.Now().UTC()
+	meta.Phases.Record(phasetracking.PhaseRunning, start)
+	require.NoError(t, m.saveMetadata(meta))
+	observed, err := m.getInstance(t.Context(), id)
+	require.NoError(t, err)
+	meta.Phases.Record(phasetracking.PhaseRunning, start.Add(time.Minute))
+	require.NoError(t, m.saveMetadata(meta))
+	m.maybePersistExitInfo(t.Context(), observed)
+	latest, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	require.Equal(t, meta.Phases, latest.Phases)
+}
+
+func TestMissingSocketDoesNotCloseLivePhase(t *testing.T) {
+	const id = "live"
+	m, _ := newMetadataScanTestManager(t, id)
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	meta.HypervisorProcessIdentity.Set(os.Getpid())
+	meta.Phases.Record(phasetracking.PhaseRunning, time.Now().UTC())
+	require.NoError(t, m.saveMetadata(meta))
+	_, err = m.GetInstance(t.Context(), id)
+	require.NoError(t, err)
+	latest, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	require.Equal(t, phasetracking.PhaseRunning, latest.Phases.Current)
+	require.NotNil(t, latest.HypervisorPID)
 }

@@ -80,6 +80,11 @@ func (t *Tracker) Record(newPhase Phase, now time.Time) {
 // time so far" — typically in the API response path.
 func (t Tracker) Snapshot(now time.Time) map[Phase]int64 {
 	out := make(map[Phase]int64, len(t.Cumulative)+1)
+	// Consumers distinguish zero uptime (including a fork that has never run)
+	// from missing phase accounting on a legacy instance.
+	if t.Current != "" {
+		out[PhaseRunning] = 0
+	}
 	for k, v := range t.Cumulative {
 		out[k] = v
 	}
