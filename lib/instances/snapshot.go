@@ -565,7 +565,7 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 		}
 	}
 
-	newMeta := &metadata{StoredMetadata: forkMeta}
+	newMeta := &metadata{StoredMetadata: forkMeta, deferSync: true}
 	if forkMeta.MacOS != nil {
 		if err := m.saveMacOSSnapshotFork(ctx, newMeta); err != nil {
 			return nil, err
@@ -575,6 +575,7 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 	}
 
 	cu.Release()
+	m.syncMetadata(ctx, forkID)
 	inst, err := m.applyForkTargetState(ctx, forkID, targetState)
 	if err != nil {
 		if cleanupErr := m.cleanupForkInstanceOnError(ctx, forkID); cleanupErr != nil {

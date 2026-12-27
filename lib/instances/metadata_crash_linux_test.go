@@ -52,11 +52,15 @@ func TestMetadataSurvivesHostCrash(t *testing.T) {
 	save("before")
 	run("sync")
 	save("after")
+	// A fork is flushed after its save, once it has released the shared fork lock.
+	require.NoError(t, m.ensureDirectories("guest-10"))
+	require.NoError(t, m.saveMetadata(&metadata{StoredMetadata: StoredMetadata{Id: "guest-10", Name: "after"}, deferSync: true}))
+	m.syncMetadata(t.Context(), "guest-10")
 	run("xfs_io", "-x", "-c", "shutdown -f", mnt)
 	run("umount", mnt)
 	run("mount", "-o", "loop", image, mnt)
 
-	for i := range 10 {
+	for i := range 11 {
 		data, err := os.ReadFile(m.paths.InstanceMetadata(fmt.Sprintf("guest-%d", i)))
 		require.NoError(t, err)
 		var meta metadata
