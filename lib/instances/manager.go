@@ -174,8 +174,7 @@ type manager struct {
 	volumeManager             volumes.Manager
 	limits                    ResourceLimits
 	resourceValidator         ResourceValidator // Optional validator for aggregate resource limits
-	instanceLocksMu           sync.Mutex
-	instanceLocks             map[string]*instanceLock
+	instanceLocks             keyedLocks        // Writers must also go through the export gate.
 	exportMu                  sync.Mutex
 	activeExports             map[string]context.CancelFunc
 	instanceMutations         map[string]int
@@ -212,7 +211,7 @@ type manager struct {
 	snapshotDefaults          SnapshotPolicy
 	compressionMu             sync.Mutex
 	compressionJobs           map[string]*compressionJob
-	snapshotPrepareLocks      sync.Map // map[string]*sync.Mutex - per-snapshot memory prepare locks
+	snapshotPrepareLocks      keyedLocks
 	compressionTimerFactory   func(time.Duration) compressionTimer
 	nativeCodecMu             sync.Mutex
 	nativeCodecPaths          map[string]string
@@ -405,38 +404,6 @@ func (m *manager) supportsConcurrentForkPrepare(hvType hypervisor.Type) bool {
 	return caps.SupportsConcurrentForkPrepare
 }
 
-type instanceLock struct {
-	mu   sync.RWMutex
-	refs int
-}
-
-// retainInstanceLock counts waiters as well as holders. Release the reference
-// after unlocking, so a lookup of a missing ID leaves no entry behind and
-// concurrent operations on the same ID always share one mutex. Writers must
-// also go through the export gate (lockUnlessExporting or lockPreemptingExports).
-func (m *manager) retainInstanceLock(id string) (*sync.RWMutex, func()) {
-	m.instanceLocksMu.Lock()
-	if m.instanceLocks == nil {
-		m.instanceLocks = make(map[string]*instanceLock)
-	}
-	lock := m.instanceLocks[id]
-	if lock == nil {
-		lock = &instanceLock{}
-		m.instanceLocks[id] = lock
-	}
-	lock.refs++
-	m.instanceLocksMu.Unlock()
-
-	return &lock.mu, func() {
-		m.instanceLocksMu.Lock()
-		lock.refs--
-		if lock.refs == 0 {
-			delete(m.instanceLocks, id)
-		}
-		m.instanceLocksMu.Unlock()
-	}
-}
-
 // maybePersistExitInfo persists exit info to metadata under the instance write lock.
 // Called from read paths when in-memory exit info was parsed but not yet persisted.
 func (m *manager) maybePersistExitInfo(ctx context.Context, id string) {
@@ -554,7 +521,7 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 		return nil, err
 	}
 	defer finish()
-	lock, release := m.retainInstanceLock(id)
+	lock, release := m.instanceLocks.retain(id)
 	defer release()
 	useReadLock := false
 	var sourceState State
@@ -930,7 +897,7 @@ func (m *manager) getInstanceWithMinIDPrefix(ctx context.Context, idOrName strin
 }
 
 func (m *manager) getInstanceWithReadLock(ctx context.Context, id string) (*Instance, error) {
-	lock, release := m.retainInstanceLock(id)
+	lock, release := m.instanceLocks.retain(id)
 	defer release()
 	lock.RLock()
 	defer lock.RUnlock()

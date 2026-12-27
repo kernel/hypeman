@@ -15,15 +15,15 @@ func TestGetInstanceReleasesLookupLocks(t *testing.T) {
 	}
 	_, err := m.GetInstance(t.Context(), "missing")
 	require.ErrorIs(t, err, ErrNotFound)
-	require.Empty(t, m.instanceLocks)
+	require.Empty(t, m.instanceLocks.entries)
 }
 
 func TestInstanceLockLivesThroughLastWaiter(t *testing.T) {
 	m := &manager{}
-	first, releaseFirst := m.retainInstanceLock("id")
+	first, releaseFirst := m.instanceLocks.retain("id")
 	first.Lock()
 	// A waiter has its reference but has not entered the critical section yet.
-	waiter, releaseWaiter := m.retainInstanceLock("id")
+	waiter, releaseWaiter := m.instanceLocks.retain("id")
 	require.False(t, waiter.TryRLock())
 	_, ok := m.tryLockUnlessExporting("id")
 	require.False(t, ok)
@@ -35,5 +35,5 @@ func TestInstanceLockLivesThroughLastWaiter(t *testing.T) {
 	require.False(t, ok, "a new writer must still contend with the waiter")
 	waiter.RUnlock()
 	releaseWaiter()
-	require.Empty(t, m.instanceLocks)
+	require.Empty(t, m.instanceLocks.entries)
 }

@@ -230,7 +230,7 @@ func TestStandbyExportRejectsVolumes(t *testing.T) {
 // writes would be refused as if it were running.
 func TestStandbyExportDeregistersWhenLocked(t *testing.T) {
 	m, id := newExportFixture(t)
-	lock, release := m.retainInstanceLock(id)
+	lock, release := m.instanceLocks.retain(id)
 	defer release()
 	lock.Lock()
 	err := m.ExportStandby(context.Background(), id, func(context.Context, StandbyStream) error {

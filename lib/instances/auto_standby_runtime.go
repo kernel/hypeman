@@ -8,7 +8,7 @@ import (
 
 // GetAutoStandbyRuntime returns the persisted auto-standby runtime metadata for an instance.
 func (m *manager) GetAutoStandbyRuntime(_ context.Context, id string) (*autostandby.Runtime, error) {
-	lock, release := m.retainInstanceLock(id)
+	lock, release := m.instanceLocks.retain(id)
 	defer release()
 	lock.RLock()
 	defer lock.RUnlock()

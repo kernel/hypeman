@@ -74,7 +74,7 @@ func TestSnapshotScheduleUpdatePreservesOperationalHistory(t *testing.T) {
 	expectedLastSnapshotID := "snapshot-123"
 	expectedLastError := "last run failed"
 
-	lock, release := mgr.retainInstanceLock(sourceID)
+	lock, release := mgr.instanceLocks.retain(sourceID)
 	defer release()
 	lock.Lock()
 	schedule, err := mgr.getSnapshotScheduleUnlocked(sourceID)
@@ -648,7 +648,7 @@ func TestRunSnapshotSchedulesStopsOnCanceledContext(t *testing.T) {
 
 func markSnapshotScheduleDue(t *testing.T, mgr *manager, instanceID string) {
 	t.Helper()
-	lock, release := mgr.retainInstanceLock(instanceID)
+	lock, release := mgr.instanceLocks.retain(instanceID)
 	defer release()
 	lock.Lock()
 	defer lock.Unlock()

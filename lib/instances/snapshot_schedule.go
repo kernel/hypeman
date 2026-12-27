@@ -98,7 +98,7 @@ func (m *manager) SetSnapshotSchedule(ctx context.Context, instanceID string, re
 }
 
 func (m *manager) GetSnapshotSchedule(ctx context.Context, instanceID string) (*SnapshotSchedule, error) {
-	lock, release := m.retainInstanceLock(instanceID)
+	lock, release := m.instanceLocks.retain(instanceID)
 	defer release()
 	lock.RLock()
 	defer lock.RUnlock()
@@ -146,7 +146,7 @@ func (m *manager) RunSnapshotSchedules(ctx context.Context) error {
 		}
 
 		readNow := m.now().UTC()
-		lock, release := m.retainInstanceLock(instanceID)
+		lock, release := m.instanceLocks.retain(instanceID)
 		if !lock.TryRLock() {
 			release()
 			continue
