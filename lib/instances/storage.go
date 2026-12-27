@@ -178,6 +178,11 @@ func (m *manager) deleteInstanceData(id string) error {
 	instDir := m.paths.InstanceDir(id)
 
 	if err := removeAllWithRetry(instDir, os.RemoveAll, time.Sleep); err != nil {
+		// Without its record the guest cannot be deleted again, so do not keep
+		// its name and address taken.
+		if _, statErr := os.Stat(m.paths.InstanceMetadata(id)); errors.Is(statErr, os.ErrNotExist) {
+			m.identities.remove(id)
+		}
 		return fmt.Errorf("remove instance directory: %w", err)
 	}
 
