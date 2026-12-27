@@ -116,6 +116,13 @@ If the native binary is missing or not executable, Hypeman falls back to the in-
   - `Standby` snapshot -> `Running`, `Standby`, `Stopped`
   - `Stopped` snapshot -> `Stopped`, `Running`
 
+For Linux guests, the host copies the snapshot and writes the restored metadata
+before exchanging the staged and current guest directories atomically. The guest
+filesystem must support directory exchange and have space for both copies during
+restore. A copy or exchange error leaves the current guest in place. If the API
+process exits, the next startup removes the unfinished copy or the retired guest.
+A failure to start the guest after the exchange does not roll back its disks.
+
 ### Fork (new VM)
 - Creates a new instance from snapshot artifacts.
 - Uses the same target-state rules as restore.

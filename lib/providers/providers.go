@@ -134,6 +134,10 @@ func ProvideInstanceManager(p *paths.Paths, cfg *config.Config, imageManager ima
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse network.macos_subnet_cidr %q: %w", cfg.Network.MacOSSubnetCIDR, err)
 	}
+	// An interrupted exchange leaves only an unpublished copy or a retired guest here.
+	if err := os.RemoveAll(p.SnapshotRestoreStagingDir()); err != nil {
+		slog.Warn("failed to remove interrupted snapshot restore staging", "error", err)
+	}
 	if err := instances.RecoverStandbyImports(p); err != nil {
 		slog.Warn("failed to recover interrupted standby imports", "error", err)
 	}
