@@ -117,7 +117,8 @@ func (m *manager) saveMetadata(meta *metadata) error {
 	return nil
 }
 
-// writeMetadataFile replaces path atomically, so readers never see a partial file.
+// writeMetadataFile replaces path atomically, so neither readers nor a host crash
+// ever see a partial file. A crash can still lose the latest write.
 func writeMetadataFile(path string, meta *metadata) error {
 	data, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -138,6 +139,12 @@ func writeMetadataFile(path string, meta *metadata) error {
 	if err := tmp.Chmod(0644); err != nil {
 		tmp.Close()
 		return fmt.Errorf("chmod temporary metadata: %w", err)
+	}
+	// A host crash can keep the rename but lose data that was never flushed,
+	// which leaves an empty file in place of the previous metadata.
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("sync temporary metadata: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temporary metadata: %w", err)
