@@ -72,7 +72,8 @@ func (m *manager) ExportStandby(ctx context.Context, id string, stream func(cont
 		delete(m.activeExports, id)
 		m.exportMu.Unlock()
 	}()
-	lock := m.getInstanceLock(id)
+	lock, release := m.retainInstanceLock(id)
+	defer release()
 	if !lock.TryRLock() {
 		return fmt.Errorf("%w: instance has an operation in progress", ErrInvalidState)
 	}
@@ -273,10 +274,11 @@ func (m *manager) lockAroundExports(id string, preempt bool) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	lock := m.getInstanceLock(id)
+	lock, release := m.retainInstanceLock(id)
 	lock.Lock()
 	return func() {
 		lock.Unlock()
+		release()
 		finish()
 	}, nil
 }
@@ -288,13 +290,15 @@ func (m *manager) tryLockUnlessExporting(id string) (func(), bool) {
 	if err != nil {
 		return nil, false
 	}
-	lock := m.getInstanceLock(id)
+	lock, release := m.retainInstanceLock(id)
 	if !lock.TryLock() {
+		release()
 		finish()
 		return nil, false
 	}
 	return func() {
 		lock.Unlock()
+		release()
 		finish()
 	}, true
 }

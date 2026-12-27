@@ -186,20 +186,11 @@ func (m *manager) createInstance(
 	log.DebugContext(ctx, "generated instance ID", "instance_id", id)
 
 	// Keep the reaper from deleting metadata while creation is still in flight.
-	finish, err := m.admitInstanceMutation(id, false)
+	unlock, err := m.lockUnlessExporting(id)
 	if err != nil {
 		return nil, err
 	}
-	defer finish()
-	instanceLock, ownsInstanceLock := m.loadOrStoreInstanceLock(id)
-	removeInstanceLockOnFailure := ownsInstanceLock
-	instanceLock.Lock()
-	defer func() {
-		if retErr != nil && removeInstanceLockOnFailure {
-			m.instanceLocks.CompareAndDelete(id, instanceLock)
-		}
-		instanceLock.Unlock()
-	}()
+	defer unlock()
 
 	// 4. Generate vsock configuration
 	vsockCID := generateVsockCID(id)
@@ -208,7 +199,6 @@ func (m *manager) createInstance(
 
 	// 5. Check instance doesn't already exist
 	if _, err := m.loadMetadata(id); err == nil {
-		removeInstanceLockOnFailure = false
 		return nil, ErrAlreadyExists
 	}
 

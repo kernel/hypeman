@@ -40,25 +40,12 @@ func (m *manager) importStandby(ctx context.Context, req StandbyImportRequest, t
 	defer cancel()
 	defer func() { err = stalledOr(ctx, err) }()
 
-	finish, err := m.admitInstanceMutation(req.ID, false)
-	if err != nil {
+	unlock, ok := m.tryLockUnlessExporting(req.ID)
+	if !ok {
 		return fmt.Errorf("%w: instance has an operation in progress", ErrAlreadyExists)
 	}
-	defer finish()
-	lock, ownsLock := m.loadOrStoreInstanceLock(req.ID)
-	if !lock.TryLock() {
-		return fmt.Errorf("%w: instance has an operation in progress", ErrAlreadyExists)
-	}
-	// An import that publishes nothing drops the lock entry it created, as create does.
-	exists, published := false, false
-	defer func() {
-		if ownsLock && !exists && !published {
-			m.instanceLocks.CompareAndDelete(req.ID, lock)
-		}
-		lock.Unlock()
-	}()
+	defer unlock()
 	if _, err := os.Lstat(m.paths.InstanceDir(req.ID)); err == nil {
-		exists = true
 		return fmt.Errorf("%w: instance already exists", ErrAlreadyExists)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -153,7 +140,6 @@ func (m *manager) importStandby(ctx context.Context, req StandbyImportRequest, t
 	if err := m.publishStandbyImport(ctx, req.ID, stage, &meta); err != nil {
 		return err
 	}
-	published = true
 	inst := m.toInstanceWithoutHydration(ctx, &meta)
 	m.notifyLifecycleEvent(ctx, LifecycleEventStandby, &inst)
 	return nil

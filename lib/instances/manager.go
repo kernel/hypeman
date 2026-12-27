@@ -174,7 +174,8 @@ type manager struct {
 	volumeManager             volumes.Manager
 	limits                    ResourceLimits
 	resourceValidator         ResourceValidator // Optional validator for aggregate resource limits
-	instanceLocks             sync.Map          // map[string]*sync.RWMutex - per-instance locks
+	instanceLocksMu           sync.Mutex
+	instanceLocks             map[string]*instanceLock
 	exportMu                  sync.Mutex
 	activeExports             map[string]context.CancelFunc
 	instanceMutations         map[string]int
@@ -293,7 +294,6 @@ func NewManagerWithConfig(p *paths.Paths, imageManager images.Manager, systemMan
 		deviceManager:            deviceManager,
 		volumeManager:            volumeManager,
 		limits:                   limits,
-		instanceLocks:            sync.Map{},
 		bootMarkerScans:          sync.Map{},
 		hostTopology:             detectHostTopology(), // Detect and cache host topology
 		vmStarters:               vmStarters,
@@ -405,16 +405,36 @@ func (m *manager) supportsConcurrentForkPrepare(hvType hypervisor.Type) bool {
 	return caps.SupportsConcurrentForkPrepare
 }
 
-// getInstanceLock returns the per-instance mutex. Writers must use the export
-// gate before taking it; see lockUnlessExporting and lockPreemptingExports.
-func (m *manager) getInstanceLock(id string) *sync.RWMutex {
-	lock, _ := m.loadOrStoreInstanceLock(id)
-	return lock
+type instanceLock struct {
+	mu   sync.RWMutex
+	refs int
 }
 
-func (m *manager) loadOrStoreInstanceLock(id string) (*sync.RWMutex, bool) {
-	lock, loaded := m.instanceLocks.LoadOrStore(id, &sync.RWMutex{})
-	return lock.(*sync.RWMutex), !loaded
+// retainInstanceLock counts waiters as well as holders. Release the reference
+// after unlocking, so a lookup of a missing ID leaves no entry behind and
+// concurrent operations on the same ID always share one mutex. Writers must
+// also go through the export gate (lockUnlessExporting or lockPreemptingExports).
+func (m *manager) retainInstanceLock(id string) (*sync.RWMutex, func()) {
+	m.instanceLocksMu.Lock()
+	if m.instanceLocks == nil {
+		m.instanceLocks = make(map[string]*instanceLock)
+	}
+	lock := m.instanceLocks[id]
+	if lock == nil {
+		lock = &instanceLock{}
+		m.instanceLocks[id] = lock
+	}
+	lock.refs++
+	m.instanceLocksMu.Unlock()
+
+	return &lock.mu, func() {
+		m.instanceLocksMu.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(m.instanceLocks, id)
+		}
+		m.instanceLocksMu.Unlock()
+	}
 }
 
 // maybePersistExitInfo persists exit info to metadata under the instance write lock.
@@ -502,7 +522,6 @@ func (m *manager) deleteInstanceLockedWithOptions(ctx context.Context, id string
 	err := deleteInstance(ctx, id)
 	if err == nil {
 		m.notifyLifecycleDelete(ctx, id)
-		m.instanceLocks.Delete(id)
 	}
 	return err
 }
@@ -535,7 +554,8 @@ func (m *manager) ForkInstance(ctx context.Context, id string, req ForkInstanceR
 		return nil, err
 	}
 	defer finish()
-	lock := m.getInstanceLock(id)
+	lock, release := m.retainInstanceLock(id)
+	defer release()
 	useReadLock := false
 	var sourceState State
 	// Some hypervisors can safely prepare stopped/standby forks concurrently
@@ -888,10 +908,7 @@ func (m *manager) GetInstance(ctx context.Context, idOrName string) (*Instance, 
 
 func (m *manager) getInstanceWithMinIDPrefix(ctx context.Context, idOrName string, minPrefixLength int) (*Instance, error) {
 	// 1. Try exact ID match first (most common case)
-	lock := m.getInstanceLock(idOrName)
-	lock.RLock()
-	inst, err := m.getInstance(ctx, idOrName)
-	lock.RUnlock()
+	inst, err := m.getInstanceWithReadLock(ctx, idOrName)
 	if err == nil {
 		m.finalizeResolvedInstance(ctx, inst)
 		return inst, nil
@@ -904,15 +921,20 @@ func (m *manager) getInstanceWithMinIDPrefix(ctx context.Context, idOrName strin
 		return nil, err
 	}
 
-	resolvedLock := m.getInstanceLock(meta.Id)
-	resolvedLock.RLock()
-	inst, err = m.getInstance(ctx, meta.Id)
-	resolvedLock.RUnlock()
+	inst, err = m.getInstanceWithReadLock(ctx, meta.Id)
 	if err != nil {
 		return nil, err
 	}
 	m.finalizeResolvedInstance(ctx, inst)
 	return inst, nil
+}
+
+func (m *manager) getInstanceWithReadLock(ctx context.Context, id string) (*Instance, error) {
+	lock, release := m.retainInstanceLock(id)
+	defer release()
+	lock.RLock()
+	defer lock.RUnlock()
+	return m.getInstance(ctx, id)
 }
 
 // StreamInstanceLogs streams instance logs from the specified source

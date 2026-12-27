@@ -266,7 +266,8 @@ func TestForkInstanceStoppedSourceUsesReadLock(t *testing.T) {
 	sourceID := "fork-stopped-read-lock-source"
 	createStoppedSnapshotSourceFixture(t, manager, sourceID, sourceID, hvType)
 
-	sourceLock := manager.getInstanceLock(sourceID)
+	sourceLock, release := manager.retainInstanceLock(sourceID)
+	defer release()
 	sourceLock.RLock()
 	defer sourceLock.RUnlock()
 
@@ -343,7 +344,8 @@ func TestForkInstanceStandbyRunningTargetSkipsSourceWriteLockWithoutAlias(t *tes
 	meta.StoredMetadata.SkipGuestAgent = true
 	require.NoError(t, manager.saveMetadata(meta))
 
-	sourceLock := manager.getInstanceLock(sourceID)
+	sourceLock, release := manager.retainInstanceLock(sourceID)
+	defer release()
 	sourceLock.RLock()
 	defer sourceLock.RUnlock()
 
@@ -429,7 +431,8 @@ func TestForkInstanceStoppedSourceRequiresWriteLockWithoutConcurrentPrepare(t *t
 	sourceID := "fork-stopped-write-lock-source"
 	createStoppedSnapshotSourceFixture(t, manager, sourceID, sourceID, hypervisor.TypeQEMU)
 
-	sourceLock := manager.getInstanceLock(sourceID)
+	sourceLock, release := manager.retainInstanceLock(sourceID)
+	defer release()
 	sourceLock.RLock()
 
 	type forkResult struct {

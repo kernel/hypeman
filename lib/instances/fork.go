@@ -570,7 +570,6 @@ func (m *manager) cleanupForkInstanceOnError(ctx context.Context, forkID string)
 
 	err := m.deleteInstance(ctx, forkID)
 	if err == nil || errors.Is(err, ErrNotFound) {
-		m.instanceLocks.Delete(forkID)
 		return nil
 	}
 	return err

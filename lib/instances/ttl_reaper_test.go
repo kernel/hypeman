@@ -254,7 +254,8 @@ func TestReapExpiredInstanceSkipsBusyCreateLock(t *testing.T) {
 		DataDir:   p.InstanceDir(id),
 	}}))
 
-	lock := m.getInstanceLock(id)
+	lock, release := m.retainInstanceLock(id)
+	defer release()
 	lock.Lock()
 	deleted, err := m.reapExpiredInstance(context.Background(), id)
 	lock.Unlock()
