@@ -68,9 +68,10 @@ type IdentitySource interface {
 	NetworkIdentities() []Allocation
 }
 
-// IdentitySourceSetter is optional for managers that derive allocations from disk.
-type IdentitySourceSetter interface {
+// IdentityManager supports indexed admission and in-place network restores.
+type IdentityManager interface {
 	SetIdentitySource(IdentitySource)
+	ReserveSnapshotIdentity(ctx context.Context, target Allocation) (release func(), err error)
 }
 
 // manager implements the Manager interface
@@ -93,6 +94,7 @@ type manager struct {
 
 type pendingAllocation struct {
 	allocation Allocation
+	restoring  bool
 }
 
 // NewManager creates a new network manager.

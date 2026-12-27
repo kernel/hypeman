@@ -124,7 +124,7 @@ Hypeman provides a single default network that all instances can optionally conn
   - the host's neighbor entry for each guest address is permanent on the bridge, pointing at the guest's MAC, so ARP from another guest cannot redirect the host's traffic for it. Deleting a TAP removes the permanent entries that still point at its guest's MAC; an address that has since been handed to another guest keeps that guest's entry. The kernel flushes a bridge's neighbor entries, permanent ones included, when the bridge MAC changes, so Hypeman assigns a deterministic locally-administered MAC when creating the bridge (marking it `NET_ADDR_SET` instead of random) and leaves existing bridges' MACs unchanged across restarts
   - an explicit iptables `FORWARD` `DROP` rule for intra-bridge traffic (`-i <bridge> -o <bridge> -j DROP`) blocks guest-to-guest L3 forwarding through the gateway even when `ip_forward=1` and the `FORWARD` chain policy is `ACCEPT`
 
-### Name Uniqueness
+### Name and Address Admission
 
 Forks and standby imports check guest names again under the same lock when
 publishing their metadata. This includes stopped guests without an address.
@@ -134,6 +134,13 @@ at startup, then updates the index on metadata writes, imports and deletes. If
 it cannot load the full inventory, admission falls back to disk scans. Network
 reservations not yet in metadata are checked under the allocation mutex. The
 public allocation list still derives live state and traffic classes from disk.
+
+An in-place Linux restore reserves the snapshot's exact IP and MAC before replacing
+files. A pair that conflicts with another guest or a pending allocation returns
+`409 invalid_state`. Both the current and incoming addresses stay occupied until
+publication. If the index still has the old address during that handoff, the
+allocator rechecks just the restoring guest on disk. An unreadable identity
+after a failed restore keeps the reservation until cleanup or restart.
 
 ### DNS Configuration
 
@@ -322,7 +329,7 @@ identity reservation.
 - **ListAllocations**: Reads committed guest metadata without the allocation mutex
 
 ### Why This Works
-- Pending reservations are visible to reads until metadata is persisted
+- Admission checks include pending reservations. `GetAllocation` does not report a restore reservation as a published guest.
 - TAP creation does not choose identity, so it can run outside the allocation mutex
 - tc work is not required for the VMM attach point and can complete after the fork response
 - Instance manager already provides per-instance locking for state transitions

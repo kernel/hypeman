@@ -16,6 +16,7 @@ import (
 // instanceMetadata is the minimal metadata we need to derive allocations
 // Field names match StoredMetadata in lib/instances/types.go
 type instanceMetadata struct {
+	Id             string
 	Name           string
 	NetworkEnabled bool
 	HypervisorType string
@@ -101,7 +102,8 @@ func (m *manager) GetAllocation(ctx context.Context, instanceID string) (*Alloca
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if pending, ok := m.pendingAllocations[instanceID]; ok {
+	// A snapshot reservation is not a live allocation until its files are published.
+	if pending, ok := m.pendingAllocations[instanceID]; ok && !pending.restoring {
 		alloc := pending.allocation
 		if alloc.ClassID == "" {
 			alloc.ClassID = m.loadClassID(instanceID)
@@ -183,17 +185,36 @@ func (m *manager) listAllocationsWithPendingLocked(ctx context.Context) ([]Alloc
 			return nil, err
 		}
 	}
-	// A cold start can reserve a new address while the same ID still has
-	// its previous address on disk. Keep both occupied until publication.
-	for _, alloc := range allocations {
-		if pending, ok := m.pendingAllocations[alloc.InstanceID]; ok && pending.allocation.IP == alloc.IP && pending.allocation.MAC == alloc.MAC {
-			delete(m.pendingAllocations, alloc.InstanceID)
+	visible := allocations[:0]
+	for _, committed := range allocations {
+		pending, ok := m.pendingAllocations[committed.InstanceID]
+		switch {
+		case pending.restoring:
+			// The restore holds the target until it explicitly releases it.
+			if sameIdentity(committed, pending.allocation) || m.restorePublished(pending.allocation) {
+				continue
+			}
+		case ok && sameIdentity(committed, pending.allocation):
+			// An old pair for this ID does not complete a cold start's reservation.
+			delete(m.pendingAllocations, committed.InstanceID)
 		}
+		visible = append(visible, committed)
 	}
 	for _, pending := range m.pendingAllocations {
-		allocations = append(allocations, pending.allocation)
+		visible = append(visible, pending.allocation)
 	}
-	return allocations, nil
+	return visible, nil
+}
+
+func sameIdentity(a, b Allocation) bool {
+	return a.IP == b.IP && a.MAC == b.MAC
+}
+
+// While the directory has changed but the index hasn't, keep the reserved
+// address and drop the stale one. Only the guest being restored needs a read.
+func (m *manager) restorePublished(target Allocation) bool {
+	meta, err := m.loadInstanceMetadata(target.InstanceID)
+	return err == nil && meta.Id == target.InstanceID && meta.NetworkEnabled && meta.IP == target.IP && meta.MAC == target.MAC
 }
 
 func (m *manager) rememberPendingAllocationLocked(alloc Allocation) {

@@ -1,6 +1,8 @@
 package instances
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -45,7 +47,7 @@ func (m *manager) initIdentityIndex() error {
 		index.store(&meta.StoredMetadata)
 	}
 	m.identities = index
-	if n, ok := m.networkManager.(network.IdentitySourceSetter); ok {
+	if n, ok := m.networkManager.(network.IdentityManager); ok {
 		n.SetIdentitySource(index)
 	}
 	return nil
@@ -118,4 +120,45 @@ func (i *identityIndex) NetworkIdentities() []network.Allocation {
 		}
 	}
 	return result
+}
+
+// Reserve before replacing any files. In particular, a concurrent import
+// must not be assigned the checkpoint's address while the index still lists
+// this instance at its previous address.
+func (m *manager) reserveSnapshotIdentity(ctx context.Context, target *StoredMetadata) (func(), error) {
+	n, ok := m.networkManager.(network.IdentityManager)
+	if !ok {
+		return nil, fmt.Errorf("%w: network manager cannot reserve snapshot addresses", ErrNotSupported)
+	}
+	release, err := n.ReserveSnapshotIdentity(ctx, network.Allocation{
+		InstanceID: target.Id, InstanceName: target.Name, IP: target.IP, MAC: target.MAC,
+	})
+	if errors.Is(err, network.ErrIdentityInUse) {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidState, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reserve snapshot identity: %w", err)
+	}
+	return release, nil
+}
+
+// A failed restore can already have replaced the guest. Reconcile with the
+// on-disk identity before freeing either address. If the result is unknown,
+// retain the reservation rather than hand out a possibly occupied address.
+func (m *manager) finishSnapshotIdentity(id string, release func(), restoreErr error) error {
+	if restoreErr != nil {
+		meta, err := m.loadMetadata(id)
+		switch {
+		case errors.Is(err, ErrNotFound):
+			m.identities.remove(id)
+		case err != nil:
+			return errors.Join(restoreErr, fmt.Errorf("retaining snapshot address: %w", err))
+		case meta.Id != id:
+			return fmt.Errorf("%w; retaining snapshot address after metadata ID mismatch", restoreErr)
+		default:
+			m.identities.store(&meta.StoredMetadata)
+		}
+	}
+	release()
+	return restoreErr
 }
