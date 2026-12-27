@@ -13,7 +13,7 @@ The important distinction is that active ballooning is not `drop_caches`. Balloo
 When `hypervisor.memory.enabled=true`, Hypeman enables the guest-memory features each hypervisor supports:
 
 - Cloud Hypervisor configures a balloon device with free-page reporting and deflate-on-oom.
-- QEMU adds a virtio balloon device and enables free-page reporting when available.
+- QEMU adds a virtio balloon device and enables free-page reporting when available. Guests with a passthrough device go without reporting, because VFIO pins their memory.
 - Firecracker configures ballooning with hinting/reporting and deflate-on-oom.
 - VZ attaches a traditional memory balloon device through `vz-shim`.
 

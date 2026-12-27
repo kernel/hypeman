@@ -445,6 +445,37 @@ func TestStartQEMUProcessDropsStaleBalloonTarget(t *testing.T) {
 	require.False(t, cached)
 }
 
+// QEMU validates device options before it runs the guest, so an option it rejects
+// costs a failed launch and the retry's delay on every start.
+func TestQEMUAcceptsBalloonFeatures(t *testing.T) {
+	binary, err := NewStarter().GetBinaryPath(nil, "")
+	if err != nil {
+		t.Skipf("QEMU not available: %v", err)
+	}
+	tests := []struct {
+		name string
+		cfg  hypervisor.VMConfig
+		want string
+	}{
+		{"no passthrough", hypervisor.VMConfig{}, "virtio-balloon-pci,deflate-on-oom=on,free-page-reporting=on"},
+		{"vGPU", hypervisor.VMConfig{VGPUDevicePath: "/sys/bus/mdev/devices/x"}, "virtio-balloon-pci,deflate-on-oom=on"},
+		{"PCI device", hypervisor.VMConfig{PCIDevices: []string{"0000:82:00.4"}}, "virtio-balloon-pci,deflate-on-oom=on"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.cfg.GuestMemory = hypervisor.GuestMemoryConfig{EnableBalloon: true, DeflateOnOOM: true, FreePageReporting: true, FreePageHinting: true}
+			tt.cfg.GuestMemory = usableBalloonFeatures(tt.cfg)
+			require.Contains(t, buildArgs(tt.cfg, standardMachineType()), tt.want)
+
+			cmd := exec.CommandContext(t.Context(), binary, "-machine", string(standardMachineType())+",accel=tcg",
+				"-nodefaults", "-display", "none", "-S", "-device", tt.want, "-qmp", "stdio")
+			cmd.Stdin = strings.NewReader(`{"execute":"qmp_capabilities"}{"execute":"quit"}`)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+		})
+	}
+}
+
 func TestWaitForSocketOrExitReturnsEarlyWhenProcessDies(t *testing.T) {
 	socketPath := filepath.Join(t.TempDir(), "qemu.sock")
 
