@@ -178,11 +178,10 @@ func TestMacOSRestoreRecoveryKeepsBackupWhenStagingIsUnreadable(t *testing.T) {
 
 func TestMacOSRestoreClearsSourceRestartBlock(t *testing.T) {
 	restored := StoredMetadata{RestartStatus: restartpolicy.Status{BlockedReason: restartpolicy.BlockedReasonManualStop}}
-	source := StoredMetadata{}
-	prepareMacOSSnapshotRestoreMetadata(&restored, &source, SnapshotKindStopped, StateRunning)
+	prepareMacOSSnapshotRestoreMetadata(&restored, SnapshotKindStopped, StateRunning)
 	require.True(t, restored.RestartStatus.IsZero(), "a running restore must not inherit the source's manual-stop block")
 
-	prepareMacOSSnapshotRestoreMetadata(&restored, &source, SnapshotKindStopped, StateStopped)
+	prepareMacOSSnapshotRestoreMetadata(&restored, SnapshotKindStopped, StateStopped)
 	require.Equal(t, restartpolicy.BlockedReasonManualStop, restored.RestartStatus.BlockedReason)
 }
 
