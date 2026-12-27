@@ -366,10 +366,16 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 	}
 	if restored.usesLinuxNetwork() && restored.IP != "" && restored.MAC != "" {
 		release, err := m.reserveSnapshotIdentity(ctx, &restored)
-		if err != nil {
+		coldBoot := rec.Snapshot.Kind == SnapshotKindStopped || targetState == StateStopped
+		switch {
+		case err == nil:
+			defer func() { retErr = m.finishSnapshotIdentity(id, release, retErr) }()
+		case coldBoot && errors.Is(err, network.ErrIdentityInUse):
+			// The next boot allocates a new address, so the old one is not needed.
+			restored.IP, restored.MAC = "", ""
+		default:
 			return nil, err
 		}
-		defer func() { retErr = m.finishSnapshotIdentity(id, release, retErr) }()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

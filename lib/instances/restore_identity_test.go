@@ -12,41 +12,65 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func snapshotWithPreviousAddress(t *testing.T) (*manager, *Snapshot) {
+func snapshotWithPreviousAddress(t *testing.T, kind SnapshotKind) (*manager, *Snapshot) {
 	t.Helper()
 	m := newForkAdmissionManager(paths.New(t.TempDir()))
 	const id = "source"
-	createStoppedSnapshotSourceFixture(t, m, id, id, m.defaultHypervisor)
+	if kind == SnapshotKindStandby {
+		createStandbySnapshotSourceFixture(t, m, id, id, m.defaultHypervisor)
+		// The files of a complete checkpoint, on Linux and on macOS.
+		for _, name := range []string{"config.json", "state.json", "memory-ranges", "machine-state.vzm"} {
+			require.NoError(t, os.WriteFile(filepath.Join(m.paths.InstanceSnapshotLatest(id), name), []byte("{}"), 0644))
+		}
+	} else {
+		createStoppedSnapshotSourceFixture(t, m, id, id, m.defaultHypervisor)
+	}
 	meta, err := m.loadMetadata(id)
 	require.NoError(t, err)
 	meta.NetworkEnabled = true
 	meta.IP, meta.MAC = "10.64.0.2", "02:00:00:00:00:02"
 	require.NoError(t, m.saveMetadata(meta))
-	snap, err := m.CreateSnapshot(t.Context(), id, CreateSnapshotRequest{Kind: SnapshotKindStopped})
+	snap, err := m.CreateSnapshot(t.Context(), id, CreateSnapshotRequest{Kind: kind})
 	require.NoError(t, err)
 	meta.IP, meta.MAC = "10.64.0.3", "02:00:00:00:00:03"
 	require.NoError(t, m.saveMetadata(meta))
 	return m, snap
 }
 
-func TestRestoreSnapshotRefusesClaimedIdentity(t *testing.T) {
-	for _, tc := range []struct{ name, ip, mac string }{
-		{"ip", "10.64.0.2", "02:00:00:00:00:04"},
-		{"mac", "10.64.0.4", "02:00:00:00:00:02"},
+func TestRestoreSnapshotWithClaimedIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, ip, mac string
+		kind          SnapshotKind
+	}{
+		{"memory needs its ip", "10.64.0.2", "02:00:00:00:00:04", SnapshotKindStandby},
+		{"memory needs its mac", "10.64.0.4", "02:00:00:00:00:02", SnapshotKindStandby},
+		{"a cold boot gets a new ip", "10.64.0.2", "02:00:00:00:00:04", SnapshotKindStopped},
+		{"a cold boot gets a new mac", "10.64.0.4", "02:00:00:00:00:02", SnapshotKindStopped},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, snap := snapshotWithPreviousAddress(t)
+			m, snap := snapshotWithPreviousAddress(t, tc.kind)
 			require.NoError(t, m.ensureDirectories("other"))
 			require.NoError(t, m.saveMetadata(&metadata{StoredMetadata: StoredMetadata{
 				Id: "other", Name: "other", NetworkEnabled: true, IP: tc.ip, MAC: tc.mac,
 			}}))
-			_, err := m.RestoreSnapshot(t.Context(), snap.SourceInstanceID, snap.Id, RestoreSnapshotRequest{})
+			req := RestoreSnapshotRequest{TargetState: StateStopped}
+			if tc.kind == SnapshotKindStandby {
+				req.TargetState = StateStandby
+			}
+			restored, err := m.RestoreSnapshot(t.Context(), snap.SourceInstanceID, snap.Id, req)
+			if tc.kind == SnapshotKindStopped {
+				require.NoError(t, err)
+				require.Empty(t, restored.IP)
+				require.Empty(t, restored.MAC)
+				require.Len(t, m.identities.NetworkIdentities(), 1, "only the other guest holds an address")
+				return
+			}
 			require.ErrorIs(t, err, ErrInvalidState)
 			cur, err := m.loadMetadata(snap.SourceInstanceID)
 			require.NoError(t, err)
 			require.Equal(t, "10.64.0.3", cur.IP)
 			require.NoError(t, m.deleteInstanceData("other"))
-			restored, err := m.RestoreSnapshot(t.Context(), snap.SourceInstanceID, snap.Id, RestoreSnapshotRequest{})
+			restored, err = m.RestoreSnapshot(t.Context(), snap.SourceInstanceID, snap.Id, req)
 			require.NoError(t, err)
 			require.Equal(t, "10.64.0.2", restored.IP)
 		})
@@ -54,7 +78,7 @@ func TestRestoreSnapshotRefusesClaimedIdentity(t *testing.T) {
 }
 
 func TestRestoreSnapshotFailureKeepsIndexAlignedWithDisk(t *testing.T) {
-	m, snap := snapshotWithPreviousAddress(t)
+	m, snap := snapshotWithPreviousAddress(t, SnapshotKindStopped)
 	bad := filepath.Join(m.paths.SnapshotGuestDir(snap.Id), "zzz-fifo")
 	require.NoError(t, unix.Mkfifo(bad, 0600))
 	_, err := m.RestoreSnapshot(t.Context(), snap.SourceInstanceID, snap.Id, RestoreSnapshotRequest{})
@@ -71,7 +95,7 @@ func TestRestoreSnapshotFailureKeepsIndexAlignedWithDisk(t *testing.T) {
 }
 
 func TestRestoreSnapshotRetainsUncertainAddress(t *testing.T) {
-	m, snap := snapshotWithPreviousAddress(t)
+	m, snap := snapshotWithPreviousAddress(t, SnapshotKindStopped)
 	ctx := t.Context()
 	rec, err := m.loadSnapshotRecord(snap.Id)
 	require.NoError(t, err)
@@ -88,7 +112,7 @@ func TestRestoreSnapshotRetainsUncertainAddress(t *testing.T) {
 }
 
 func TestRestoreSnapshotCanceledBeforePublication(t *testing.T) {
-	m, snap := snapshotWithPreviousAddress(t)
+	m, snap := snapshotWithPreviousAddress(t, SnapshotKindStopped)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err := m.RestoreSnapshot(ctx, snap.SourceInstanceID, snap.Id, RestoreSnapshotRequest{})

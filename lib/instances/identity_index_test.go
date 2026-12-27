@@ -66,3 +66,20 @@ func TestIdentityIndexIncludesPendingNetworkNames(t *testing.T) {
 	release()
 	require.NoError(t, m.checkForkName(ctx, "pending-name", "snapshot_create", true))
 }
+
+// Once the record is gone the guest cannot be found to retry its delete.
+func TestIdentityIndexForgetsHalfDeletedGuest(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	m := newForkAdmissionManager(paths.New(t.TempDir()))
+	require.NoError(t, m.ensureDirectories("one"))
+	require.NoError(t, m.saveMetadata(&metadata{StoredMetadata: StoredMetadata{Id: "one", Name: "guest"}}))
+	logs := m.paths.InstanceLogs("one")
+	require.NoError(t, os.WriteFile(m.paths.InstanceAppLog("one"), nil, 0644))
+	require.NoError(t, os.Chmod(logs, 0555))
+	t.Cleanup(func() { _ = os.Chmod(logs, 0755) })
+	require.Error(t, m.deleteInstanceData("one"))
+	require.NoFileExists(t, m.paths.InstanceMetadata("one"))
+	require.False(t, m.identities.hasName("guest"))
+}
