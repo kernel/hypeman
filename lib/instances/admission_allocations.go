@@ -163,8 +163,13 @@ func admissionSocketActive(stored *StoredMetadata) bool {
 	if stored.SocketPath == "" {
 		return false
 	}
-	_, err := os.Stat(stored.SocketPath)
-	return err == nil && !macOSShimRefusing(stored)
+	if _, err := os.Stat(stored.SocketPath); err != nil {
+		return false
+	}
+	if stored.MacOS != nil {
+		return !macOSShimRefusing(stored)
+	}
+	return !hypervisorExited(stored)
 }
 
 func (m *manager) StartAdmissionAllocationReconciler(ctx context.Context, interval time.Duration) {

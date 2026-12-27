@@ -267,39 +267,10 @@ func (m *manager) stopInstance(
 		}
 	}
 
-	// 8. Drop the guest-agent and hypervisor connections for this VM incarnation
-	// and remove stale runtime sockets after process exit. The hypervisor
-	// shutdown closes the live peer, but the keyed gRPC ClientConn must not
-	// survive into a later start that reuses the same per-instance socket path.
-	if dialer, err := hypervisor.NewVsockDialer(inst.HypervisorType, inst.VsockSocket, inst.VsockCID); err == nil {
-		guest.CloseConn(dialer.Key())
-	}
-	hypervisor.ReleaseVMMState(inst.HypervisorType, inst.SocketPath)
-	// If graceful guest shutdown exits before shutdownHypervisor() is called, these
-	// files may still exist and cause state derivation as Unknown or bind conflicts.
-	_ = os.Remove(inst.SocketPath)
-	_ = os.Remove(inst.VsockSocket)
-	if matches, err := filepath.Glob(inst.VsockSocket + "_*"); err == nil {
-		for _, match := range matches {
-			_ = os.Remove(match)
-		}
-	}
+	// 8. Drop connections, sockets and snapshots that belong to this VM incarnation.
+	m.clearRuntimeState(ctx, stored)
 
-	// 9. Ensure terminal stop semantics: no snapshot should remain in Stopped state.
-	// This prevents stale snapshot directories from deriving state as Standby and
-	// blocking future StartInstance calls with invalid_state.
-	snapshotDir := m.paths.InstanceSnapshotLatest(id)
-	if err := os.RemoveAll(snapshotDir); err != nil {
-		log.WarnContext(ctx, "failed to remove stale snapshot directory on stop", "instance_id", id, "snapshot_dir", snapshotDir, "error", err)
-	}
-	if m.supportsSnapshotBaseReuse(stored.HypervisorType) {
-		retainedBaseDir := m.paths.InstanceSnapshotBase(id)
-		if err := os.RemoveAll(retainedBaseDir); err != nil {
-			log.WarnContext(ctx, "failed to remove retained snapshot base on stop", "instance_id", id, "snapshot_dir", retainedBaseDir, "error", err)
-		}
-	}
-
-	// 10. Update metadata (clear PID, set StoppedAt)
+	// 9. Update metadata (clear PID, set StoppedAt)
 	now := time.Now().UTC()
 	stored.StoppedAt = &now
 	if stored.MacOS != nil {
@@ -318,7 +289,7 @@ func (m *manager) stopInstance(
 		return nil, fmt.Errorf("save metadata: %w", err)
 	}
 
-	// 11. Persist exit info from serial console (under lock, safe from races)
+	// 10. Persist exit info from serial console (under lock, safe from races)
 	m.persistExitInfo(ctx, id)
 
 	// Record metrics
@@ -331,4 +302,41 @@ func (m *manager) stopInstance(
 	finalInst := m.toInstance(ctx, meta)
 	log.InfoContext(ctx, "instance stopped successfully", "instance_id", id, "state", finalInst.State)
 	return &finalInst, nil
+}
+
+// clearRuntimeState removes what a VM incarnation leaves behind once its
+// hypervisor is gone, so that the next boot can reuse the same paths.
+func (m *manager) clearRuntimeState(ctx context.Context, stored *StoredMetadata) {
+	log := logger.FromContext(ctx)
+
+	// The hypervisor shutdown closes the live peer, but the keyed gRPC ClientConn
+	// must not survive into a later start that reuses the same per-instance
+	// socket path.
+	if dialer, err := hypervisor.NewVsockDialer(stored.HypervisorType, stored.VsockSocket, stored.VsockCID); err == nil {
+		guest.CloseConn(dialer.Key())
+	}
+	hypervisor.ReleaseVMMState(stored.HypervisorType, stored.SocketPath)
+	// A hypervisor that exits by itself can leave these files, which would derive
+	// state as Unknown or cause bind conflicts.
+	_ = os.Remove(stored.SocketPath)
+	_ = os.Remove(stored.VsockSocket)
+	if matches, err := filepath.Glob(stored.VsockSocket + "_*"); err == nil {
+		for _, match := range matches {
+			_ = os.Remove(match)
+		}
+	}
+
+	// No snapshot may remain in Stopped state. A stale snapshot directory would
+	// derive state as Standby and block StartInstance, and a retained base would
+	// seed the next boot's diff snapshot with this boot's memory.
+	snapshotDir := m.paths.InstanceSnapshotLatest(stored.Id)
+	if err := os.RemoveAll(snapshotDir); err != nil {
+		log.WarnContext(ctx, "failed to remove stale snapshot directory", "instance_id", stored.Id, "snapshot_dir", snapshotDir, "error", err)
+	}
+	if m.supportsSnapshotBaseReuse(stored.HypervisorType) {
+		retainedBaseDir := m.paths.InstanceSnapshotBase(stored.Id)
+		if err := os.RemoveAll(retainedBaseDir); err != nil {
+			log.WarnContext(ctx, "failed to remove retained snapshot base", "instance_id", stored.Id, "snapshot_dir", retainedBaseDir, "error", err)
+		}
+	}
 }
