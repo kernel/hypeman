@@ -166,6 +166,60 @@ func TestExtractTarGz_Symlink(t *testing.T) {
 	assert.Equal(t, "target.txt", target)
 }
 
+func TestExtractTarGz_RelativeSymlinks(t *testing.T) {
+	tests := []struct {
+		name  string
+		links [][2]string // name, target
+		ok    bool
+	}{
+		{"npm bin", [][2]string{{"node_modules/.bin/tsc", "../typescript/bin/tsc"}}, true},
+		{"hugging face cache", [][2]string{{"hub/snapshots/abc/model.safetensors", "../../blobs/f00"}}, true},
+		{"archive root", [][2]string{{"a/root", ".."}}, true},
+		{"out through another link", [][2]string{{"a/b/root", "../.."}, {"a/b/up", "root/../../.."}}, true},
+		{"above the root", [][2]string{{"a/up", "../.."}}, false},
+		{"above the root and down", [][2]string{{"a/b/up", "../../../etc/passwd"}}, false},
+		{"parent is a link to the root", [][2]string{{"a/root", ".."}, {"a/root/up", "../etc/passwd"}}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			gw := gzip.NewWriter(&buf)
+			tw := tar.NewWriter(gw)
+			for _, l := range tt.links {
+				require.NoError(t, tw.WriteHeader(&tar.Header{
+					Name:     l[0],
+					Mode:     0777,
+					Typeflag: tar.TypeSymlink,
+					Linkname: l[1],
+				}))
+			}
+			require.NoError(t, tw.Close())
+			require.NoError(t, gw.Close())
+
+			destDir := t.TempDir()
+			_, err := ExtractTarGz(&buf, destDir, 1024*1024)
+			if !tt.ok {
+				require.ErrorIs(t, err, ErrInvalidArchivePath)
+				return
+			}
+			require.NoError(t, err)
+			target, err := os.Readlink(filepath.Join(destDir, tt.links[0][0]))
+			require.NoError(t, err)
+			assert.Equal(t, tt.links[0][1], target)
+
+			// Followed by the OS, no link may leave destDir.
+			root, err := filepath.EvalSymlinks(destDir)
+			require.NoError(t, err)
+			for _, l := range tt.links {
+				if resolved, err := filepath.EvalSymlinks(filepath.Join(destDir, l[0])); err == nil {
+					assert.Contains(t, resolved+"/", root+"/", l[0])
+				}
+			}
+		})
+	}
+}
+
 func TestExtractTarGz_SymlinkEscape(t *testing.T) {
 	// Create archive with symlink that escapes destination
 	var buf bytes.Buffer
