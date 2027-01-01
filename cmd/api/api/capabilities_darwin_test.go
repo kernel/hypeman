@@ -41,7 +41,6 @@ func TestRegisteredRuntimesDarwin(t *testing.T) {
 	if runtime.GOARCH == "arm64" {
 		require.Len(t, registered, 2)
 		require.Equal(t, hypervisor.TypeFirecracker, registered[0].Type)
-		require.True(t, registered[0].Available())
 		registered = registered[1:]
 	}
 	require.Len(t, registered, 1)

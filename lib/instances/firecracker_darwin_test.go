@@ -31,8 +31,15 @@ func TestFirecrackerSocketOwnerDarwin(t *testing.T) {
 	pid, err := resolveLiveHypervisorPID(HypervisorProcessIdentity{}, socket)
 	require.NoError(t, err)
 	require.Equal(t, os.Getpid(), pid)
+
+	// A recycled PID is live but belongs to an unrelated process.
+	recycled := os.Getppid()
+	stored := HypervisorProcessIdentity{HypervisorPID: &recycled}
+	pid, err = resolveLiveHypervisorPID(stored, socket)
+	require.NoError(t, err)
+	require.Equal(t, os.Getpid(), pid)
 	require.NoError(t, listener.Close())
-	pid, err = resolveLiveHypervisorPID(HypervisorProcessIdentity{}, socket)
+	pid, err = resolveLiveHypervisorPID(stored, socket)
 	require.NoError(t, err)
 	require.Zero(t, pid)
 }

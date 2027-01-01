@@ -15,3 +15,5 @@ var supportedVersions = []Version{
 
 //go:embed binaries
 var binaryFS embed.FS
+
+func checkPlatform(string) error { return nil }

@@ -51,13 +51,8 @@ func checkLaunchPrerequisites() error {
 }
 
 func validateBinaryOverride(path string) error {
-	if runtime.GOOS == "darwin" {
-		if runtime.GOARCH != "arm64" {
-			return fmt.Errorf("firecracker on macOS requires Apple Silicon")
-		}
-		if getJailerConfig().Enabled {
-			return fmt.Errorf("firecracker jailer is not supported on macOS")
-		}
+	if err := checkPlatform(path); err != nil {
+		return err
 	}
 	if path != "" {
 		if err := validateExecutable(path); err != nil {

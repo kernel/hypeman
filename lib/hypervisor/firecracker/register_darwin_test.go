@@ -13,8 +13,20 @@ import (
 )
 
 func TestDarwinLaunchPrerequisites(t *testing.T) {
-	t.Cleanup(func() { SetCustomBinaryPath(""); SetJailerConfig(JailerConfig{}) })
+	orig := macOSProductVersion
+	t.Cleanup(func() {
+		macOSProductVersion = orig
+		SetCustomBinaryPath("")
+		SetJailerConfig(JailerConfig{})
+	})
+	macOSProductVersion = func() string { return "15.0" }
 	require.NoError(t, checkLaunchPrerequisites())
+	macOSProductVersion = func() string { return "" }
+	require.ErrorContains(t, checkLaunchPrerequisites(), "macOS 15")
+	macOSProductVersion = func() string { return "14.7.1" }
+	require.ErrorContains(t, checkLaunchPrerequisites(), "macOS 15")
+	_, err := resolveBinaryPath(paths.New(t.TempDir()), "")
+	require.ErrorContains(t, err, "macOS 15")
 	require.Equal(t, hypervisor.AttachmentUserspace, capabilities().NetworkAttachment)
 	SetCustomBinaryPath("/missing/firecracker")
 	require.ErrorContains(t, checkLaunchPrerequisites(), "invalid firecracker custom binary path")

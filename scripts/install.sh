@@ -821,7 +821,7 @@ if [ "$OS" = "darwin" ] && [ "$FRESH_INSTALL" = true ]; then
     info "Waiting for the local API..."
     curl -fs --noproxy '*' --retry-connrefused --retry 180 --retry-delay 1 \
         --retry-max-time 180 --max-time 3 "http://localhost:${SERVER_PORT:-4973}/health" -o /dev/null || \
-        error "Hypeman did not become ready. Check ${DATA_DIR}/logs/hypeman.log"
+        warn "Hypeman is installed but the API is not ready yet. First boot may still be downloading kernels. Run hypeman health before launching a VM, or check ${DATA_DIR}/logs/hypeman.log"
 fi
 
 # =============================================================================
