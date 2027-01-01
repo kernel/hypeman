@@ -165,6 +165,7 @@ jobs:
       contents: read
       # The build manifest comment on the PR.
       pull-requests: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4.4.0
         with:
@@ -178,10 +179,12 @@ jobs:
         # Pull-requests:write only for integration-test runs, which open draft
         # PRs; an empty value leaves the permission out.
         id: sdk-token
-        uses: actions/create-github-app-token@v3.3.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
-          app-id: ${{ secrets.ADMIN_APP_ID }}
-          private-key: ${{ secrets.ADMIN_APP_PRIVATE_KEY }}
+          client-id: ${{ vars.ADMIN_APP_CLIENT_ID }}
+          # Pull request runs come from refs/pull/N/merge, which a workload federation policy cannot
+          # match, so they still use the stored key; other runs authenticate with the job's OIDC token.
+          private-key: ${{ github.event_name == 'pull_request' && secrets.ADMIN_APP_PRIVATE_KEY || '' }}
           owner: ${{ github.repository_owner }}
           repositories: hypeman-go,hypeman-python,hypeman-ts,hypeman-go-staging,hypeman-python-staging,hypeman-ts-staging
           permission-contents: write
@@ -383,10 +386,12 @@ jobs:
       - name: Mint app token for the seal-back PR
         if: success() && github.event_name != 'pull_request' && !inputs.integration_test
         id: seal-token
-        uses: actions/create-github-app-token@v3.3.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
-          app-id: ${{ secrets.ADMIN_APP_ID }}
-          private-key: ${{ secrets.ADMIN_APP_PRIVATE_KEY }}
+          client-id: ${{ vars.ADMIN_APP_CLIENT_ID }}
+          # Pull request runs come from refs/pull/N/merge, which a workload federation policy cannot
+          # match, so they still use the stored key; other runs authenticate with the job's OIDC token.
+          private-key: ${{ github.event_name == 'pull_request' && secrets.ADMIN_APP_PRIVATE_KEY || '' }}
           permission-contents: write
           permission-pull-requests: write
 
@@ -420,6 +425,9 @@ jobs:
           fi
 
   cleanup-preview:
+    permissions:
+      contents: read
+      id-token: write
     # Drop the PR's preview branch from each SDK repo once the PR closes, so
     # previews don't pile up in the public repos.
     needs: guard
@@ -428,10 +436,12 @@ jobs:
     steps:
       - name: Mint app token for the SDK repos
         id: sdk-token
-        uses: actions/create-github-app-token@v3.3.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
-          app-id: ${{ secrets.ADMIN_APP_ID }}
-          private-key: ${{ secrets.ADMIN_APP_PRIVATE_KEY }}
+          client-id: ${{ vars.ADMIN_APP_CLIENT_ID }}
+          # Pull request runs come from refs/pull/N/merge, which a workload federation policy cannot
+          # match, so they still use the stored key; other runs authenticate with the job's OIDC token.
+          private-key: ${{ github.event_name == 'pull_request' && secrets.ADMIN_APP_PRIVATE_KEY || '' }}
           owner: ${{ github.repository_owner }}
           repositories: hypeman-go-staging,hypeman-python-staging,hypeman-ts-staging
           permission-contents: write

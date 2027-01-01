@@ -5,6 +5,7 @@ on:
     branches: [main]
 
 permissions:
+  id-token: write
   contents: read
 
 jobs:
@@ -13,10 +14,9 @@ jobs:
     steps:
       - name: Mint token for infra
         id: infra-token
-        uses: actions/create-github-app-token@v3.3.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
-          app-id: ${{ secrets.ADMIN_APP_ID }}
-          private-key: ${{ secrets.ADMIN_APP_PRIVATE_KEY }}
+          client-id: ${{ vars.ADMIN_APP_CLIENT_ID }}
           owner: ${{ github.repository_owner }}
           repositories: infra
           permission-actions: write
