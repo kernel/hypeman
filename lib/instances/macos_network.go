@@ -68,7 +68,7 @@ func (m *manager) assignMacOSAddress(stored *StoredMetadata) error {
 		// On macOS 27.2.1, vmnet's PF isolation rule loses the /29 when
 		// the network address is 15 characters long. Neither the host nor
 		// the guest matches the resulting /32, so ingress times out.
-		if len(subnet.String()) == len("255.255.255.255") {
+		if stored.usesVmnetNetwork() && len(subnet.String()) == len("255.255.255.255") {
 			continue
 		}
 		guest := subnet.Next().Next()
@@ -82,7 +82,7 @@ func (m *manager) assignMacOSAddress(stored *StoredMetadata) error {
 		m.macOSPendingAddresses[stored.Id] = guest
 		return nil
 	}
-	return fmt.Errorf("%w: no free macOS guest network in %s (vmnet excludes 15-character network addresses)", ErrInsufficientResources, pool)
+	return fmt.Errorf("%w: no free macOS guest network in %s", ErrInsufficientResources, pool)
 }
 
 // macOSAddressAvailable reports whether id may use ip: no other instance or create
