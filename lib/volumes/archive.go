@@ -141,21 +141,12 @@ func ExtractTarGz(r io.Reader, destDir string, maxBytes int64) (int64, error) {
 				return extractedBytes, fmt.Errorf("%w: absolute symlink target %q", ErrInvalidArchivePath, header.Linkname)
 			}
 
-			// Reject symlinks with path traversal attempts
-			// We check this explicitly because securejoin sanitizes rather than errors
-			cleanedLink := filepath.Clean(header.Linkname)
-			if strings.HasPrefix(cleanedLink, ".."+string(filepath.Separator)) || cleanedLink == ".." {
-				return extractedBytes, fmt.Errorf("%w: symlink %q escapes destination", ErrInvalidArchivePath, header.Linkname)
-			}
-
-			// Validate symlink target - resolve relative to symlink's directory
-			symlinkDir := filepath.Dir(targetPath)
-			resolvedTarget, err := securejoin.SecureJoin(symlinkDir, header.Linkname)
-			if err != nil {
-				return extractedBytes, fmt.Errorf("%w: symlink target unsafe: %v", ErrInvalidArchivePath, err)
-			}
-
-			// Verify the resolved target is within destDir (defense in depth)
+			// Reject symlinks that point outside destDir. The target is relative to the
+			// symlink's own directory, so "../pkg/cli.js" is fine while it stays inside.
+			// Write the cleaned target: a ".." after a name ("link/..") could climb out
+			// through another symlink, which this check can't see.
+			linkTarget := filepath.Clean(header.Linkname)
+			resolvedTarget := filepath.Join(filepath.Dir(targetPath), linkTarget)
 			cleanDest := filepath.Clean(destDir)
 			if !strings.HasPrefix(resolvedTarget, cleanDest+string(filepath.Separator)) && resolvedTarget != cleanDest {
 				return extractedBytes, fmt.Errorf("%w: symlink %q escapes destination", ErrInvalidArchivePath, header.Linkname)
@@ -166,7 +157,7 @@ func ExtractTarGz(r io.Reader, destDir string, maxBytes int64) (int64, error) {
 				return extractedBytes, fmt.Errorf("create parent dir for symlink: %w", err)
 			}
 
-			if err := os.Symlink(header.Linkname, targetPath); err != nil {
+			if err := os.Symlink(linkTarget, targetPath); err != nil {
 				return extractedBytes, fmt.Errorf("create symlink %s: %w", header.Name, err)
 			}
 
