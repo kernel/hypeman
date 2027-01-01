@@ -76,6 +76,9 @@ func (m *manager) createSnapshot(ctx context.Context, id string, req CreateSnaps
 	if err := validateCreateSnapshotRequest(req); err != nil {
 		return nil, err
 	}
+	if err := validateExpiresAt(req.ExpiresAt, m.nowUTC()); err != nil {
+		return nil, err
+	}
 
 	meta, err := m.loadMetadata(id)
 	if err != nil {
@@ -181,6 +184,9 @@ func (m *manager) createSnapshot(ctx context.Context, id string, req CreateSnaps
 			},
 			StoredMetadata: cloneStoredMetadataForSnapshot(meta.StoredMetadata),
 		}
+		if rec.Snapshot.ExpiresAt, err = m.snapshotExpiresAt(req, rec.Snapshot.CreatedAt); err != nil {
+			return nil, err
+		}
 		sizeBytes, err := snapshotstore.DirectoryFileSize(snapshotGuestDir)
 		if err != nil {
 			return nil, err
@@ -233,6 +239,9 @@ func (m *manager) createSnapshot(ctx context.Context, id string, req CreateSnaps
 			},
 			StoredMetadata: cloneStoredMetadataForSnapshot(meta.StoredMetadata),
 		}
+		if rec.Snapshot.ExpiresAt, err = m.snapshotExpiresAt(req, rec.Snapshot.CreatedAt); err != nil {
+			return nil, err
+		}
 		sizeBytes, err := snapshotstore.DirectoryFileSize(snapshotGuestDir)
 		if err != nil {
 			return nil, err
@@ -265,6 +274,7 @@ func (m *manager) deleteSnapshot(ctx context.Context, snapshotID string) error {
 		}
 		return err
 	}
+	m.snapshotLocks.Delete(snapshotID)
 	return nil
 }
 
@@ -668,7 +678,31 @@ func validateCreateSnapshotRequest(req CreateSnapshotRequest) error {
 			return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 		}
 	}
+	if req.TTL != nil && *req.TTL < 0 {
+		return fmt.Errorf("%w: ttl cannot be negative", ErrInvalidRequest)
+	}
+	if req.TTL != nil && req.ExpiresAt != nil {
+		return fmt.Errorf("%w: ttl and expires_at are mutually exclusive", ErrInvalidRequest)
+	}
 	return nil
+}
+
+// snapshotExpiresAt resolves a create request's expiration against the
+// snapshot's creation time. Nil means the snapshot never expires. An absolute
+// expires_at is checked again here because the snapshot copy can outlast it.
+func (m *manager) snapshotExpiresAt(req CreateSnapshotRequest, createdAt time.Time) (*time.Time, error) {
+	if req.ExpiresAt != nil {
+		if !req.ExpiresAt.After(m.nowUTC()) {
+			return nil, fmt.Errorf("%w: passed while the snapshot was being created", ErrInvalidExpiresAt)
+		}
+		expiresAt := req.ExpiresAt.UTC()
+		return &expiresAt, nil
+	}
+	if req.TTL == nil || *req.TTL == 0 {
+		return nil, nil
+	}
+	expiresAt := createdAt.Add(*req.TTL).UTC()
+	return &expiresAt, nil
 }
 
 func validateForkSnapshotRequest(req ForkSnapshotRequest) error {

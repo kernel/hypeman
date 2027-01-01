@@ -16,9 +16,10 @@ const (
 	instanceTTLReaperDeleteTimeout = 30 * time.Second
 )
 
-// StartTTLReaper deletes instances after their configured expiration time.
+// StartTTLReaper deletes instances and snapshots after their configured
+// expiration time.
 func (m *manager) StartTTLReaper(ctx context.Context) error {
-	m.reapExpiredInstances(ctx)
+	m.reapExpired(ctx)
 
 	ticker := time.NewTicker(instanceTTLReaperInterval)
 	defer ticker.Stop()
@@ -28,9 +29,14 @@ func (m *manager) StartTTLReaper(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			m.reapExpiredInstances(ctx)
+			m.reapExpired(ctx)
 		}
 	}
+}
+
+func (m *manager) reapExpired(ctx context.Context) {
+	m.reapExpiredInstances(ctx)
+	m.reapExpiredSnapshots(ctx)
 }
 
 func (m *manager) reapExpiredInstances(ctx context.Context) {
@@ -60,7 +66,9 @@ func (m *manager) reapExpiredInstances(ctx context.Context) {
 			continue
 		}
 
-		deleted, err := m.reapExpiredInstanceWithTimeout(ctx, id)
+		deleted, err := runTTLReaperDelete(ctx, m.instanceTTLReaperDeleteTimeout(), func(ctx context.Context) (bool, error) {
+			return m.reapExpiredInstance(ctx, id)
+		})
 
 		switch {
 		case err == nil && deleted:
@@ -84,13 +92,15 @@ type ttlReaperDeleteResult struct {
 	err     error
 }
 
-func (m *manager) reapExpiredInstanceWithTimeout(ctx context.Context, id string) (bool, error) {
-	deleteCtx, cancel := context.WithTimeout(ctx, m.instanceTTLReaperDeleteTimeout())
+// runTTLReaperDelete runs reap with a deadline and returns when the deadline
+// passes even if reap is still running, so one stuck delete cannot stall a sweep.
+func runTTLReaperDelete(ctx context.Context, timeout time.Duration, reap func(context.Context) (bool, error)) (bool, error) {
+	deleteCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	resultCh := make(chan ttlReaperDeleteResult, 1)
 	go func() {
-		deleted, err := m.reapExpiredInstance(deleteCtx, id)
+		deleted, err := reap(deleteCtx)
 		resultCh <- ttlReaperDeleteResult{deleted: deleted, err: err}
 	}()
 
