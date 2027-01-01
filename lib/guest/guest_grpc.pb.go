@@ -27,6 +27,7 @@ const (
 	GuestService_ReconfigureNetwork_FullMethodName = "/guest.GuestService/ReconfigureNetwork"
 	GuestService_GetGPUInitStatus_FullMethodName   = "/guest.GuestService/GetGPUInitStatus"
 	GuestService_GetAgentInfo_FullMethodName       = "/guest.GuestService/GetAgentInfo"
+	GuestService_GetStandbyHold_FullMethodName     = "/guest.GuestService/GetStandbyHold"
 )
 
 // GuestServiceClient is the client API for GuestService service.
@@ -52,6 +53,9 @@ type GuestServiceClient interface {
 	// GetAgentInfo reports the agent's protocol version and optional capabilities.
 	// Agents that predate it answer Unimplemented, which the host treats as protocol 0.
 	GetAgentInfo(ctx context.Context, in *GetAgentInfoRequest, opts ...grpc.CallOption) (*GetAgentInfoResponse, error)
+	// GetStandbyHold reports whether a program in the guest is holding the VM out
+	// of auto-standby through the append-only hold file.
+	GetStandbyHold(ctx context.Context, in *GetStandbyHoldRequest, opts ...grpc.CallOption) (*GetStandbyHoldResponse, error)
 }
 
 type guestServiceClient struct {
@@ -157,6 +161,16 @@ func (c *guestServiceClient) GetAgentInfo(ctx context.Context, in *GetAgentInfoR
 	return out, nil
 }
 
+func (c *guestServiceClient) GetStandbyHold(ctx context.Context, in *GetStandbyHoldRequest, opts ...grpc.CallOption) (*GetStandbyHoldResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetStandbyHoldResponse)
+	err := c.cc.Invoke(ctx, GuestService_GetStandbyHold_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // GuestServiceServer is the server API for GuestService service.
 // All implementations must embed UnimplementedGuestServiceServer
 // for forward compatibility.
@@ -180,6 +194,9 @@ type GuestServiceServer interface {
 	// GetAgentInfo reports the agent's protocol version and optional capabilities.
 	// Agents that predate it answer Unimplemented, which the host treats as protocol 0.
 	GetAgentInfo(context.Context, *GetAgentInfoRequest) (*GetAgentInfoResponse, error)
+	// GetStandbyHold reports whether a program in the guest is holding the VM out
+	// of auto-standby through the append-only hold file.
+	GetStandbyHold(context.Context, *GetStandbyHoldRequest) (*GetStandbyHoldResponse, error)
 	mustEmbedUnimplementedGuestServiceServer()
 }
 
@@ -213,6 +230,9 @@ func (UnimplementedGuestServiceServer) GetGPUInitStatus(context.Context, *GetGPU
 }
 func (UnimplementedGuestServiceServer) GetAgentInfo(context.Context, *GetAgentInfoRequest) (*GetAgentInfoResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetAgentInfo not implemented")
+}
+func (UnimplementedGuestServiceServer) GetStandbyHold(context.Context, *GetStandbyHoldRequest) (*GetStandbyHoldResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetStandbyHold not implemented")
 }
 func (UnimplementedGuestServiceServer) mustEmbedUnimplementedGuestServiceServer() {}
 func (UnimplementedGuestServiceServer) testEmbeddedByValue()                      {}
@@ -350,6 +370,24 @@ func _GuestService_GetAgentInfo_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _GuestService_GetStandbyHold_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetStandbyHoldRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuestServiceServer).GetStandbyHold(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: GuestService_GetStandbyHold_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuestServiceServer).GetStandbyHold(ctx, req.(*GetStandbyHoldRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // GuestService_ServiceDesc is the grpc.ServiceDesc for GuestService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -376,6 +414,10 @@ var GuestService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetAgentInfo",
 			Handler:    _GuestService_GetAgentInfo_Handler,
+		},
+		{
+			MethodName: "GetStandbyHold",
+			Handler:    _GuestService_GetStandbyHold_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
