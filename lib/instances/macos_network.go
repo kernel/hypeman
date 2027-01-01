@@ -62,9 +62,18 @@ func (m *manager) assignMacOSAddress(stored *StoredMetadata) error {
 	base := pool.Masked().Addr().As4()
 	start := uint64(base[0])<<24 | uint64(base[1])<<16 | uint64(base[2])<<8 | uint64(base[3])
 	count := (uint64(1) << (32 - pool.Bits())) / size
+	var skipped uint64
 	for i := uint64(0); i < count; i++ {
-		v := start + i*size + 2
-		guest := netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)})
+		v := start + i*size
+		subnet := netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)})
+		// On macOS 27.2.1, vmnet's PF isolation rule loses the /29 when
+		// the network address is 15 characters long. Neither the host nor
+		// the guest matches the resulting /32, so ingress times out.
+		if stored.usesVmnetNetwork() && len(subnet.String()) == len("255.255.255.255") {
+			skipped++
+			continue
+		}
+		guest := subnet.Next().Next()
 		if unavailable[guest] {
 			continue
 		}
@@ -74,6 +83,9 @@ func (m *manager) assignMacOSAddress(stored *StoredMetadata) error {
 		}
 		m.macOSPendingAddresses[stored.Id] = guest
 		return nil
+	}
+	if skipped == count {
+		return fmt.Errorf("%w: vmnet skips every /29 in %s because all network addresses are 15 characters long; choose a different network.macos_subnet_cidr", ErrInsufficientResources, pool)
 	}
 	return fmt.Errorf("%w: no free macOS guest network in %s", ErrInsufficientResources, pool)
 }

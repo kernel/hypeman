@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,7 +54,9 @@ func TestMacOSAddressAssignment(t *testing.T) {
 	require.NoError(t, m.assignMacOSAddress(d))
 	require.Equal(t, "192.168.128.26", d.IP, "a create in progress keeps its address before it is saved")
 
-	require.ErrorIs(t, m.assignMacOSAddress(networkedMacOSGuest("mac-e")), ErrInsufficientResources)
+	err := m.assignMacOSAddress(networkedMacOSGuest("mac-e"))
+	require.ErrorIs(t, err, ErrInsufficientResources)
+	require.ErrorContains(t, err, "no free macOS guest network")
 
 	require.NoError(t, m.assignMacOSAddress(c))
 	require.Equal(t, "192.168.128.18", c.IP, "a guest keeps the address it has")
@@ -66,6 +69,31 @@ func TestMacOSAddressAssignment(t *testing.T) {
 	e := networkedMacOSGuest("mac-e")
 	require.NoError(t, m.assignMacOSAddress(e))
 	require.Equal(t, "192.168.128.26", e.IP, "an unfinished create's address is free again without a hold")
+}
+
+func TestMacOSAddressSkipsBrokenVmnetIsolationRules(t *testing.T) {
+	now := time.Now()
+	m := macOSNetworkTestManager(t, "192.168.128.0/23", &now)
+	for i := 0; i < 12; i++ {
+		require.NoError(t, m.assignMacOSAddress(networkedMacOSGuest(strconv.Itoa(i))))
+	}
+	last := networkedMacOSGuest("last")
+	require.NoError(t, m.assignMacOSAddress(last))
+	require.Equal(t, "192.168.128.98", last.IP)
+
+	fork := &StoredMetadata{Id: "fork", NetworkEnabled: true, Vmnet: true}
+	require.NoError(t, m.assignMacOSAddress(fork))
+	require.Equal(t, "192.168.129.2", fork.IP, "skip .104/29 through .248/29")
+
+	m = macOSNetworkTestManager(t, "192.168.128.128/25", &now)
+	err := m.assignMacOSAddress(networkedMacOSGuest("full"))
+	require.ErrorIs(t, err, ErrInsufficientResources)
+	require.ErrorContains(t, err, "vmnet skips every /29 in 192.168.128.128/25")
+
+	m = macOSNetworkTestManager(t, "192.168.88.128/25", &now)
+	guest := networkedMacOSGuest("short")
+	require.NoError(t, m.assignMacOSAddress(guest))
+	require.Equal(t, "192.168.88.130", guest.IP)
 }
 
 func TestMacOSAddressReuseHold(t *testing.T) {
