@@ -73,7 +73,7 @@ func TestResolveEmbeddedBinaryVersions(t *testing.T) {
 
 	for _, version := range supportedVersions {
 		t.Run(string(version), func(t *testing.T) {
-			embeddedPath := filepath.ToSlash(filepath.Join(binaryRoot, "firecracker", string(version), arch, "firecracker"))
+			embeddedPath := embeddedBinaryPath(version, arch, "firecracker")
 			if _, err := binaryFS.ReadFile(embeddedPath); err != nil && runtime.GOOS != "darwin" {
 				t.Skipf("embedded binary %s not present in this checkout", embeddedPath)
 			}
@@ -94,7 +94,7 @@ func TestResolveBinaryPathConcurrentExtraction(t *testing.T) {
 
 	arch, err := normalizeArch()
 	require.NoError(t, err)
-	embeddedPath := filepath.ToSlash(filepath.Join(binaryRoot, "firecracker", string(defaultVersion), arch, "firecracker"))
+	embeddedPath := embeddedBinaryPath(defaultVersion, arch, "firecracker")
 	if _, err := binaryFS.ReadFile(embeddedPath); err != nil && runtime.GOOS != "darwin" {
 		t.Skipf("embedded binary %s not present in this checkout", embeddedPath)
 	}

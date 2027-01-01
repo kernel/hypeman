@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -123,6 +124,25 @@ func parseVersion(version string) (Version, error) {
 	return "", fmt.Errorf("unsupported firecracker version %q", version)
 }
 
+func embeddedBinaryPath(version Version, arch, name string) string {
+	return filepath.ToSlash(filepath.Join(binaryRoot, "firecracker", string(version), arch, name))
+}
+
+// The macOS port omits its revision from --version. Only pin that revision
+// when the override is the same build, not an arbitrary fork with the same version.
+func matchesEmbeddedFirecracker(path string) bool {
+	arch, err := normalizeArch()
+	if err != nil {
+		return false
+	}
+	embedded, err := binaryFS.ReadFile(embeddedBinaryPath(defaultVersion, arch, "firecracker"))
+	if err != nil {
+		return false
+	}
+	custom, err := os.ReadFile(path)
+	return err == nil && bytes.Equal(custom, embedded)
+}
+
 // extractBinary extracts the embedded binary name ("firecracker" or "jailer")
 // shipped with version.
 func extractBinary(p *paths.Paths, version Version, name string) (string, error) {
@@ -131,7 +151,7 @@ func extractBinary(p *paths.Paths, version Version, name string) (string, error)
 		return "", err
 	}
 
-	embeddedPath := filepath.ToSlash(filepath.Join(binaryRoot, "firecracker", string(version), arch, name))
+	embeddedPath := embeddedBinaryPath(version, arch, name)
 	extractPath := filepath.Join(filepath.Dir(p.FirecrackerBinary(string(version), arch)), name)
 
 	if err := validateExecutable(extractPath); err == nil {

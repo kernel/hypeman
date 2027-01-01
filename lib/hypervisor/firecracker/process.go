@@ -62,6 +62,9 @@ func (s *Starter) GetBinaryPath(p *paths.Paths, version string) (string, error) 
 
 func (s *Starter) GetVersion(p *paths.Paths) (string, error) {
 	if path := getCustomBinaryPath(); path != "" {
+		if runtime.GOOS == "darwin" && matchesEmbeddedFirecracker(path) {
+			return string(defaultVersion), nil
+		}
 		version, err := detectVersion(path)
 		if err != nil {
 			return "custom", nil

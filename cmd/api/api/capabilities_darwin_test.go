@@ -38,10 +38,14 @@ func TestRegisteredRuntimesDarwin(t *testing.T) {
 	t.Parallel()
 
 	registered := hypervisor.RegisteredRuntimes()
-	require.Len(t, registered, 2)
-	require.Equal(t, hypervisor.TypeFirecracker, registered[0].Type)
-	require.True(t, registered[0].Available())
-	require.Equal(t, hypervisor.TypeVZ, registered[1].Type)
+	if runtime.GOARCH == "arm64" {
+		require.Len(t, registered, 2)
+		require.Equal(t, hypervisor.TypeFirecracker, registered[0].Type)
+		require.True(t, registered[0].Available())
+		registered = registered[1:]
+	}
+	require.Len(t, registered, 1)
+	require.Equal(t, hypervisor.TypeVZ, registered[0].Type)
 
 	for _, linuxOnly := range []hypervisor.Type{
 		hypervisor.TypeCloudHypervisor,
