@@ -34,20 +34,17 @@ func TestGetCapabilitiesRosettaTracksProbe(t *testing.T) {
 		"linux/amd64 image platform must track the launch-path availability probe")
 }
 
-// TestRegisteredRuntimesDarwin pins the macOS registration boundary: only vz
-// can genuinely launch VMs on macOS (the Linux backends require KVM and
-// kernel AF_VSOCK), so the capability registry contains exactly vz even
-// though the cloud-hypervisor and qemu packages are linked into the binary.
 func TestRegisteredRuntimesDarwin(t *testing.T) {
 	t.Parallel()
 
 	registered := hypervisor.RegisteredRuntimes()
-	require.Len(t, registered, 1)
-	require.Equal(t, hypervisor.TypeVZ, registered[0].Type)
+	require.Len(t, registered, 2)
+	require.Equal(t, hypervisor.TypeFirecracker, registered[0].Type)
+	require.False(t, registered[0].Available())
+	require.Equal(t, hypervisor.TypeVZ, registered[1].Type)
 
 	for _, linuxOnly := range []hypervisor.Type{
 		hypervisor.TypeCloudHypervisor,
-		hypervisor.TypeFirecracker,
 		hypervisor.TypeQEMU,
 		hypervisor.TypeQEMUMicroVM,
 	} {

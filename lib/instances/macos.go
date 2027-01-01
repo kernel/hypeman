@@ -272,7 +272,24 @@ func macOSDiskParents(stored *StoredMetadata) []string {
 // usesLinuxNetwork reports whether the instance's network is a hypeman TAP
 // allocation or, on macOS, an address on VZ's shared NAT.
 func (s *StoredMetadata) usesLinuxNetwork() bool {
-	return s.NetworkEnabled && !s.usesVmnetNetwork()
+	return s.NetworkEnabled && !s.usesPrivateSubnet()
+}
+
+// Both per-guest vmnet and userspace networks reserve addresses from the Mac
+// pool. Only vmnet installs a host route to the guest.
+func (s *StoredMetadata) usesPrivateSubnet() bool {
+	return s.usesVmnetNetwork() || (s.NetworkEnabled && usesUserspaceNetwork(s.HypervisorType))
+}
+
+func usesUserspaceNetwork(t hypervisor.Type) bool {
+	caps, _ := hypervisor.CapabilitiesForType(t)
+	return caps.NetworkAttachment == hypervisor.AttachmentUserspace
+}
+
+// Shared-NAT VZ guests also move to a private subnet when forked.
+func (s *StoredMetadata) forkNeedsSubnet() bool {
+	caps, _ := hypervisor.CapabilitiesForType(s.HypervisorType)
+	return s.NetworkEnabled && s.MacOS == nil && caps.NetworkAttachment != hypervisor.AttachmentTAP
 }
 
 // usesVmnetNetwork reports whether the instance gets its own vmnet network. A vz
@@ -286,7 +303,7 @@ func (s *StoredMetadata) usesVmnetNetwork() bool {
 // not it is on one yet.
 func (s *StoredMetadata) isNetworkedVZLinux() bool {
 	caps, _ := hypervisor.CapabilitiesForType(s.HypervisorType)
-	return s.NetworkEnabled && s.MacOS == nil && caps.RequiresPerGuestVmnet
+	return s.NetworkEnabled && s.MacOS == nil && caps.NetworkAttachment == hypervisor.AttachmentVMNet
 }
 
 // moveToVmnet moves a vz Linux guest on the shared NAT to its own vmnet network, where
@@ -298,12 +315,12 @@ func (s *StoredMetadata) moveToVmnet() {
 	}
 }
 
-// applyVmnetNetwork gives a vmnet-networked guest its MAC and, if it has none, an
+// applyGuestSubnet gives a guest on its own subnet its MAC and, if it has none, an
 // address, and returns its network config. A macOS guest takes its own MAC; a
 // Linux guest keeps its MAC or gets a new unique one. No Linux TAP is allocated.
 // Other instances get nil.
-func (m *manager) applyVmnetNetwork(stored *StoredMetadata) (*network.NetworkConfig, error) {
-	if !stored.usesVmnetNetwork() {
+func (m *manager) applyGuestSubnet(stored *StoredMetadata) (*network.NetworkConfig, error) {
+	if !stored.usesPrivateSubnet() {
 		return nil, nil
 	}
 	if stored.MacOS != nil {
@@ -327,6 +344,10 @@ func (m *manager) applyVmnetNetwork(stored *StoredMetadata) (*network.NetworkCon
 		return nil, err
 	}
 	cfg := &network.NetworkConfig{MAC: stored.MAC, IP: stored.IP, Netmask: macOSGuestNetmask, Gateway: subnet.Addr().Next().String()}
+	if usesUserspaceNetwork(stored.HypervisorType) {
+		// firecracker-macos uses a /30. Keep the same address pair in our /29 slot.
+		cfg.Netmask = "255.255.255.252"
+	}
 	// Linux guests keep the configured DNS server, as on the shared NAT; macOS guests
 	// get theirs from vmnet's DHCP.
 	if stored.MacOS == nil {

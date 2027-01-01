@@ -117,9 +117,7 @@ type RuntimeRegistration struct {
 
 // RegisterRuntime registers a hypervisor backend in the capability registry.
 // Backends must register only on platforms where they can genuinely launch
-// VMs: the Linux backends (cloud-hypervisor, firecracker, qemu) register from
-// linux-only files, and vz registers from its darwin-only package. That keeps
-// RegisteredRuntimes truthful without a hand-maintained platform switch.
+// VMs. Platform-specific registration keeps RegisteredRuntimes truthful.
 func RegisterRuntime(t Type, reg RuntimeRegistration) {
 	if reg.Capabilities == nil {
 		panic(fmt.Sprintf("hypervisor: RegisterRuntime(%s) requires a Capabilities resolver", t))
@@ -339,8 +337,8 @@ type Hypervisor interface {
 // Capabilities indicates which optional features a hypervisor supports.
 // Callers should check these before calling optional methods.
 type Capabilities struct {
-	// RequiresPerGuestVmnet indicates each networked guest needs a separate vmnet network.
-	RequiresPerGuestVmnet bool
+	// NetworkAttachment selects how the VMM connects a guest NIC.
+	NetworkAttachment NetworkAttachment
 
 	// SupportsMacOSBoot indicates the backend can cold-boot an imported macOS disk bundle.
 	SupportsMacOSBoot bool

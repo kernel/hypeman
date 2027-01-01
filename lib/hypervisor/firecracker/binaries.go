@@ -56,30 +56,38 @@ func getCustomBinaryPath() string {
 	return customBinaryPath
 }
 
-// checkLaunchPrerequisites verifies the launch prerequisites that
-// platform-gated registration cannot express. The default binaries ship
-// embedded in hypeman, but a configured hypervisor.firecracker_binary_path
-// override takes precedence over them on every launch (resolveBinaryPath),
-// so a missing or non-executable override means every launch fails and the
-// runtime must not report available. Used as the capability registry's
-// LaunchCheck; it is evaluated per registry read, so an override fixed after
-// startup is reflected without a restart.
+// Use the same preflight for the registry and launch. Only Linux ships an
+// embedded Firecracker; macOS always needs an explicit native binary.
 func checkLaunchPrerequisites() error {
-	path := getCustomBinaryPath()
-	if path == "" {
-		return nil
+	return validateBinaryOverride(getCustomBinaryPath())
+}
+
+func validateBinaryOverride(path string) error {
+	if runtime.GOOS == "darwin" {
+		if path == "" || runtime.GOARCH != "arm64" {
+			return fmt.Errorf("firecracker on macOS requires Apple Silicon and hypervisor.firecracker_binary_path")
+		}
+		if getJailerConfig().Enabled {
+			return fmt.Errorf("firecracker jailer is not supported on macOS")
+		}
 	}
-	if err := validateExecutable(path); err != nil {
-		return fmt.Errorf("invalid firecracker custom binary path %q: %w", path, err)
+	if path != "" {
+		if err := validateExecutable(path); err != nil {
+			return fmt.Errorf("invalid firecracker custom binary path %q: %w", path, err)
+		}
 	}
 	return nil
 }
 
 func resolveBinaryPath(p *paths.Paths, version string) (string, error) {
-	if path := getCustomBinaryPath(); path != "" {
-		if err := validateExecutable(path); err != nil {
-			return "", fmt.Errorf("invalid firecracker custom binary path %q: %w", path, err)
-		}
+	path := getCustomBinaryPath()
+	if err := validateBinaryOverride(path); err != nil {
+		return "", err
+	}
+	if runtime.GOOS == "darwin" {
+		return filepath.Abs(path)
+	}
+	if path != "" {
 		return path, nil
 	}
 

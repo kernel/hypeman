@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -39,6 +41,14 @@ func NewStarter() *Starter {
 var _ hypervisor.VMStarter = (*Starter)(nil)
 
 func (s *Starter) ValidateConfig(config hypervisor.VMConfig) error {
+	if runtime.GOOS == "darwin" {
+		if err := checkLaunchPrerequisites(); err != nil {
+			return err
+		}
+		if len(config.Networks) > 1 {
+			return fmt.Errorf("firecracker-macos supports one network interface")
+		}
+	}
 	return hypervisor.ValidateDirectRawConfig("firecracker", config)
 }
 
@@ -81,6 +91,13 @@ func (s *Starter) StartVM(ctx context.Context, p *paths.Paths, version string, s
 	binaryPath, err := s.GetBinaryPath(p, version)
 	if err != nil {
 		return 0, nil, fmt.Errorf("resolve firecracker binary: %w", err)
+	}
+	if runtime.GOOS == "darwin" && len(config.Networks) > 0 {
+		config.Networks = slices.Clone(config.Networks)
+		config.Networks[0].TAPDevice = networkDevice
+		if err := writeNetwork(filepath.Dir(socketPath), config.Networks[0].IP); err != nil {
+			return 0, nil, err
+		}
 	}
 	bootConfig := config
 	var jl *jailLaunch
@@ -318,8 +335,13 @@ func startProcess(binaryPath string, socketPath string, jl *jailLaunch) (int, er
 	} else {
 		cmd = exec.Command(binaryPath, "--api-sock", socketPath)
 	}
-	// The jailer clears its environment before exec'ing firecracker, so this
-	// only reaches an unjailed firecracker.
+	if runtime.GOOS == "darwin" {
+		if !filepath.IsAbs(instanceDir) {
+			return 0, fmt.Errorf("firecracker-macos requires an absolute data_dir")
+		}
+		cmd.Dir = instanceDir
+	}
+	// The jailer clears its environment before exec'ing firecracker.
 	cmd.Env = hypervisor.ProcessEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout = vmmLogFile

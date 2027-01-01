@@ -207,9 +207,9 @@ func (m *manager) deleteInstanceWithOptions(
 		}
 	}
 
-	// 8. Hold a vmnet guest's address before its data goes, so it is not reused while
+	// 8. Hold a private subnet guest's address before its data goes, so it is not reused while
 	// ingress may still route to it.
-	if stored.usesVmnetNetwork() {
+	if stored.usesPrivateSubnet() {
 		if err := m.releaseMacOSAddress(id, stored.IP); err != nil {
 			return fmt.Errorf("release macOS guest address: %w", err)
 		}

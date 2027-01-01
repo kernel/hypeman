@@ -126,6 +126,15 @@ type DiskConfig struct {
 	IOBurstBps int64    // Burst I/O rate in bytes/sec (0 = same as IOBps)
 }
 
+// NetworkAttachment selects the host endpoint behind a guest NIC.
+type NetworkAttachment uint8
+
+const (
+	AttachmentTAP NetworkAttachment = iota
+	AttachmentVMNet
+	AttachmentUserspace
+)
+
 // NetworkConfig represents a network interface attached to the VM
 type NetworkConfig struct {
 	TAPDevice string

@@ -136,7 +136,7 @@ func (m *manager) restoreInstance(
 			m.unregisterEgressProxyInstance(ctx, id)
 			proxyRegistered = false
 		}
-		if stored.usesVmnetNetwork() {
+		if stored.usesPrivateSubnet() {
 			m.forgetMacOSAddress(id)
 			return
 		}
@@ -152,20 +152,18 @@ func (m *manager) restoreInstance(
 		}
 	}
 
-	// 4. Recreate or allocate network if network enabled. A vmnet guest keeps the MAC
-	// in its saved configuration and its own vmnet network, so no TAP is allocated. A
-	// Linux vz fork has no address yet: it gets one, its snapshot config is pointed at
-	// the new network, and its guest is reconfigured after resume.
-	if stored.Vmnet && stored.IP == "" {
-		netConfig, err := m.applyVmnetNetwork(stored)
+	// 4. A Linux fork on a private subnet keeps its saved MAC. Allocate its
+	// new address before loading the snapshot and reconfigure eth0 after resume.
+	if stored.MacOS == nil && stored.usesPrivateSubnet() && stored.IP == "" {
+		netConfig, err := m.applyGuestSubnet(stored)
 		if err != nil {
-			return nil, fmt.Errorf("assign vmnet guest network: %w", err)
+			return nil, fmt.Errorf("assign guest subnet: %w", err)
 		}
 		if _, err := starter.PrepareFork(ctx, hypervisor.ForkPrepareRequest{
 			SnapshotConfigPath: m.paths.InstanceSnapshotConfig(id),
 			VsockCID:           stored.VsockCID,
 			VsockSocket:        stored.VsockSocket,
-			Network:            &hypervisor.ForkNetworkConfig{IP: netConfig.IP, MAC: netConfig.MAC, Netmask: netConfig.Netmask, Vmnet: true},
+			Network:            &hypervisor.ForkNetworkConfig{IP: netConfig.IP, MAC: netConfig.MAC, Netmask: netConfig.Netmask, Vmnet: stored.Vmnet},
 		}); err != nil {
 			releaseNetwork()
 			return nil, fmt.Errorf("rewrite snapshot config: %w", err)
@@ -598,7 +596,7 @@ func writeGuestProxyHost(ctx context.Context, dialer hypervisor.VsockDialer, gat
 // proxy through.
 func (m *manager) restoreProxyNetworkConfig(ctx context.Context, stored *StoredMetadata) (*network.NetworkConfig, error) {
 	if stored.Vmnet {
-		return m.applyVmnetNetwork(stored)
+		return m.applyGuestSubnet(stored)
 	}
 	alloc, err := m.networkManager.GetAllocation(ctx, stored.Id)
 	if err != nil {

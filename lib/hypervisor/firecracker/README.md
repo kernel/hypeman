@@ -9,7 +9,7 @@ This package implements Firecracker support behind the common `lib/hypervisor` i
 
 ## Binaries
 
-Like Cloud Hypervisor, Firecracker binaries are embedded and extracted into `data_dir` at runtime.
+On Linux, Firecracker binaries are embedded and extracted into `data_dir` at runtime.
 
 - Embedded source path: `lib/hypervisor/firecracker/binaries/firecracker/<version>/<arch>/firecracker`
 - Download helper: `make download-firecracker-binaries`
@@ -17,7 +17,30 @@ Like Cloud Hypervisor, Firecracker binaries are embedded and extracted into `dat
 
 Multiple versions are embedded so snapshots can be restored with the Firecracker version recorded in their instance metadata. `defaultVersion` in `binaries.go` controls the version used for new instances; changing it does not migrate running or standby instances.
 
-## Jailer (optional, prototype)
+## Apple Silicon (experimental)
+
+For trusted local Linux/arm64 workloads only. Install [firecracker-macos](https://github.com/exoharness/firecracker-macos)
+(tested with `v1.19.0-2`) and set `hypervisor.firecracker_binary_path` to its absolute path.
+Use an absolute `data_dir` short enough for Unix sockets. Request `hypervisor: firecracker`
+on the instance; VZ can remain the default. The port has no jailer or seccomp filters.
+
+Each networked instance gets a /30 inside a slot from `network.macos_subnet_cidr`.
+The VMM reads `net/tap0` in its instance directory. Outbound IPv4 TCP and UDP use
+host sockets; use a public DNS resolver. The guest IP is **not** host-routable.
+Use `Instance.DialGuestTCP(ctx, port)` for host access. HTTP and TCP probes use this
+path too. Do not expose `net/tap0.sock` to clients: it also controls firewall rules.
+Caddy ingress, inbound UDP forwarding and `network.egress` are not supported.
+
+Use a guest agent for networked standby forks. Snapshots are local to the Mac and
+not compatible with Linux Firecracker or VZ. To exercise boot, standby, snapshot
+fork, vsock exec and network probes after building the embedded binaries:
+
+```sh
+HYPEMAN_TEST_FIRECRACKER_MACOS=/absolute/path/to/firecracker \
+  go test -tags containers_image_openpgp ./lib/instances -run '^TestFirecrackerDarwin$' -count=1
+```
+
+## Jailer (optional, Linux only, prototype)
 
 `hypervisor.firecracker_jailer.enabled` runs each VM's firecracker under the
 `jailer` as `uid`/`gid`, in a chroot at `<instance>/jail/<firecracker binary>/vm/root`.

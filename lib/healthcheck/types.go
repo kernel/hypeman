@@ -1,6 +1,10 @@
 package healthcheck
 
-import "time"
+import (
+	"context"
+	"net"
+	"time"
+)
 
 const (
 	StateInitializing = "Initializing"
@@ -76,6 +80,7 @@ type StatusSnapshot struct {
 }
 
 type Instance struct {
+	DialTCP         func(context.Context, uint16) (net.Conn, error) `json:"-"`
 	ID              string
 	Name            string
 	State           string

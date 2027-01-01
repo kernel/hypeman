@@ -52,7 +52,20 @@ func (r DefaultProbeRunner) checkHTTP(ctx context.Context, inst Instance, check 
 	}
 
 	client := r.HTTPClient
-	if client == nil {
+	if inst.DialTCP != nil {
+		client = &http.Client{
+			Transport: &http.Transport{
+				DisableKeepAlives: true,
+				DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
+					// Follow redirects only within the guest endpoint this dialer serves.
+					if address != u.Host {
+						return nil, fmt.Errorf("health check redirected outside %s", u.Host)
+					}
+					return inst.DialTCP(ctx, check.Port)
+				},
+			},
+		}
+	} else if client == nil {
 		client = http.DefaultClient
 	}
 	resp, err := client.Do(req)
@@ -75,8 +88,14 @@ func (r DefaultProbeRunner) checkTCP(ctx context.Context, inst Instance, check T
 		return ProbeResult{Success: false, Error: "instance has no network address"}
 	}
 
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(inst.IP, strconv.Itoa(int(check.Port))))
+	var conn net.Conn
+	var err error
+	if inst.DialTCP != nil {
+		conn, err = inst.DialTCP(ctx, check.Port)
+	} else {
+		var dialer net.Dialer
+		conn, err = dialer.DialContext(ctx, "tcp", net.JoinHostPort(inst.IP, strconv.Itoa(int(check.Port))))
+	}
 	if err != nil {
 		return ProbeResult{Success: false, Error: err.Error()}
 	}

@@ -339,7 +339,7 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 	if source.State == StateStandby {
 		snapshotConfigPath := m.paths.InstanceSnapshotConfig(forkID)
 		netCfg := (*hypervisor.ForkNetworkConfig)(nil)
-		if forkMeta.NetworkEnabled {
+		if forkMeta.usesLinuxNetwork() {
 			netCfg = &hypervisor.ForkNetworkConfig{TAPDevice: network.GenerateTAPName(forkID)}
 		}
 		prepareResult, err := prepareForkWithAliasReadLock(ctx, starter, hypervisor.ForkPrepareRequest{
@@ -666,32 +666,31 @@ func cloneStoredMetadataWithoutPendingStandbyCompression(src StoredMetadata) Sto
 }
 
 // checkForkFromMemory refuses forks of a guest's memory that could not use their own
-// vmnet network: only the guest agent can give the fork its address, and the processes
+// subnet: only the guest agent can give the fork its address, and the processes
 // of an egress guest on the shared NAT have the proxy's address there.
 func (s *StoredMetadata) checkForkFromMemory() error {
-	if !s.isNetworkedVZLinux() {
+	if !s.forkNeedsSubnet() {
 		return nil
 	}
 	if s.SkipGuestAgent {
-		return fmt.Errorf("%w: a networked vz guest without the guest agent can be forked only while stopped", ErrNotSupported)
+		return fmt.Errorf("%w: a networked guest without the guest agent can be forked only while stopped", ErrNotSupported)
 	}
-	if !s.Vmnet && s.NetworkEgress != nil && s.NetworkEgress.Enabled {
+	if s.isNetworkedVZLinux() && !s.Vmnet && s.NetworkEgress != nil && s.NetworkEgress.Enabled {
 		return fmt.Errorf("%w: this guest uses the egress proxy on the shared NAT; stop and start it before forking it from memory", ErrNotSupported)
 	}
 	return nil
 }
 
 // clearForkNetworkIdentity clears a fork's inherited network identity. A stopped fork
-// gets a new one on start, and a standby fork's restore allocates one. A vz machine
-// state restores only with the NIC MAC it was saved with, so a vz standby fork keeps
-// the MAC and moves to its own vmnet network.
+// gets a new one on start. A private subnet lets a standby fork keep the
+// saved NIC MAC (required by VZ) while getting a fresh address on restore.
 func clearForkNetworkIdentity(fork *StoredMetadata, fromStandby bool) {
 	if !fork.NetworkEnabled {
 		return
 	}
 	fork.moveToVmnet()
 	fork.IP = ""
-	if !fromStandby || !fork.isNetworkedVZLinux() {
+	if !fromStandby || !fork.forkNeedsSubnet() {
 		fork.MAC = ""
 	}
 }

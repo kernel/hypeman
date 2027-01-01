@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -55,8 +56,13 @@ func (f *Firecracker) Capabilities() hypervisor.Capabilities {
 }
 
 func capabilities() hypervisor.Capabilities {
+	attachment := hypervisor.AttachmentTAP
+	if runtime.GOOS == "darwin" {
+		attachment = hypervisor.AttachmentUserspace
+	}
 	return hypervisor.Capabilities{
-		SupportsSnapshot: true,
+		NetworkAttachment: attachment,
+		SupportsSnapshot:  true,
 		// PrepareFork persists restore metadata overrides for forks (fork.go).
 		SupportsFork:                  true,
 		SupportsHotplugMemory:         false,

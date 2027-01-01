@@ -3,6 +3,7 @@ package firecracker
 import (
 	"context"
 	"path/filepath"
+	"runtime"
 
 	"github.com/kernel/hypeman/lib/hypervisor"
 )
@@ -32,6 +33,11 @@ func (s *Starter) PrepareFork(ctx context.Context, req hypervisor.ForkPrepareReq
 
 	changed := false
 	result := hypervisor.ForkPrepareResult{}
+	if runtime.GOOS == "darwin" && req.Network != nil && req.Network.IP != "" {
+		if err := writeNetwork(instanceDir, req.Network.IP); err != nil {
+			return result, err
+		}
+	}
 	if req.Network != nil && req.Network.TAPDevice != "" {
 		if len(meta.NetworkOverrides) == 0 {
 			meta.NetworkOverrides = []networkOverride{{
