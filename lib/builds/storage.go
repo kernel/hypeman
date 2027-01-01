@@ -1,6 +1,7 @@
 package builds
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -220,7 +221,12 @@ func writeLog(p *paths.Paths, id string, data []byte) error {
 		return err
 	}
 
+	// Usually nothing was dropped and the file is already complete. Leave it alone
+	// then: truncating it makes the tail -f in StreamBuildEvents print it all again.
 	logPath := p.BuildLog(id)
+	if current, err := os.ReadFile(logPath); err == nil && bytes.Equal(current, data) {
+		return nil
+	}
 	return os.WriteFile(logPath, data, 0644)
 }
 

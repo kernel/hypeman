@@ -70,3 +70,22 @@ func TestBuildMetadataReadWrite_MetadataRoundTrip(t *testing.T) {
 	loaded.Tags["team"] = "mutated"
 	require.Equal(t, "backend", build.Tags["team"])
 }
+
+// A follower's tail -f prints a truncated log again, so a complete one is not rewritten.
+func TestWriteLogLeavesCompleteLogAlone(t *testing.T) {
+	p := paths.New(t.TempDir())
+	require.NoError(t, appendLog(p, "build", []byte("line1\n")))
+	streamed := time.Now().Add(-time.Hour).Truncate(time.Second)
+	require.NoError(t, os.Chtimes(p.BuildLog("build"), streamed, streamed))
+
+	require.NoError(t, writeLog(p, "build", []byte("line1\n")))
+	info, err := os.Stat(p.BuildLog("build"))
+	require.NoError(t, err)
+	require.True(t, info.ModTime().Equal(streamed), "a complete log was rewritten")
+
+	// line2 was dropped from the stream
+	require.NoError(t, writeLog(p, "build", []byte("line1\nline2\n")))
+	data, err := readLog(p, "build")
+	require.NoError(t, err)
+	require.Equal(t, "line1\nline2\n", string(data))
+}
