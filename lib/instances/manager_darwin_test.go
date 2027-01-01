@@ -83,8 +83,9 @@ var vzTestGuestPoolSeq atomic.Uint32
 // default pool, so parallel tests never ask vmnet for the same subnet, and they stay
 // clear of a hypeman on the same host, which assigns from the bottom.
 func nextVZTestGuestPool() netip.Prefix {
-	offset := (vzTestGuestPoolSeq.Add(1) - 1) % 32 * 64
-	return netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 136 + byte(offset/256), byte(offset % 256)}), 26)
+	// Only the first two /26s of each /24 have usable vmnet subnets.
+	i := (vzTestGuestPoolSeq.Add(1) - 1) % 16
+	return netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 136 + byte(i/2), byte(i%2) * 64}), 26)
 }
 
 // vzExecCommand runs a command in the guest via vsock exec.

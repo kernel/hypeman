@@ -84,6 +84,9 @@ hypervisor:
 # network (macOS 26 and later):
 # - A /29 from network.macos_subnet_cidr; the host is its first address, which is
 #   also the guest's gateway, and the guest gets the second
+# - vmnet can drop the /29 from its packet filter rule for 15-character network
+#   addresses. Hypeman skips those networks, leaving 208 usable /29s in the
+#   default pool. A non-overlapping pool under 10.0.0.0/8 avoids this limit.
 # - The guest keeps its address through stop and standby; a fork gets its own
 # - Linux guests started on VZ's shared NAT (192.168.64.0/24) by an older hypeman
 #   move to a pool address at their next cold start
