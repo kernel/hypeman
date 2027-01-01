@@ -54,7 +54,9 @@ func TestMacOSAddressAssignment(t *testing.T) {
 	require.NoError(t, m.assignMacOSAddress(d))
 	require.Equal(t, "192.168.128.26", d.IP, "a create in progress keeps its address before it is saved")
 
-	require.ErrorIs(t, m.assignMacOSAddress(networkedMacOSGuest("mac-e")), ErrInsufficientResources)
+	err := m.assignMacOSAddress(networkedMacOSGuest("mac-e"))
+	require.ErrorIs(t, err, ErrInsufficientResources)
+	require.ErrorContains(t, err, "no free macOS guest network")
 
 	require.NoError(t, m.assignMacOSAddress(c))
 	require.Equal(t, "192.168.128.18", c.IP, "a guest keeps the address it has")
@@ -84,7 +86,9 @@ func TestMacOSAddressSkipsBrokenVmnetIsolationRules(t *testing.T) {
 	require.Equal(t, "192.168.129.2", fork.IP, "skip .104/29 through .248/29")
 
 	m = macOSNetworkTestManager(t, "192.168.128.128/25", &now)
-	require.ErrorIs(t, m.assignMacOSAddress(networkedMacOSGuest("full")), ErrInsufficientResources)
+	err := m.assignMacOSAddress(networkedMacOSGuest("full"))
+	require.ErrorIs(t, err, ErrInsufficientResources)
+	require.ErrorContains(t, err, "vmnet skips every /29 in 192.168.128.128/25")
 
 	m = macOSNetworkTestManager(t, "192.168.88.128/25", &now)
 	guest := networkedMacOSGuest("short")
