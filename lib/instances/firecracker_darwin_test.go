@@ -4,7 +4,9 @@ package instances
 
 import (
 	"context"
+	"net"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,8 +15,28 @@ import (
 	"github.com/kernel/hypeman/lib/hypervisor/firecracker"
 	"github.com/kernel/hypeman/lib/paths"
 	snapshottest "github.com/kernel/hypeman/lib/snapshot/testsupport"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestFirecrackerSocketOwnerDarwin(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "fc owner-")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socket := filepath.Join(dir, hypervisor.SocketNameForType(hypervisor.TypeFirecracker))
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: socket})
+	require.NoError(t, err)
+	listener.SetUnlinkOnClose(false)
+	t.Cleanup(func() { listener.Close() })
+
+	pid, err := resolveLiveHypervisorPID(HypervisorProcessIdentity{}, socket)
+	require.NoError(t, err)
+	require.Equal(t, os.Getpid(), pid)
+	require.NoError(t, listener.Close())
+	pid, err = resolveLiveHypervisorPID(HypervisorProcessIdentity{}, socket)
+	require.NoError(t, err)
+	require.Zero(t, pid)
+}
 
 func TestFirecrackerDarwin(t *testing.T) {
 	bin := os.Getenv("HYPEMAN_TEST_FIRECRACKER_MACOS")
@@ -31,7 +53,8 @@ func TestFirecrackerDarwin(t *testing.T) {
 	src, err := mgr.CreateInstance(ctx, CreateInstanceRequest{
 		Name: "fc-src", Image: image, Hypervisor: hypervisor.TypeFirecracker,
 		Size: 512 << 20, OverlaySize: 512 << 20, Vcpus: 2, NetworkEnabled: true,
-		Cmd: []string{"sh", "-c", "mkdir -p /tmp/app; echo hello >/tmp/app/index.html; exec httpd -f -p 8080 -h /tmp"},
+		NetworkBandwidthDownload: 1_000_000,
+		Cmd:                      []string{"sh", "-c", "mkdir -p /tmp/app; echo hello >/tmp/app/index.html; exec httpd -f -p 8080 -h /tmp"},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = deleteTestInstanceNow(ctx, mgr, src.Id) })
@@ -59,15 +82,44 @@ func TestFirecrackerDarwin(t *testing.T) {
 	require.NoError(t, err)
 	child, err := mgr.ForkSnapshot(ctx, snap.Id, ForkSnapshotRequest{Name: "fc-copy", TargetState: StateRunning})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = deleteTestInstanceNow(ctx, mgr, child.Id) })
+	childDeleted := false
+	t.Cleanup(func() {
+		if !childDeleted {
+			_ = deleteTestInstanceNow(ctx, mgr, child.Id)
+		}
+	})
 	require.NotEqual(t, src.IP, child.IP)
 	out, status, err := vzExecCommand(ctx, child, "ip", "-4", "addr", "show", "eth0")
 	require.NoError(t, err)
 	require.Zero(t, status)
 	require.Contains(t, out, child.IP+"/30")
 	check(child)
+	download := int64(10_000_000)
+	_, err = mgr.UpdateInstance(ctx, src.Id, UpdateInstanceRequest{NetworkBandwidthDownload: &download})
+	require.NoError(t, err)
 	restored, err := mgr.RestoreInstance(ctx, src.Id)
 	require.NoError(t, err)
+	assert.Equal(t, download, firecrackerRxLimit(t, restored.SocketPath))
 	check(restored)
 	check(child)
+
+	// Simulate losing the recorded PID between VMM launch and metadata save.
+	forgetPID := func(inst *Instance) int {
+		t.Helper()
+		meta, err := mgr.loadMetadata(inst.Id)
+		require.NoError(t, err)
+		require.NotNil(t, meta.HypervisorPID)
+		pid := *meta.HypervisorPID
+		meta.HypervisorProcessIdentity.Clear()
+		require.NoError(t, mgr.saveMetadata(meta))
+		return pid
+	}
+	pid := forgetPID(restored)
+	_, err = mgr.StopInstance(ctx, restored.Id, StopInstanceRequest{})
+	require.NoError(t, err)
+	assert.False(t, ProcessExists(pid), "stop left Firecracker running")
+	pid = forgetPID(child)
+	require.NoError(t, deleteTestInstanceNow(ctx, mgr, child.Id))
+	childDeleted = true
+	assert.False(t, ProcessExists(pid), "delete left Firecracker running")
 }

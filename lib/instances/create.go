@@ -111,7 +111,7 @@ func (m *manager) createInstance(
 		hvType = m.defaultHypervisor
 	}
 	if usesUserspaceNetwork(hvType) && req.NetworkEgress != nil && req.NetworkEgress.Enabled {
-		return nil, fmt.Errorf("%w: network.egress requires a host-routable guest address", ErrNotSupported)
+		return nil, fmt.Errorf("%w: network.egress requires a host-routable guest address", ErrInvalidRequest)
 	}
 	starter, starterErr := m.getVMStarter(hvType)
 	if starterErr == nil {

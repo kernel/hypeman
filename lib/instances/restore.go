@@ -351,7 +351,7 @@ func (m *manager) restoreInstance(
 	// The snapshot carries the VMM's network limiters from when it was taken;
 	// re-apply only when the limits changed since then, or that is unknown.
 	limits := NetworkLimits{Download: stored.NetworkBandwidthDownload, Upload: stored.NetworkBandwidthUpload}
-	if stored.usesLinuxNetwork() && (stored.SnapshotNetworkLimits == nil || *stored.SnapshotNetworkLimits != limits) {
+	if stored.NetworkEnabled && (stored.SnapshotNetworkLimits == nil || *stored.SnapshotNetworkLimits != limits) {
 		if err := updateVMMNetworkRateLimits(ctx, hv, stored.NetworkBandwidthDownload, stored.NetworkBandwidthUpload); err != nil {
 			log.ErrorContext(ctx, "failed to apply network rate limits after restore", "instance_id", id, "error", err)
 			// Not every VMM supports a graceful Shutdown, so kill the restored process.

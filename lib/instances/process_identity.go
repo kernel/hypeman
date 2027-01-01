@@ -145,10 +145,14 @@ func resolveLiveHypervisorPID(id HypervisorProcessIdentity, socketPath string) (
 		}
 	}
 	if runtime.GOOS != "linux" {
-		if stored == 0 {
-			return vzShimOwner(socketPath)
+		if stored != 0 {
+			return stored, nil
 		}
-		return stored, nil
+		if filepath.Base(socketPath) == hypervisor.SocketNameForType(hypervisor.TypeFirecracker) {
+			pid, err := hypervisor.ResolveProcessPID(socketPath)
+			return classifyResolvedHypervisorOwner(socketPath, 0, pid, err)
+		}
+		return vzShimOwner(socketPath)
 	}
 	bootID := hostBootID()
 	if stored != 0 && id.HypervisorBootID != "" && bootID != "" && id.HypervisorBootID != bootID {
