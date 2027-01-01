@@ -3,6 +3,8 @@ package firecracker
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
@@ -43,6 +45,12 @@ func TestParseVersion(t *testing.T) {
 	_, err = parseVersion("unknown")
 	require.ErrorContains(t, err, "unsupported firecracker version")
 
+	if runtime.GOOS == "darwin" {
+		_, err = parseVersion(string(V1_17_0))
+		require.ErrorContains(t, err, "unsupported firecracker version")
+		return
+	}
+
 	version, err = parseVersion("v1.14.2")
 	require.NoError(t, err)
 	assert.Equal(t, V1_14_2, version)
@@ -65,8 +73,8 @@ func TestResolveEmbeddedBinaryVersions(t *testing.T) {
 
 	for _, version := range supportedVersions {
 		t.Run(string(version), func(t *testing.T) {
-			embeddedPath := filepath.ToSlash(filepath.Join("binaries", "firecracker", string(version), arch, "firecracker"))
-			if _, err := binaryFS.ReadFile(embeddedPath); err != nil {
+			embeddedPath := filepath.ToSlash(filepath.Join(binaryRoot, "firecracker", string(version), arch, "firecracker"))
+			if _, err := binaryFS.ReadFile(embeddedPath); err != nil && runtime.GOOS != "darwin" {
 				t.Skipf("embedded binary %s not present in this checkout", embeddedPath)
 			}
 
@@ -74,7 +82,8 @@ func TestResolveEmbeddedBinaryVersions(t *testing.T) {
 			require.NoError(t, err)
 			detected, err := detectVersion(path)
 			require.NoError(t, err)
-			assert.Equal(t, string(version), detected)
+			upstream, _, _ := strings.Cut(string(version), "-")
+			assert.Equal(t, upstream, detected)
 		})
 	}
 }
@@ -85,8 +94,8 @@ func TestResolveBinaryPathConcurrentExtraction(t *testing.T) {
 
 	arch, err := normalizeArch()
 	require.NoError(t, err)
-	embeddedPath := filepath.ToSlash(filepath.Join("binaries", "firecracker", string(defaultVersion), arch, "firecracker"))
-	if _, err := binaryFS.ReadFile(embeddedPath); err != nil {
+	embeddedPath := filepath.ToSlash(filepath.Join(binaryRoot, "firecracker", string(defaultVersion), arch, "firecracker"))
+	if _, err := binaryFS.ReadFile(embeddedPath); err != nil && runtime.GOOS != "darwin" {
 		t.Skipf("embedded binary %s not present in this checkout", embeddedPath)
 	}
 

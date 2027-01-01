@@ -1,7 +1,6 @@
 package firecracker
 
 import (
-	"embed"
 	"errors"
 	"fmt"
 	"os"
@@ -22,17 +21,6 @@ const (
 	V1_16_1 Version = "v1.16.1"
 	V1_17_0 Version = "v1.17.0"
 )
-
-const defaultVersion = V1_17_0
-
-var supportedVersions = []Version{
-	V1_14_2,
-	V1_16_1,
-	V1_17_0,
-}
-
-//go:embed binaries
-var binaryFS embed.FS
 
 var (
 	customBinaryPathMu sync.RWMutex
@@ -56,16 +44,15 @@ func getCustomBinaryPath() string {
 	return customBinaryPath
 }
 
-// Use the same preflight for the registry and launch. Only Linux ships an
-// embedded Firecracker; macOS always needs an explicit native binary.
+// Use the same preflight for the registry and launch.
 func checkLaunchPrerequisites() error {
 	return validateBinaryOverride(getCustomBinaryPath())
 }
 
 func validateBinaryOverride(path string) error {
 	if runtime.GOOS == "darwin" {
-		if path == "" || runtime.GOARCH != "arm64" {
-			return fmt.Errorf("firecracker on macOS requires Apple Silicon and hypervisor.firecracker_binary_path")
+		if runtime.GOARCH != "arm64" {
+			return fmt.Errorf("firecracker on macOS requires Apple Silicon")
 		}
 		if getJailerConfig().Enabled {
 			return fmt.Errorf("firecracker jailer is not supported on macOS")
@@ -84,10 +71,10 @@ func resolveBinaryPath(p *paths.Paths, version string) (string, error) {
 	if err := validateBinaryOverride(path); err != nil {
 		return "", err
 	}
-	if runtime.GOOS == "darwin" {
-		return filepath.Abs(path)
-	}
 	if path != "" {
+		if runtime.GOOS == "darwin" {
+			return filepath.Abs(path)
+		}
 		return path, nil
 	}
 
@@ -144,7 +131,7 @@ func extractBinary(p *paths.Paths, version Version, name string) (string, error)
 		return "", err
 	}
 
-	embeddedPath := filepath.ToSlash(filepath.Join("binaries", "firecracker", string(version), arch, name))
+	embeddedPath := filepath.ToSlash(filepath.Join(binaryRoot, "firecracker", string(version), arch, name))
 	extractPath := filepath.Join(filepath.Dir(p.FirecrackerBinary(string(version), arch)), name)
 
 	if err := validateExecutable(extractPath); err == nil {

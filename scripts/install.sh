@@ -423,7 +423,9 @@ fi
 # Create config file (if it doesn't exist)
 # =============================================================================
 
+FRESH_INSTALL=false
 if [ ! -f "$CONFIG_FILE" ]; then
+    FRESH_INSTALL=true
     info "Generating JWT secret..."
     JWT_SECRET=$(openssl rand -hex 32)
 
@@ -810,6 +812,14 @@ CLIEOF
         fi
         chmod 600 "$CLI_CONFIG_FILE"
         info "CLI configured at ${CLI_CONFIG_FILE}"
+
+        # On first boot the server prepares the guest kernels before it listens.
+        if [ "$OS" = "darwin" ] && [ "$FRESH_INSTALL" = true ]; then
+            info "Waiting for the local API..."
+            curl -fs --noproxy '*' --retry-connrefused --retry 180 --retry-delay 1 \
+                --retry-max-time 180 --max-time 3 "http://localhost:${CLI_PORT}/health" -o /dev/null || \
+                error "Hypeman did not become ready. Check ${DATA_DIR}/logs/hypeman.log"
+        fi
     else
         info "CLI config already exists at ${CLI_CONFIG_FILE}, skipping..."
     fi

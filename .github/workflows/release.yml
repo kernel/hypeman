@@ -66,6 +66,8 @@ jobs:
           cp bin/hypeman "${STAGE}/hypeman-api"
           cp bin/hypeman-token "${STAGE}/hypeman-token"
           cp config.example.darwin.yaml "${STAGE}/"
+          mkdir "${STAGE}/firecracker-macos"
+          cp lib/hypervisor/firecracker/darwin/firecracker/*/aarch64/{LICENSE,LICENSE-BSD-3-Clause,NOTICE,THIRD-PARTY} "${STAGE}/firecracker-macos/"
           ARCHIVE="hypeman_${VERSION}_darwin_arm64.tar.gz"
           tar -czf "${ARCHIVE}" -C "${STAGE}" .
           gh release upload "${GITHUB_REF_NAME}" "${ARCHIVE}" --clobber

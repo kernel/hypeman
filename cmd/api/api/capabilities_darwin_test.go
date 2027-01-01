@@ -40,7 +40,7 @@ func TestRegisteredRuntimesDarwin(t *testing.T) {
 	registered := hypervisor.RegisteredRuntimes()
 	require.Len(t, registered, 2)
 	require.Equal(t, hypervisor.TypeFirecracker, registered[0].Type)
-	require.False(t, registered[0].Available())
+	require.True(t, registered[0].Available())
 	require.Equal(t, hypervisor.TypeVZ, registered[1].Type)
 
 	for _, linuxOnly := range []hypervisor.Type{

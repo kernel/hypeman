@@ -44,6 +44,12 @@ This installs the Hypeman server, CLI, and token tool. The installer:
 
 No environment variables needed -- just run `hypeman` commands immediately after install.
 
+On Apple Silicon, the macOS release includes [firecracker-macos](lib/hypervisor/firecracker/README.md#apple-silicon-experimental) for trusted Linux/arm64 development. No separate VMM install or configuration is needed:
+
+```bash
+hypeman run --hypervisor fc nginx:alpine
+```
+
 ## Usage
 
 ```bash
@@ -144,8 +150,9 @@ For all available commands, run `hypeman --help`.
 - **erofs-utils** provides `mkfs.erofs` for converting OCI images into VM disks.
 
 ### macOS
-**macOS 11.0+** on Apple Silicon. Uses Apple's Virtualization.framework via the `vz` hypervisor.
-Install Rosetta to run `linux/amd64` images on Apple Silicon:
+Apple Silicon with the Xcode Command Line Tools, Docker CLI, Caddy and e2fsprogs.
+The installer defaults to `vz`. The optional embedded Firecracker backend requires macOS 15+ and does not support Rosetta.
+Install Rosetta to run `linux/amd64` images with `vz`:
 
 ```bash
 softwareupdate --install-rosetta --agree-to-license

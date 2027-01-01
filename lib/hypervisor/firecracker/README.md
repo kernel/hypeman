@@ -15,14 +15,23 @@ On Linux, Firecracker binaries are embedded and extracted into `data_dir` at run
 - Download helper: `make download-firecracker-binaries`
 - Runtime override: `hypervisor.firecracker_binary_path` (uses external binary instead of embedded)
 
-Multiple versions are embedded so snapshots can be restored with the Firecracker version recorded in their instance metadata. `defaultVersion` in `binaries.go` controls the version used for new instances; changing it does not migrate running or standby instances.
+Multiple versions are embedded so snapshots can be restored with the Firecracker version recorded in their instance metadata. The platform-specific `defaultVersion` controls the version used for new instances; changing it does not migrate running or standby instances.
 
 ## Apple Silicon (experimental)
 
-For trusted local Linux/arm64 workloads only. Install [firecracker-macos](https://github.com/exoharness/firecracker-macos)
-(tested with `v1.19.0-2`) and set `hypervisor.firecracker_binary_path` to its absolute path.
-Use an absolute `data_dir` short enough for Unix sockets. Request `hypervisor: firecracker`
-on the instance; VZ can remain the default. The port has no jailer or seccomp filters.
+For trusted local Linux/arm64 workloads only. The port has no jailer or seccomp filters.
+On macOS 15+ with the [usual prerequisites](../../../README.md#macos):
+
+```sh
+curl -fsSL https://get.hypeman.sh | bash
+hypeman run --hypervisor fc nginx:alpine
+```
+
+The Darwin build verifies and embeds [firecracker-macos](https://github.com/exoharness/firecracker-macos)
+`v1.19.0-2`. The server extracts it under `data_dir` on first use, without a runtime
+VMM download. Use an absolute `data_dir` short enough for Unix sockets. The installer
+keeps VZ as the default. API clients select `hypervisor: firecracker` per instance.
+Set `hypervisor.firecracker_binary_path` only to override the embedded binary.
 
 Each networked instance gets a /30 inside a slot from `network.macos_subnet_cidr`.
 The VMM reads `net/tap0` in its instance directory. Outbound IPv4 TCP and UDP use
@@ -36,8 +45,8 @@ not compatible with Linux Firecracker or VZ. To exercise boot, standby, snapshot
 fork, vsock exec and network probes after building the embedded binaries:
 
 ```sh
-HYPEMAN_TEST_FIRECRACKER_MACOS=/absolute/path/to/firecracker \
-  go test -tags containers_image_openpgp ./lib/instances -run '^TestFirecrackerDarwin$' -count=1
+make build-darwin
+go test -tags containers_image_openpgp ./lib/instances -run '^TestFirecrackerDarwin$' -count=1
 ```
 
 ## Jailer (optional, Linux only, prototype)

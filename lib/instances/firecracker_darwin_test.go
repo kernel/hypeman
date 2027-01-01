@@ -12,7 +12,6 @@ import (
 
 	"github.com/kernel/hypeman/lib/healthcheck"
 	"github.com/kernel/hypeman/lib/hypervisor"
-	"github.com/kernel/hypeman/lib/hypervisor/firecracker"
 	"github.com/kernel/hypeman/lib/paths"
 	snapshottest "github.com/kernel/hypeman/lib/snapshot/testsupport"
 	"github.com/stretchr/testify/assert"
@@ -39,12 +38,9 @@ func TestFirecrackerSocketOwnerDarwin(t *testing.T) {
 }
 
 func TestFirecrackerDarwin(t *testing.T) {
-	bin := os.Getenv("HYPEMAN_TEST_FIRECRACKER_MACOS")
-	if bin == "" {
-		t.Skip("set HYPEMAN_TEST_FIRECRACKER_MACOS to a firecracker-macos binary")
+	if testing.Short() {
+		t.Skip("boots a Firecracker VM")
 	}
-	firecracker.SetCustomBinaryPath(bin)
-	t.Cleanup(func() { firecracker.SetCustomBinaryPath("") })
 	mgr, dir := setupVZTestManager(t)
 	ctx := context.Background()
 	image := integrationTestImageRef(t, "docker.io/library/busybox:1.37.0")
