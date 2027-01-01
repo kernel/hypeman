@@ -178,7 +178,7 @@ func TestDeleteStopsMacOSShimBeforeKilling(t *testing.T) {
 
 func TestSharedNATGuestNetwork(t *testing.T) {
 	typ := hypervisor.Type("shared-nat-test")
-	hypervisor.RegisterCapabilities(typ, hypervisor.Capabilities{RequiresPerGuestVmnet: true})
+	hypervisor.RegisterCapabilities(typ, hypervisor.Capabilities{NetworkAttachment: hypervisor.AttachmentVMNet})
 	guest := func() StoredMetadata {
 		return StoredMetadata{HypervisorType: typ, NetworkEnabled: true, IP: "192.168.64.85", MAC: "02:00:00:00:00:01"}
 	}
@@ -205,4 +205,21 @@ func TestSharedNATGuestNetwork(t *testing.T) {
 	require.ErrorIs(t, egress.checkForkFromMemory(), ErrNotSupported)
 	egress.Vmnet = true
 	require.NoError(t, egress.checkForkFromMemory())
+}
+
+func TestUserspaceForkNetwork(t *testing.T) {
+	typ := hypervisor.Type("userspace-test")
+	hypervisor.RegisterCapabilities(typ, hypervisor.Capabilities{NetworkAttachment: hypervisor.AttachmentUserspace})
+	src := StoredMetadata{HypervisorType: typ, NetworkEnabled: true, IP: "192.168.128.2", MAC: "02:00:00:00:00:01"}
+	require.False(t, src.usesLinuxNetwork())
+	require.False(t, src.usesVmnetNetwork())
+	require.True(t, src.usesPrivateSubnet())
+	child := src
+	clearForkNetworkIdentity(&child, true)
+	require.Empty(t, child.IP)
+	require.Equal(t, src.MAC, child.MAC)
+	child.SkipGuestAgent = true
+	require.ErrorIs(t, child.checkForkFromMemory(), ErrNotSupported)
+	clearForkNetworkIdentity(&child, false)
+	require.Empty(t, child.MAC)
 }

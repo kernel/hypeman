@@ -215,6 +215,13 @@ pass "hypeman stop works"
 $HYPEMAN_CMD rm "$E2E_VM_NAME" || fail "hypeman rm failed"
 pass "hypeman rm works"
 
+if [ "$OS" = "darwin" ]; then
+    $HYPEMAN_CMD run --hypervisor fc --name e2e-fc "$E2E_IMAGE" || fail "embedded Firecracker launch failed"
+    $HYPEMAN_CMD wait e2e-fc --state Running --timeout 30s || fail "Firecracker guest did not start"
+    $HYPEMAN_CMD rm -f e2e-fc || fail "removing Firecracker guest failed"
+    pass "embedded Firecracker works without a binary override"
+fi
+
 # Build a real image through the installed CLI. This exercises provider wiring,
 # the VZ builder VM, guest-to-host registry access, and the resulting image.
 E2E_BUILD_VM_NAME="e2e-build-test-vm"

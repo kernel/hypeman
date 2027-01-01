@@ -10,12 +10,9 @@ import (
 	"time"
 )
 
-// Each networked macOS guest gets its own vmnet network: a /29 from the configured
-// pool, with the host at its first address and the guest at its second. vmnet's DHCP
-// leaves the router out of its replies on a /30, so the guest would have no default
-// route. The guest's
-// address is stored with the instance and kept through stop and standby, so it never
-// depends on vmnet's DHCP leases.
+// Reserve a /29 per guest, gateway first and guest second. vmnet's DHCP omits
+// the router on smaller subnets. Userspace networks use the first /30 of that
+// reservation. The address stays with the instance through stop and standby.
 const (
 	macOSGuestSubnetBits = 29
 	macOSGuestNetmask    = "255.255.255.248"
@@ -40,11 +37,11 @@ func macOSGuestSubnet(ip string) (netip.Prefix, error) {
 	return netip.PrefixFrom(addr, macOSGuestSubnetBits).Masked(), nil
 }
 
-// assignMacOSAddress gives a vmnet guest without an address the first free
+// assignMacOSAddress gives a guest without an address the first free
 // guest address in the pool. A guest that has one keeps it. Addresses held by other
 // instances, by creates in progress, or released within the reuse hold are skipped.
 func (m *manager) assignMacOSAddress(stored *StoredMetadata) error {
-	if !stored.usesVmnetNetwork() || stored.IP != "" {
+	if !stored.usesPrivateSubnet() || stored.IP != "" {
 		return nil
 	}
 	m.macOSAddressMu.Lock()

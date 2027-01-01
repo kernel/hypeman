@@ -1,7 +1,7 @@
 package firecracker
 
 import (
-	"embed"
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -22,17 +22,6 @@ const (
 	V1_16_1 Version = "v1.16.1"
 	V1_17_0 Version = "v1.17.0"
 )
-
-const defaultVersion = V1_17_0
-
-var supportedVersions = []Version{
-	V1_14_2,
-	V1_16_1,
-	V1_17_0,
-}
-
-//go:embed binaries
-var binaryFS embed.FS
 
 var (
 	customBinaryPathMu sync.RWMutex
@@ -56,29 +45,31 @@ func getCustomBinaryPath() string {
 	return customBinaryPath
 }
 
-// checkLaunchPrerequisites verifies the launch prerequisites that
-// platform-gated registration cannot express. The default binaries ship
-// embedded in hypeman, but a configured hypervisor.firecracker_binary_path
-// override takes precedence over them on every launch (resolveBinaryPath),
-// so a missing or non-executable override means every launch fails and the
-// runtime must not report available. Used as the capability registry's
-// LaunchCheck; it is evaluated per registry read, so an override fixed after
-// startup is reflected without a restart.
+// Use the same preflight for the registry and launch.
 func checkLaunchPrerequisites() error {
-	path := getCustomBinaryPath()
-	if path == "" {
-		return nil
+	return validateBinaryOverride(getCustomBinaryPath())
+}
+
+func validateBinaryOverride(path string) error {
+	if err := checkPlatform(path); err != nil {
+		return err
 	}
-	if err := validateExecutable(path); err != nil {
-		return fmt.Errorf("invalid firecracker custom binary path %q: %w", path, err)
+	if path != "" {
+		if err := validateExecutable(path); err != nil {
+			return fmt.Errorf("invalid firecracker custom binary path %q: %w", path, err)
+		}
 	}
 	return nil
 }
 
 func resolveBinaryPath(p *paths.Paths, version string) (string, error) {
-	if path := getCustomBinaryPath(); path != "" {
-		if err := validateExecutable(path); err != nil {
-			return "", fmt.Errorf("invalid firecracker custom binary path %q: %w", path, err)
+	path := getCustomBinaryPath()
+	if err := validateBinaryOverride(path); err != nil {
+		return "", err
+	}
+	if path != "" {
+		if runtime.GOOS == "darwin" {
+			return filepath.Abs(path)
 		}
 		return path, nil
 	}
@@ -128,6 +119,25 @@ func parseVersion(version string) (Version, error) {
 	return "", fmt.Errorf("unsupported firecracker version %q", version)
 }
 
+func embeddedBinaryPath(version Version, arch, name string) string {
+	return filepath.ToSlash(filepath.Join(binaryRoot, "firecracker", string(version), arch, name))
+}
+
+// The macOS port omits its revision from --version. Only pin that revision
+// when the override is the same build, not an arbitrary fork with the same version.
+func matchesEmbeddedFirecracker(path string) bool {
+	arch, err := normalizeArch()
+	if err != nil {
+		return false
+	}
+	embedded, err := binaryFS.ReadFile(embeddedBinaryPath(defaultVersion, arch, "firecracker"))
+	if err != nil {
+		return false
+	}
+	custom, err := os.ReadFile(path)
+	return err == nil && bytes.Equal(custom, embedded)
+}
+
 // extractBinary extracts the embedded binary name ("firecracker" or "jailer")
 // shipped with version.
 func extractBinary(p *paths.Paths, version Version, name string) (string, error) {
@@ -136,7 +146,7 @@ func extractBinary(p *paths.Paths, version Version, name string) (string, error)
 		return "", err
 	}
 
-	embeddedPath := filepath.ToSlash(filepath.Join("binaries", "firecracker", string(version), arch, name))
+	embeddedPath := embeddedBinaryPath(version, arch, name)
 	extractPath := filepath.Join(filepath.Dir(p.FirecrackerBinary(string(version), arch)), name)
 
 	if err := validateExecutable(extractPath); err == nil {

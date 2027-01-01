@@ -110,6 +110,9 @@ func (m *manager) createInstance(
 	if hvType == "" {
 		hvType = m.defaultHypervisor
 	}
+	if usesUserspaceNetwork(hvType) && req.NetworkEgress != nil && req.NetworkEgress.Enabled {
+		return nil, fmt.Errorf("%w: network.egress requires a host-routable guest address", ErrInvalidRequest)
+	}
 	starter, starterErr := m.getVMStarter(hvType)
 	if starterErr == nil {
 		if err := m.validateCreateVMConfig(starter, req, hvType); err != nil {
@@ -474,7 +477,7 @@ func (m *manager) createInstance(
 		})
 	}
 
-	macOSNetwork, err := m.applyVmnetNetwork(stored)
+	macOSNetwork, err := m.applyGuestSubnet(stored)
 	if err != nil {
 		return nil, err
 	}

@@ -368,7 +368,7 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 	// instance has since taken it, a cold boot gets a new address; saved memory
 	// cannot change address, so its restore is refused. The current address is held
 	// if it changes, as a delete would.
-	if restored.usesVmnetNetwork() && restored.IP != "" && restored.IP != sourceMeta.IP {
+	if restored.usesPrivateSubnet() && restored.IP != "" && restored.IP != sourceMeta.IP {
 		ok, err := m.macOSAddressAvailable(id, restored.IP)
 		if err != nil {
 			return nil, err
@@ -380,9 +380,9 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 			restored.IP = ""
 		}
 	}
-	if sourceMeta.usesVmnetNetwork() && sourceMeta.IP != "" && sourceMeta.IP != restored.IP {
+	if sourceMeta.usesPrivateSubnet() && sourceMeta.IP != "" && sourceMeta.IP != restored.IP {
 		if err := m.releaseMacOSAddress(id, sourceMeta.IP); err != nil {
-			return nil, fmt.Errorf("release vmnet guest address: %w", err)
+			return nil, fmt.Errorf("release guest address: %w", err)
 		}
 	}
 	if restored.MacOS != nil {
@@ -537,7 +537,7 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 
 	if rec.Snapshot.Kind == SnapshotKindStandby {
 		netCfg := (*hypervisor.ForkNetworkConfig)(nil)
-		if forkMeta.NetworkEnabled {
+		if forkMeta.usesLinuxNetwork() {
 			netCfg = &hypervisor.ForkNetworkConfig{TAPDevice: network.GenerateTAPName(forkID)}
 		}
 		prepareResult, err := prepareForkWithAliasReadLock(ctx, starter, hypervisor.ForkPrepareRequest{
@@ -611,6 +611,9 @@ func (m *manager) replaceInstanceWithSnapshotPayload(snapshotID, instanceID stri
 }
 
 func (m *manager) prepareSnapshotTarget(ctx context.Context, snapshotKind SnapshotKind, source StoredMetadata, target hypervisor.Type) (hypervisor.VMStarter, string, error) {
+	if target != source.HypervisorType && (usesUserspaceNetwork(target) || usesUserspaceNetwork(source.HypervisorType)) {
+		return nil, "", fmt.Errorf("%w: firecracker-macos snapshots require the original hypervisor", ErrInvalidRequest)
+	}
 	starter, err := m.getVMStarter(target)
 	if err != nil {
 		return nil, "", fmt.Errorf("get vm starter: %w", err)

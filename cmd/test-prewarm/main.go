@@ -97,6 +97,9 @@ func main() {
 	imagesToWarm := parseImageList(os.Getenv("HYPEMAN_TEST_PREWARM_IMAGES"))
 	if len(imagesToWarm) == 0 {
 		imagesToWarm = defaultImages
+		if runtime.GOOS == "darwin" {
+			imagesToWarm = append(imagesToWarm, prewarmImage{Source: "docker.io/library/busybox:1.37.0"})
+		}
 	}
 
 	if err := os.MkdirAll(prewarmDir, 0755); err != nil {

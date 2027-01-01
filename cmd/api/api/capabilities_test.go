@@ -217,7 +217,7 @@ func TestGetCapabilitiesDefaultNotAvailable(t *testing.T) {
 	svc.NetworkManager = &stubCapabilitiesNetworkManager{}
 	unavailable := hypervisor.TypeVZ
 	if runtime.GOOS == "darwin" {
-		unavailable = hypervisor.TypeFirecracker
+		unavailable = hypervisor.TypeQEMU
 	}
 	svc.InstanceManager = &stubDefaultRuntimeInstanceManager{defaultRuntime: unavailable}
 

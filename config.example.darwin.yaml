@@ -10,10 +10,10 @@
 #   3. Built-in defaults
 #
 # Key differences from Linux (see config.example.yaml):
-# - hypervisor.default: Use "vz" (Virtualization.framework) instead of cloud-hypervisor/qemu
+# - hypervisor.default: VZ by default; embedded Firecracker is available for trusted Linux/arm64 guests
 # - data_dir: Uses macOS conventions (~/Library/Application Support)
-# - Network settings: network.bridge_name, subnet_cidr, etc. are IGNORED (each guest gets its own vmnet network from network.macos_subnet_cidr)
-# - Rate limiting: Not supported on macOS (no tc/HTB equivalent)
+# - Network settings: network.bridge_name, subnet_cidr, etc. are IGNORED (each guest reserves a subnet from network.macos_subnet_cidr)
+# - Rate limiting: No host tc/HTB. Firecracker supports its own bandwidth limits.
 # - GPU passthrough: Not supported on macOS
 # =============================================================================
 
@@ -57,10 +57,11 @@ macos_only: false
 # =============================================================================
 # Hypervisor Configuration (IMPORTANT FOR MACOS)
 # =============================================================================
-# On macOS, use "vz" (Virtualization.framework)
-# - "cloud-hypervisor" and "qemu" are NOT supported on macOS
+# Use `hypeman run --hypervisor fc` to opt into Firecracker per instance.
+# Firecracker uses userspace networking and has no jailer or seccomp on macOS.
 hypervisor:
   default: vz
+  # firecracker_binary_path: /absolute/path/to/custom/firecracker  # optional override
   memory:
     enabled: false
     kernel_page_init_mode: hardened
@@ -80,6 +81,7 @@ hypervisor:
 # =============================================================================
 # Network Configuration (DIFFERENT ON MACOS)
 # =============================================================================
+# Firecracker uses a private /30 per guest, with no host route to the guest IP.
 # On macOS with VZ, each networked guest, Linux or macOS, gets its own vmnet
 # network (macOS 26 and later):
 # - A /29 from network.macos_subnet_cidr; the host is its first address, which is

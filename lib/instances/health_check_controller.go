@@ -417,7 +417,7 @@ func toHealthCheckInstance(inst *Instance) healthcheck.Instance {
 	if inst == nil {
 		return healthcheck.Instance{}
 	}
-	return healthcheck.Instance{
+	result := healthcheck.Instance{
 		ID:              inst.Id,
 		Name:            inst.Name,
 		State:           string(inst.State),
@@ -429,4 +429,8 @@ func toHealthCheckInstance(inst *Instance) healthcheck.Instance {
 		HealthCheck:     inst.HealthCheck,
 		Runtime:         healthcheck.CloneRuntime(inst.HealthCheckRuntime),
 	}
+	if usesUserspaceNetwork(inst.HypervisorType) {
+		result.DialTCP = inst.DialGuestTCP
+	}
+	return result
 }

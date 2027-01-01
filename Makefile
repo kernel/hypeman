@@ -81,6 +81,27 @@ download-firecracker-binaries:
 	@chmod +x lib/hypervisor/firecracker/binaries/firecracker/v*/*/firecracker lib/hypervisor/firecracker/binaries/firecracker/v*/*/jailer
 	@echo "Firecracker binaries downloaded successfully"
 
+# The macOS port is a signed, standalone VMM. Verify the pinned archive before
+# extracting both the binary for go:embed and the notices for the release.
+FIRECRACKER_MACOS_VERSION := v1.19.0-2
+FIRECRACKER_MACOS_SHA256 := 3c3a2338d6d5bece3666db8a06f22a3c85c85d8ac7140c04312cf858b948a09a
+FIRECRACKER_MACOS_NAME := firecracker-macos-$(FIRECRACKER_MACOS_VERSION)-aarch64
+FIRECRACKER_MACOS_DIR := lib/hypervisor/firecracker/darwin/firecracker/$(FIRECRACKER_MACOS_VERSION)/aarch64
+
+.PHONY: download-firecracker-macos
+download-firecracker-macos: | $(BIN_DIR)
+	@set -eu; \
+	archive="$(BIN_DIR)/$(FIRECRACKER_MACOS_NAME).tgz"; \
+	if [ ! -f "$$archive" ]; then \
+		curl -fsSL --retry 3 -o "$$archive.tmp" \
+			"https://github.com/exoharness/firecracker-macos/releases/download/$(FIRECRACKER_MACOS_VERSION)/$(FIRECRACKER_MACOS_NAME).tgz"; \
+		mv "$$archive.tmp" "$$archive"; \
+	fi; \
+	echo "$(FIRECRACKER_MACOS_SHA256)  $$archive" | shasum -a 256 -c - || { rm -f "$$archive"; exit 1; }; \
+	mkdir -p $(FIRECRACKER_MACOS_DIR); \
+	tar -xzf "$$archive" --strip-components 1 -C $(FIRECRACKER_MACOS_DIR); \
+	codesign --verify $(FIRECRACKER_MACOS_DIR)/firecracker
+
 # Caddy version and modules
 CADDY_VERSION := v2.10.2
 CADDY_DNS_MODULES := --with github.com/caddy-dns/cloudflare
@@ -271,6 +292,7 @@ lib/system/init/init: lib/system/init/*.go
 build-embedded:
 	@$(MAKE) -B lib/system/guest_agent/guest-agent
 ifeq ($(shell uname -s),Darwin)
+	@$(MAKE) download-firecracker-macos
 	@$(MAKE) -B lib/system/guest_agent/guest-agent-darwin
 endif
 	@$(MAKE) -B lib/system/init/init
@@ -402,7 +424,7 @@ e2e-build-test:
 clean:
 	rm -rf $(BIN_DIR)
 	rm -rf lib/vmm/binaries/cloud-hypervisor/
-	rm -rf lib/hypervisor/firecracker/binaries/firecracker/
+	rm -rf lib/hypervisor/firecracker/binaries/firecracker/ lib/hypervisor/firecracker/darwin/
 	rm -rf lib/ingress/binaries/
 	rm -f lib/system/guest_agent/guest-agent lib/system/guest_agent/guest-agent-darwin
 	rm -f lib/system/init/init
@@ -446,12 +468,11 @@ build-vz-shim: | $(BIN_DIR)
 .PHONY: sign-vz-shim
 sign-vz-shim: build-vz-shim
 
-# Build for macOS with vz support
-# Note: This builds without embedded CH/Caddy binaries since vz doesn't need them
+# Build for macOS with VZ and Firecracker support
 # Guest-agent and init are cross-compiled for Linux (they run inside the VM)
 .PHONY: build-darwin
 build-darwin: build-embedded build-vz-shim | $(BIN_DIR)
-	@echo "Building hypeman for macOS with vz support..."
+	@echo "Building hypeman for macOS with VZ and Firecracker support..."
 	go build -tags containers_image_openpgp $(DARWIN_LDFLAGS) -o $(BIN_DIR)/hypeman ./cmd/api
 	@echo "Build complete: $(BIN_DIR)/hypeman"
 

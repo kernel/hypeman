@@ -122,9 +122,9 @@ func (m *manager) startInstance(
 
 	// 4. Allocate fresh network if network enabled
 	stored.moveToVmnet()
-	netConfig, err := m.applyVmnetNetwork(stored)
+	netConfig, err := m.applyGuestSubnet(stored)
 	if err != nil {
-		return nil, fmt.Errorf("assign vmnet guest network: %w", err)
+		return nil, fmt.Errorf("assign guest subnet: %w", err)
 	}
 	if stored.usesLinuxNetwork() {
 		log.DebugContext(ctx, "allocating network for start", "instance_id", id, "network", "default")

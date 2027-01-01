@@ -145,10 +145,16 @@ func resolveLiveHypervisorPID(id HypervisorProcessIdentity, socketPath string) (
 		}
 	}
 	if runtime.GOOS != "linux" {
-		if stored == 0 {
-			return vzShimOwner(socketPath)
+		// Darwin PIDs have no boot-scoped identity. Confirm Firecracker's
+		// socket owner even when the recorded PID still exists.
+		if filepath.Base(socketPath) == hypervisor.SocketNameForType(hypervisor.TypeFirecracker) {
+			pid, err := hypervisor.ResolveProcessPID(socketPath)
+			return classifyResolvedHypervisorOwner(socketPath, stored, pid, err)
 		}
-		return stored, nil
+		if stored != 0 {
+			return stored, nil
+		}
+		return vzShimOwner(socketPath)
 	}
 	bootID := hostBootID()
 	if stored != 0 && id.HypervisorBootID != "" && bootID != "" && id.HypervisorBootID != bootID {

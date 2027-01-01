@@ -423,7 +423,9 @@ fi
 # Create config file (if it doesn't exist)
 # =============================================================================
 
+FRESH_INSTALL=false
 if [ ! -f "$CONFIG_FILE" ]; then
+    FRESH_INSTALL=true
     info "Generating JWT secret..."
     JWT_SECRET=$(openssl rand -hex 32)
 
@@ -763,6 +765,8 @@ else
     fi
 fi
 
+SERVER_PORT=$(grep -E '^[[:space:]]*port[[:space:]]*:' "$CONFIG_FILE" 2>/dev/null | head -1 | sed 's/^[[:space:]]*port[[:space:]]*:[[:space:]]*//' | tr -d "\"'" | sed 's/[[:space:]]*$//' || true)
+
 # Generate CLI config file with a pre-authenticated token
 if [ "$CLI_INSTALLED" = true ]; then
     CLI_CONFIG_DIR="$HOME/.config/hypeman"
@@ -786,11 +790,8 @@ if [ "$CLI_INSTALLED" = true ]; then
                 CLI_PORT="$PARSED_PORT"
             fi
         fi
-        if [ -f "$CONFIG_FILE" ]; then
-            PARSED_PORT=$(grep -E '^[[:space:]]*port[[:space:]]*:' "$CONFIG_FILE" 2>/dev/null | head -1 | sed 's/^[[:space:]]*port[[:space:]]*:[[:space:]]*//' | tr -d "\"'" | sed 's/[[:space:]]*$//' || true)
-            if [ -n "$PARSED_PORT" ]; then
-                CLI_PORT="$PARSED_PORT"
-            fi
+        if [ -n "$SERVER_PORT" ]; then
+            CLI_PORT="$SERVER_PORT"
         fi
 
         # Generate a long-lived CLI token
@@ -813,6 +814,14 @@ CLIEOF
     else
         info "CLI config already exists at ${CLI_CONFIG_FILE}, skipping..."
     fi
+fi
+
+# On first boot the server prepares the guest kernels before it listens.
+if [ "$OS" = "darwin" ] && [ "$FRESH_INSTALL" = true ]; then
+    info "Waiting for the local API..."
+    curl -fs --noproxy '*' --retry-connrefused --retry 180 --retry-delay 1 \
+        --retry-max-time 180 --max-time 3 "http://localhost:${SERVER_PORT:-4973}/health" -o /dev/null || \
+        warn "Hypeman is installed but the API is not ready yet. First boot may still be downloading kernels. Run hypeman health before launching a VM, or check ${DATA_DIR}/logs/hypeman.log"
 fi
 
 # =============================================================================

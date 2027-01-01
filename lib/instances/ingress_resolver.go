@@ -40,6 +40,10 @@ func (r *IngressResolver) ResolveInstanceIP(ctx context.Context, nameOrID string
 		return "", fmt.Errorf("instance %s has no network configured", nameOrID)
 	}
 
+	if usesUserspaceNetwork(inst.HypervisorType) {
+		return "", fmt.Errorf("%w: userspace guest IP is not host-routable", ErrNotSupported)
+	}
+
 	// Check if instance has an IP assigned
 	if inst.IP == "" {
 		return "", fmt.Errorf("instance %s has no IP assigned", nameOrID)
