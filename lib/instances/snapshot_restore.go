@@ -10,6 +10,7 @@ import (
 
 	"github.com/kernel/hypeman/lib/forkvm"
 	"github.com/kernel/hypeman/lib/hypervisor"
+	"github.com/kernel/hypeman/lib/hypervisor/firecracker"
 	"github.com/kernel/hypeman/lib/hypervisor/vz/shimconfig"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/paths"
@@ -69,7 +70,7 @@ func prepareRestorePayload(stage *paths.Paths, restored *metadata, keepMemory bo
 		}
 	}
 	if keepMemory {
-		if err := validateStagedCheckpoint(stage.InstanceSnapshotLatest(id), restored.HypervisorType); err != nil {
+		if err := validateStagedCheckpoint(stage.InstanceDir(id), stage.InstanceSnapshotLatest(id), restored.HypervisorType); err != nil {
 			return err
 		}
 	} else if err := os.RemoveAll(stage.InstanceSnapshots(id)); err != nil {
@@ -92,27 +93,49 @@ func validateStagedFile(path string) error {
 	return nil
 }
 
+func decodeStagedJSON(path string, v any) error {
+	if err := validateStagedFile(path); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read staged file: %w", err)
+	}
+	if err := json.Unmarshal(data, v); err != nil {
+		return fmt.Errorf("decode staged %s: %w", filepath.Base(path), err)
+	}
+	return nil
+}
+
 // A nonempty snapshot directory can still be missing the state or memory
-// file the backend opens on resume. Check the copy, not the mutable source.
-func validateStagedCheckpoint(dir string, backend hypervisor.Type) error {
-	var state, memory string
+// file the backend opens on resume, or hold a config the restore cannot parse.
+// Check the copy, not the mutable source.
+func validateStagedCheckpoint(instanceDir, dir string, backend hypervisor.Type) error {
+	var configs []string
+	var memory string
 	switch backend {
 	case hypervisor.TypeFirecracker:
-		state, memory = "state", "memory"
-	case hypervisor.TypeCloudHypervisor:
-		if err := validateStagedFile(filepath.Join(dir, "config.json")); err != nil {
+		if err := firecracker.ValidateRestoreMetadata(instanceDir); err != nil {
 			return err
 		}
-		state, memory = "state.json", "memory-ranges"
+		if err := validateStagedFile(filepath.Join(dir, "state")); err != nil {
+			return err
+		}
+		memory = "memory"
+	case hypervisor.TypeCloudHypervisor:
+		configs, memory = []string{"config.json", "state.json"}, "memory-ranges"
 	case hypervisor.TypeQEMU, hypervisor.TypeQEMUMicroVM:
-		state, memory = "qemu-config.json", "memory"
+		configs, memory = []string{"qemu-config.json"}, "memory"
 	case hypervisor.TypeVZ:
 		return validateStagedVZCheckpoint(dir)
 	default:
 		return fmt.Errorf("%w: unknown checkpoint format for %s", ErrNotSupported, backend)
 	}
-	if err := validateStagedFile(filepath.Join(dir, state)); err != nil {
-		return err
+	for _, config := range configs {
+		var object map[string]json.RawMessage
+		if err := decodeStagedJSON(filepath.Join(dir, config), &object); err != nil {
+			return err
+		}
 	}
 	for _, suffix := range []string{"", ".zst", ".lz4"} {
 		err := validateStagedFile(filepath.Join(dir, memory+suffix))
@@ -124,17 +147,9 @@ func validateStagedCheckpoint(dir string, backend hypervisor.Type) error {
 }
 
 func validateStagedVZCheckpoint(dir string) error {
-	path := filepath.Join(dir, shimconfig.SnapshotManifestFile)
-	if err := validateStagedFile(path); err != nil {
-		return err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("read staged vz manifest: %w", err)
-	}
 	var manifest shimconfig.SnapshotManifest
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		return fmt.Errorf("decode staged vz manifest: %w", err)
+	if err := decodeStagedJSON(filepath.Join(dir, shimconfig.SnapshotManifestFile), &manifest); err != nil {
+		return err
 	}
 	file := manifest.MachineStateFile
 	if file == "" {

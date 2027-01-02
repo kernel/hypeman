@@ -120,9 +120,10 @@ For Linux guests, the host copies the snapshot and writes the restored metadata
 before exchanging the staged and current guest directories atomically. The guest
 filesystem must support directory exchange and have space for both copies during
 restore. Before committing a memory restore, the host checks for the backend’s
-required state and memory files, including supported compressed memory files. A
-copy, validation or exchange error leaves the current guest in place. If the API
-process exits, the next startup removes the unfinished copy or the retired guest.
+required state and memory files, including supported compressed memory files, and
+that its JSON configuration files parse. A copy, validation or exchange error
+leaves the current guest in place. If the API process exits, the next startup
+removes the unfinished copy or the retired guest.
 A failure to start the guest after the exchange does not roll back its disks.
 
 ### Fork (new VM)

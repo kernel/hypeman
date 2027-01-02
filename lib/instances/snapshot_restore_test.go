@@ -66,16 +66,25 @@ func TestRestoreSnapshotRejectsIncompleteCheckpointBeforeSwap(t *testing.T) {
 	writeGuestFiles(t, m.paths.InstanceSnapshotLatest(id), map[string]string{"memory": "saved memory"})
 	snap, err := m.CreateSnapshot(t.Context(), id, CreateSnapshotRequest{Kind: SnapshotKindStandby})
 	require.NoError(t, err)
-	require.NoError(t, os.Remove(filepath.Join(m.paths.SnapshotGuestDir(snap.Id), "snapshots", "snapshot-latest", "memory")))
+	payload := m.paths.SnapshotGuestDir(snap.Id)
 	require.NoError(t, os.WriteFile(m.paths.InstanceOverlay(id), []byte("newer data"), 0644))
-	for _, target := range []State{StateStandby, StateRunning} {
-		_, err = m.RestoreSnapshot(t.Context(), id, snap.Id, RestoreSnapshotRequest{TargetState: target})
-		require.ErrorContains(t, err, "memory")
-		data, err := os.ReadFile(m.paths.InstanceOverlay(id))
-		require.NoError(t, err)
-		require.Equal(t, "newer data", string(data))
-		require.FileExists(t, filepath.Join(m.paths.InstanceSnapshotLatest(id), "memory"))
+	requireRejected := func(message string) {
+		t.Helper()
+		for _, target := range []State{StateStandby, StateRunning} {
+			_, err := m.RestoreSnapshot(t.Context(), id, snap.Id, RestoreSnapshotRequest{TargetState: target})
+			require.ErrorContains(t, err, message)
+			data, err := os.ReadFile(m.paths.InstanceOverlay(id))
+			require.NoError(t, err)
+			require.Equal(t, "newer data", string(data))
+			require.FileExists(t, filepath.Join(m.paths.InstanceSnapshotLatest(id), "memory"))
+		}
 	}
+	// Firecracker keeps its restore metadata beside the snapshots directory.
+	writeGuestFiles(t, payload, map[string]string{"firecracker-config.json": ""})
+	requireRejected("firecracker restore metadata")
+	writeGuestFiles(t, payload, map[string]string{"firecracker-config.json": "{}"})
+	require.NoError(t, os.Remove(filepath.Join(payload, "snapshots", "snapshot-latest", "memory")))
+	requireRejected("memory")
 	// A disk-only restore does not consume the missing RAM.
 	stopped, err := m.RestoreSnapshot(t.Context(), id, snap.Id, RestoreSnapshotRequest{TargetState: StateStopped})
 	require.NoError(t, err)
@@ -94,15 +103,20 @@ func TestStagedCheckpointRequiresBackendFiles(t *testing.T) {
 		{hypervisor.TypeVZ, map[string]string{"config.json": "{}", "machine-state.vzm": "memory"}},
 	} {
 		t.Run(string(tc.backend), func(t *testing.T) {
-			dir := t.TempDir()
+			instanceDir := t.TempDir()
+			dir := filepath.Join(instanceDir, "snapshot")
 			writeGuestFiles(t, dir, tc.files)
-			require.NoError(t, validateStagedCheckpoint(dir, tc.backend))
+			require.NoError(t, validateStagedCheckpoint(instanceDir, dir, tc.backend))
 			for name, contents := range tc.files {
 				path := filepath.Join(dir, name)
 				require.NoError(t, os.Remove(path))
-				require.Error(t, validateStagedCheckpoint(dir, tc.backend), "missing %s", name)
+				require.Error(t, validateStagedCheckpoint(instanceDir, dir, tc.backend), "missing %s", name)
 				require.NoError(t, os.WriteFile(path, nil, 0600))
-				require.Error(t, validateStagedCheckpoint(dir, tc.backend), "empty %s", name)
+				require.Error(t, validateStagedCheckpoint(instanceDir, dir, tc.backend), "empty %s", name)
+				if filepath.Ext(name) == ".json" {
+					require.NoError(t, os.WriteFile(path, []byte(`{"truncated":`), 0600))
+					require.Error(t, validateStagedCheckpoint(instanceDir, dir, tc.backend), "truncated %s", name)
+				}
 				require.NoError(t, os.WriteFile(path, []byte(contents), 0600))
 			}
 		})
