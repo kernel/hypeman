@@ -393,7 +393,6 @@ func newLifecycleNoopManagerWithInstance(t *testing.T, state State, now time.Tim
 	p := paths.New(t.TempDir())
 	m := &manager{
 		paths:           p,
-		instanceLocks:   sync.Map{},
 		bootMarkerScans: sync.Map{},
 		now: func() time.Time {
 			return now

@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -806,11 +805,10 @@ func (m *manager) ensureSnapshotMemoryReadyWithLock(ctx context.Context, snapsho
 }
 
 func (m *manager) withSnapshotMemoryPrepareLock(snapshotDir string, run func() error) error {
-	lockKey := filepath.Clean(snapshotDir)
-	lock, _ := m.snapshotPrepareLocks.LoadOrStore(lockKey, &sync.Mutex{})
-	mu := lock.(*sync.Mutex)
-	mu.Lock()
-	defer mu.Unlock()
+	lock, release := m.snapshotPrepareLocks.retain(filepath.Clean(snapshotDir))
+	defer release()
+	lock.Lock()
+	defer lock.Unlock()
 	return run()
 }
 

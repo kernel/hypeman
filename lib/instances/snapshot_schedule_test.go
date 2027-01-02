@@ -74,7 +74,8 @@ func TestSnapshotScheduleUpdatePreservesOperationalHistory(t *testing.T) {
 	expectedLastSnapshotID := "snapshot-123"
 	expectedLastError := "last run failed"
 
-	lock := mgr.getInstanceLock(sourceID)
+	lock, release := mgr.instanceLocks.retain(sourceID)
+	defer release()
 	lock.Lock()
 	schedule, err := mgr.getSnapshotScheduleUnlocked(sourceID)
 	require.NoError(t, err)
@@ -647,7 +648,8 @@ func TestRunSnapshotSchedulesStopsOnCanceledContext(t *testing.T) {
 
 func markSnapshotScheduleDue(t *testing.T, mgr *manager, instanceID string) {
 	t.Helper()
-	lock := mgr.getInstanceLock(instanceID)
+	lock, release := mgr.instanceLocks.retain(instanceID)
+	defer release()
 	lock.Lock()
 	defer lock.Unlock()
 

@@ -471,11 +471,19 @@ func TestSnapshotMemoryPrepareLockSerializesSameSnapshotDir(t *testing.T) {
 	close(releaseFirst)
 	require.NoError(t, <-firstDone)
 	require.NoError(t, <-secondDone)
+	require.Empty(t, mgr.snapshotPrepareLocks.entries)
 	select {
 	case <-secondEntered:
 	default:
 		t.Fatal("second prepare did not enter after first prepare released the snapshot lock")
 	}
+}
+
+func TestSnapshotMemoryPrepareLockReleasesOnError(t *testing.T) {
+	m := newSnapshotCompressionTestManager(t)
+	err := m.withSnapshotMemoryPrepareLock(t.TempDir(), func() error { return context.Canceled })
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, m.snapshotPrepareLocks.entries)
 }
 
 func TestStartCompressionJobDelayedCancellationRecordsSkipped(t *testing.T) {
