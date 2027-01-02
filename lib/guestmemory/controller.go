@@ -27,11 +27,49 @@ func (c *controller) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			if _, err := c.reconcile(ctx, reconcileRequest{}); err != nil {
-				logFromContext(ctx, c.log).WarnContext(ctx, "active ballooning reconcile failed", "operation", "active_ballooning_reconcile", "trigger", "auto", "error", err)
-			}
+			c.poll(ctx)
 		}
 	}
+}
+
+// poll runs one automatic pass, or on an idle host only samples its pressure: a
+// pass queries every VM on the host.
+func (c *controller) poll(ctx context.Context) {
+	if c.idle(ctx) {
+		return
+	}
+	if _, err := c.reconcile(ctx, reconcileRequest{}); err != nil {
+		logFromContext(ctx, c.log).WarnContext(ctx, "active ballooning reconcile failed", "operation", "active_ballooning_reconcile", "trigger", "auto", "error", err)
+	}
+}
+
+// idle reports whether the host is healthy and the last pass, which must be
+// recent, left nothing to reclaim or give back.
+func (c *controller) idle(ctx context.Context) bool {
+	state := &c.reconcileMu
+	select {
+	case <-ctx.Done():
+		return false
+	case <-state.mu:
+	}
+	defer func() { state.mu <- struct{}{} }()
+
+	// A guest restored from a snapshot can come back with its balloon inflated,
+	// so an idle host still gets a full pass now and then.
+	if !state.settled || time.Since(state.lastPass) >= idlePassInterval {
+		return false
+	}
+	sample, err := c.sampler.Sample(ctx)
+	if err != nil || nextPressureState(state.pressureState, c.config, sample) != HostPressureStateHealthy {
+		return false
+	}
+	c.metrics.RecordGaugeState(ctx, GaugeObservation{
+		HostAvailableBytes: sample.AvailableBytes,
+		AppliedReclaim:     state.appliedReclaim,
+		EligibleVMs:        state.eligibleVMs,
+		PressureState:      HostPressureStateHealthy,
+	})
+	return true
 }
 
 func (c *controller) TriggerReclaim(ctx context.Context, req ManualReclaimRequest) (ManualReclaimResponse, error) {
@@ -76,6 +114,9 @@ func (c *controller) reconcile(ctx context.Context, req reconcileRequest) (Manua
 	case <-state.mu:
 	}
 	defer func() { state.mu <- struct{}{} }()
+
+	// Stays false if the pass fails, so the next poll runs another one.
+	state.settled = false
 
 	now := time.Now()
 	sampleCtx, sampleSpan := c.startChildSpan(ctx, "guestmemory.sample_host_pressure")
@@ -145,6 +186,7 @@ func (c *controller) reconcile(ctx context.Context, req reconcileRequest) (Manua
 	listSpan.SetStatus(codes.Ok, "")
 	listSpan.End()
 
+	settled := true
 	candidates := make([]candidateState, 0, len(vms))
 	actions := make([]ManualReclaimAction, 0, len(vms))
 	var currentTotalReclaim int64
@@ -246,6 +288,8 @@ func (c *controller) reconcile(ctx context.Context, req reconcileRequest) (Manua
 		appliedTarget := plannedTarget
 		if absInt64(appliedTarget-candidate.currentTargetGuestBytes) < c.config.MinAdjustmentBytes {
 			appliedTarget = candidate.currentTargetGuestBytes
+		} else {
+			settled = false
 		}
 		if !req.force {
 			if lastAppliedAt, ok := state.lastApplied[candidate.vm.ID]; ok && now.Sub(lastAppliedAt) < c.config.PerVMCooldown {
@@ -345,6 +389,11 @@ func (c *controller) reconcile(ctx context.Context, req reconcileRequest) (Manua
 		applySpan.SetStatus(codes.Ok, "")
 	}
 	applySpan.End()
+
+	state.settled = settled && totalTarget == 0 && state.manualHold == nil && summary.errorCount == 0 && summary.currentPressure == HostPressureStateHealthy
+	state.lastPass = now
+	state.eligibleVMs = summary.eligibleVMs
+	state.appliedReclaim = resp.AppliedReclaimBytes
 
 	summary.plannedReclaim = resp.PlannedReclaimBytes
 	summary.appliedReclaim = resp.AppliedReclaimBytes

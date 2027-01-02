@@ -49,6 +49,8 @@ The automatic loop is pressure-driven by default:
 4. Each hypervisor gets a new runtime balloon target.
 5. When the host is healthy again, Hypeman gradually deflates balloons back toward full guest memory.
 
+While the host is healthy and every guest already has its full memory, the loop only samples host pressure on each `poll_interval`. It still checks every guest at least every 30 seconds, because one restored from a snapshot can come back with its balloon inflated.
+
 The controller uses hysteresis so it does not flap when available memory hovers near the threshold:
 
 - `pressure_high_watermark_available_percent` enters pressure mode.
