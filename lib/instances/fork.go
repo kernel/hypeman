@@ -368,12 +368,13 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 		restoreNeedsSourceLock = prepareResult.RequiresSnapshotSourceAlias
 	}
 
-	newMeta := &metadata{StoredMetadata: forkMeta}
+	newMeta := &metadata{StoredMetadata: forkMeta, deferSync: true}
 	if err := m.saveForkMetadata(ctx, newMeta); err != nil {
 		return nil, false, err
 	}
 
 	cu.Release()
+	m.syncMetadata(ctx, forkID)
 	forked := m.toInstance(ctx, newMeta)
 	log.InfoContext(ctx, "instance forked successfully",
 		"source_instance_id", id,

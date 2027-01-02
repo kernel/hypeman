@@ -1,6 +1,7 @@
 package instances
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/kernel/hypeman/lib/healthcheck"
 	"github.com/kernel/hypeman/lib/hypervisor"
 	"github.com/kernel/hypeman/lib/images"
+	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/paths"
 )
 
@@ -44,6 +46,10 @@ type metadata struct {
 	StoredMetadata
 	AutoStandbyRuntime *autostandby.Runtime `json:"auto_standby_runtime,omitempty"`
 	HealthCheckRuntime *healthcheck.Runtime `json:"health_check_runtime,omitempty"`
+
+	// deferSync makes a save skip the flush to disk, for one made under a lock that
+	// other guests wait on. Call syncMetadata after releasing it.
+	deferSync bool
 }
 
 // ensureDirectories creates the instance directory structure
@@ -117,7 +123,8 @@ func (m *manager) saveMetadata(meta *metadata) error {
 	return nil
 }
 
-// writeMetadataFile replaces path atomically, so readers never see a partial file.
+// writeMetadataFile replaces path atomically, so neither readers nor a host crash
+// ever see a partial file. A crash can still lose the latest write.
 func writeMetadataFile(path string, meta *metadata) error {
 	data, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -139,6 +146,14 @@ func writeMetadataFile(path string, meta *metadata) error {
 		tmp.Close()
 		return fmt.Errorf("chmod temporary metadata: %w", err)
 	}
+	// A host crash can keep the rename but lose data that was never flushed,
+	// which leaves an empty file in place of the previous metadata.
+	if !meta.deferSync {
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			return fmt.Errorf("sync temporary metadata: %w", err)
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temporary metadata: %w", err)
 	}
@@ -147,6 +162,18 @@ func writeMetadataFile(path string, meta *metadata) error {
 		return fmt.Errorf("rename metadata: %w", err)
 	}
 	return nil
+}
+
+// syncMetadata flushes a save that deferred it. The guest works without it, so a
+// failure is only logged.
+func (m *manager) syncMetadata(ctx context.Context, id string) {
+	f, err := os.Open(m.paths.InstanceMetadata(id))
+	if err == nil {
+		err = errors.Join(f.Sync(), f.Close())
+	}
+	if err != nil {
+		logger.FromContext(ctx).WarnContext(ctx, "failed to flush instance metadata", "instance_id", id, "error", err)
+	}
 }
 
 // createOverlayDisk creates a sparse overlay disk for the instance
