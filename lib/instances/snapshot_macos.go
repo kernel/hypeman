@@ -291,11 +291,7 @@ func (m *manager) replaceMacOSInstanceWithSnapshotPayload(snapshotID string, res
 			return fail(fmt.Errorf("discard staged memory checkpoint: %w", err))
 		}
 	}
-	data, err := json.MarshalIndent(restored, "", "  ")
-	if err != nil {
-		return fail(fmt.Errorf("marshal restored metadata: %w", err))
-	}
-	if err := os.WriteFile(filepath.Join(staged, filepath.Base(m.paths.InstanceMetadata(instanceID))), data, 0644); err != nil {
+	if err := writeMetadataFile(filepath.Join(staged, filepath.Base(m.paths.InstanceMetadata(instanceID))), restored); err != nil {
 		return fail(fmt.Errorf("stage restored metadata: %w", err))
 	}
 	if err := os.Mkdir(previous, 0700); err != nil {

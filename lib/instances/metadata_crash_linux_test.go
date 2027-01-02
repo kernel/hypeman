@@ -56,6 +56,9 @@ func TestMetadataSurvivesHostCrash(t *testing.T) {
 	require.NoError(t, m.ensureDirectories("guest-10"))
 	require.NoError(t, m.saveMetadata(&metadata{StoredMetadata: StoredMetadata{Id: "guest-10", Name: "after"}, deferSync: true}))
 	m.syncMetadata(t.Context(), "guest-10")
+	// A macOS snapshot restore stages its metadata with the files it swaps in.
+	require.NoError(t, os.MkdirAll(m.paths.SnapshotGuestDir("snap"), 0755))
+	require.NoError(t, m.replaceMacOSInstanceWithSnapshotPayload("snap", &metadata{StoredMetadata: StoredMetadata{Id: "guest-0", Name: "after"}}))
 	run("xfs_io", "-x", "-c", "shutdown -f", mnt)
 	run("umount", mnt)
 	run("mount", "-o", "loop", image, mnt)
