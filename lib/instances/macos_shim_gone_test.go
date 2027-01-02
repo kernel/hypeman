@@ -79,7 +79,7 @@ func TestMacOSKilledShimIsStopped(t *testing.T) {
 
 	stored.HypervisorPID = &deadPID
 	stored.MacOS = nil
-	require.Equal(t, StateUnknown, m.deriveStateWithoutHydration(context.Background(), stored).State, "Linux guests are unchanged")
+	require.Equal(t, StateUnknown, m.deriveStateWithoutHydration(context.Background(), stored).State, "a Linux guest is not offered a snapshot its hypervisor died on")
 }
 
 func TestMacOSShimGoneRequiresRefusedConnection(t *testing.T) {

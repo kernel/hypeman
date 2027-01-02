@@ -14,13 +14,14 @@ Manages VM instance lifecycle across multiple hypervisors (Cloud Hypervisor, QEM
 - Clear separation: state machine = rules, manager = orchestration
 
 **States:**
-- `Stopped` - No VMM, no snapshot
+- `Stopped` - No VMM, no snapshot. Includes a guest whose VMM died and left its socket behind
 - `Created` - VMM created but not booted (CH native)
 - `Initializing` - VM is running while guest init is still in progress
 - `Running` - Guest program start boundary reached and guest-agent readiness observed (unless `skip_guest_agent=true`)
 - `Paused` - VM paused (CH native)
 - `Shutdown` - VM shutdown, VMM exists (CH native)
 - `Standby` - No VMM, snapshot exists (can restore)
+- `Unknown` - VMM does not answer but may be alive, or it died during a standby or restore. Can still be deleted
 
 ### Why Config Disk? (configdisk.go)
 

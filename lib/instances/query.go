@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/kernel/hypeman/lib/guest"
@@ -99,6 +100,9 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 		if macOSShimGone(stored, err) {
 			return m.macOSStateWithoutShim(stored)
 		}
+		if hypervisorGone(stored, err) {
+			return m.stateWithoutHypervisor(stored)
+		}
 		if err != nil {
 			// Failed to create client - this is unexpected if socket exists
 			errMsg := fmt.Sprintf("failed to create hypervisor client: %v", err)
@@ -115,6 +119,9 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 		cancel()
 		if macOSShimGone(stored, err) {
 			return m.macOSStateWithoutShim(stored)
+		}
+		if hypervisorGone(stored, err) {
+			return m.stateWithoutHypervisor(stored)
 		}
 		if err != nil {
 			// Socket exists but hypervisor query failed or timed out. The API
@@ -158,6 +165,40 @@ func (m *manager) deriveStateWithOptions(ctx context.Context, stored *StoredMeta
 		)
 		return stateResult{State: StateUnknown, Error: &errMsg}
 	}
+}
+
+// hypervisorGone reports whether a control socket query failed because the
+// hypervisor died without removing its socket, as after SIGKILL or a host crash.
+func hypervisorGone(stored *StoredMetadata, err error) bool {
+	return stored.MacOS == nil && errors.Is(err, syscall.ECONNREFUSED) && hypervisorExited(stored)
+}
+
+// hypervisorExited reports whether the recorded hypervisor process is gone and
+// nothing else owns its control socket. Uncertain ownership counts as running.
+func hypervisorExited(stored *StoredMetadata) bool {
+	pid, err := resolveLiveHypervisorPID(stored.HypervisorProcessIdentity, stored.SocketPath)
+	if err != nil || pid != 0 {
+		return false
+	}
+	if stored.HypervisorType != hypervisor.TypeFirecracker {
+		return true
+	}
+	// macOS also refuses connections to a live hypervisor whose backlog is full,
+	// so a refusal there does not prove that the socket has no owner.
+	pids, err := hypervisor.FirecrackerPIDs(stored.SocketPath)
+	return err == nil && len(pids) == 0
+}
+
+// stateWithoutHypervisor is the state of a guest whose hypervisor died. A standby
+// or restore cut short leaves a snapshot that is partial or older than the disks,
+// so a guest with one stays Unknown rather than being offered for restore.
+func (m *manager) stateWithoutHypervisor(stored *StoredMetadata) stateResult {
+	m.invalidateCachedHypervisorState(stored.Id)
+	if m.hasSnapshot(stored.DataDir) {
+		errMsg := "hypervisor exited during a standby or restore; the snapshot may not match the disks"
+		return stateResult{State: StateUnknown, Error: &errMsg}
+	}
+	return stateResult{State: StateStopped}
 }
 
 // loadCachedHypervisorState returns the cached hypervisor state for an instance

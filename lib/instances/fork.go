@@ -280,6 +280,13 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 	if err := m.copyForkSourceGuestDirectory(ctx, source.State, id, stored, srcDir, dstDir, shareMemFile); err != nil {
 		return nil, false, err
 	}
+	if source.State == StateStopped {
+		// A hypervisor that died by itself can leave guest memory behind. Remove it
+		// from the copy, because other forks may still be reading the source.
+		if err := os.RemoveAll(m.paths.InstanceSnapshotBase(forkID)); err != nil {
+			return nil, false, fmt.Errorf("remove stale snapshot base from fork: %w", err)
+		}
+	}
 
 	starter, err := m.getVMStarter(stored.HypervisorType)
 	if err != nil {

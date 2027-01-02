@@ -217,6 +217,8 @@ func (m *manager) createSnapshot(ctx context.Context, id string, req CreateSnaps
 		if inst.State != StateStopped {
 			return nil, fmt.Errorf("%w: stopped snapshot requires source in %s, got %s", ErrInvalidState, StateStopped, inst.State)
 		}
+		// A hypervisor that died by itself can leave guest memory behind.
+		m.clearRuntimeState(ctx, stored)
 		if err := m.copySnapshotPayload(id, snapshotGuestDir); err != nil {
 			return nil, err
 		}
