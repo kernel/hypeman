@@ -283,6 +283,9 @@ func (m *manager) reconcileRestartPolicyInstance(ctx context.Context, inst *Inst
 		return nil
 	}
 
+	if inst.State == StateStopped && inst.hasOpenBootPhase() {
+		m.maybePersistExitInfo(ctx, inst)
+	}
 	status := inst.RestartStatus
 	now := time.Now().UTC()
 	if shouldResetRestartAttempts(policy, status, inst, now) {

@@ -221,3 +221,14 @@ func TestRecord_BillingScenario(t *testing.T) {
 		t.Errorf("standby ms = %d, want 300000", standby)
 	}
 }
+
+func TestSnapshotIncludesZeroRunningTime(t *testing.T) {
+	start := time.Now()
+	var tr Tracker
+	tr.Record(PhaseRunning, start)
+	for _, elapsed := range []time.Duration{0, time.Microsecond, -time.Second} {
+		if ms, ok := tr.Snapshot(start.Add(elapsed))[PhaseRunning]; !ok || ms != 0 {
+			t.Errorf("elapsed=%s: got running=%d, present=%v; want explicit zero", elapsed, ms, ok)
+		}
+	}
+}

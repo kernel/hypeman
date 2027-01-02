@@ -236,8 +236,11 @@ func (m *manager) runSnapshotScheduleForInstanceLocked(ctx context.Context, inst
 	}
 
 	if !instanceMissing {
-		sourceState := m.toInstance(ctx, sourceMeta).State
-		snapshotKind, kindErr := scheduledSnapshotKindForState(sourceState)
+		source := m.toInstance(ctx, sourceMeta)
+		if source.State == StateStopped && source.hasOpenBootPhase() {
+			m.persistExitInfo(ctx, &source)
+		}
+		snapshotKind, kindErr := scheduledSnapshotKindForState(source.State)
 		if kindErr != nil {
 			return m.failScheduleRun(schedule, kindErr, "resolve scheduled snapshot kind")
 		}

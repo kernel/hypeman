@@ -606,32 +606,63 @@ func (m *manager) parseExitSentinel(id string) (int, string, bool) {
 	return 0, "", false
 }
 
-// persistExitInfo parses exit info from the serial console and persists it to
-// metadata. Must be called under the instance lock.
-func (m *manager) persistExitInfo(ctx context.Context, id string) {
-	log := logger.FromContext(ctx)
+func (inst *Instance) hasOpenBootPhase() bool {
+	switch inst.Phases.Current {
+	case phasetracking.PhaseCreated, phasetracking.PhaseInitializing, phasetracking.PhaseRunning:
+		return true
+	}
+	return false
+}
 
-	meta, err := m.loadMetadata(id)
-	if err != nil {
+// persistExitInfo runs under the instance write lock. A guest can exit
+// without a stop request or a serial-console sentinel. Use the host's first
+// observation of that exit, not the time of a later restore.
+func (m *manager) persistExitInfo(ctx context.Context, inst *Instance) {
+	meta, err := m.loadMetadata(inst.Id)
+	if err != nil || meta.Id != inst.Id || !meta.CreatedAt.Equal(inst.CreatedAt) {
 		return
 	}
-
-	// Already persisted
-	if meta.ExitCode != nil {
+	// The guest may have restarted between the observation and the write lock.
+	if meta.Phases.Current != inst.Phases.Current || !meta.Phases.Since.Equal(inst.Phases.Since) {
 		return
 	}
-
-	code, msg, ok := m.parseExitSentinel(id)
-	if !ok {
+	if !inst.hasOpenBootPhase() && (meta.ExitCode != nil || inst.ExitCode == nil) {
 		return
 	}
-
-	meta.ExitCode = &code
-	meta.ExitMessage = msg
+	if m.deriveStateWithoutHydration(ctx, &meta.StoredMetadata).State != StateStopped {
+		return
+	}
+	if inst.hasOpenBootPhase() {
+		if meta.HypervisorPID != nil {
+			pid, err := resolveLiveHypervisorPID(meta.HypervisorProcessIdentity, meta.SocketPath)
+			if err != nil || pid != 0 {
+				return
+			}
+			meta.HypervisorProcessIdentity.Clear()
+			inst.HypervisorProcessIdentity.Clear()
+		}
+		// The guest may have become ready and exited before anything read its markers.
+		if meta.Phases.Current == phasetracking.PhaseInitializing {
+			programStartedAt, guestAgentReadyAt := m.parseBootMarkers(ctx, inst.Id, true, meta.GuestAgentEnabled(), meta.StartedAt)
+			if meta.ProgramStartedAt == nil {
+				meta.ProgramStartedAt = programStartedAt
+			}
+			if meta.GuestAgentReadyAt == nil {
+				meta.GuestAgentReadyAt = guestAgentReadyAt
+			}
+			advancePhaseIfRunning(&meta.StoredMetadata)
+			inst.ProgramStartedAt, inst.GuestAgentReadyAt = meta.ProgramStartedAt, meta.GuestAgentReadyAt
+		}
+		now := m.nowUTC()
+		meta.Phases.Record(phasetracking.PhaseStopped, now)
+		meta.StoppedAt = &now
+		inst.Phases, inst.StoppedAt = meta.Phases, meta.StoppedAt
+	}
+	if meta.ExitCode == nil {
+		meta.ExitCode, meta.ExitMessage = inst.ExitCode, inst.ExitMessage
+	}
 	if err := m.saveMetadata(meta); err != nil {
-		log.WarnContext(ctx, "failed to persist exit info", "instance_id", id, "error", err)
-	} else {
-		log.DebugContext(ctx, "parsed exit info from serial log", "instance_id", id, "exit_code", code, "exit_message", msg)
+		logger.FromContext(ctx).WarnContext(ctx, "failed to persist exit info", "instance_id", inst.Id, "error", err)
 	}
 }
 
@@ -837,6 +868,13 @@ func (m *manager) listInstances(ctx context.Context) ([]Instance, error) {
 
 		hydrateStart := time.Now()
 		inst := m.toInstance(hydrateCtx, meta)
+		if inst.Id == id && inst.State == StateStopped && inst.hasOpenBootPhase() {
+			// Lists can race a boot or standby. Never wait behind a transition.
+			if unlock, ok := m.tryLockUnlessExporting(id); ok {
+				m.persistExitInfo(hydrateCtx, &inst)
+				unlock()
+			}
+		}
 		timings.lap(metadataScanStepHydrate, id, hydrateStart)
 		result = append(result, inst)
 		hydrateSpan.End()

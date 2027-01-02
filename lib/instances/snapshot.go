@@ -9,6 +9,7 @@ import (
 
 	"github.com/kernel/hypeman/lib/forkvm"
 	"github.com/kernel/hypeman/lib/hypervisor"
+	"github.com/kernel/hypeman/lib/instances/phasetracking"
 	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
 	restartpolicy "github.com/kernel/hypeman/lib/restart-policy"
@@ -333,6 +334,13 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 	restored.Id = sourceMeta.Id
 	restored.Name = sourceMeta.Name
 	restored.ExpiresAt = sourceMeta.ExpiresAt
+	// Restoring the guest does not rewind time already spent by this instance.
+	restored.Phases = sourceMeta.Phases.Clone()
+	phase := phasetracking.PhaseStopped
+	if rec.Snapshot.Kind == SnapshotKindStandby && targetState != StateStopped {
+		phase = phasetracking.PhaseStandby
+	}
+	restored.Phases.Record(phase, m.nowUTC())
 	restored.DataDir = m.paths.InstanceDir(id)
 	restored.HypervisorProcessIdentity.Clear()
 	if restored.MacOS == nil || rec.Snapshot.Kind == SnapshotKindStopped {
@@ -362,7 +370,7 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 				return nil, err
 			}
 		}
-		prepareMacOSSnapshotRestoreMetadata(&restored, &sourceMeta.StoredMetadata, rec.Snapshot.Kind, targetState)
+		prepareMacOSSnapshotRestoreMetadata(&restored, rec.Snapshot.Kind, targetState)
 	}
 	// The restored record carries the address the snapshot was taken with. If another
 	// instance has since taken it, a cold boot gets a new address; saved memory
@@ -508,7 +516,7 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 		return nil, err
 	}
 
-	now := time.Now()
+	now := m.nowUTC()
 	forkMeta := cloneStoredMetadataWithoutPendingStandbyCompression(rec.StoredMetadata)
 	forkMeta.ImportID = ""
 	forkMeta.PendingNetworkReconfigure = false
@@ -528,9 +536,12 @@ func (m *manager) forkSnapshot(ctx context.Context, snapshotID string, req ForkS
 	forkMeta.ExitMessage = ""
 	forkMeta.RestartStatus = restartpolicy.Status{}
 	clearStoredVGPUDevice(&forkMeta)
+	forkMeta.Phases.Reset()
 	if rec.Snapshot.Kind == SnapshotKindStandby {
+		forkMeta.Phases.Record(phasetracking.PhaseStandby, now)
 		forkMeta.VsockCID = rec.StoredMetadata.VsockCID
 	} else {
+		forkMeta.Phases.Record(phasetracking.PhaseStopped, now)
 		forkMeta.VsockCID = generateVsockCID(forkID)
 	}
 	clearForkNetworkIdentity(&forkMeta, rec.Snapshot.Kind == SnapshotKindStandby)

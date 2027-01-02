@@ -418,14 +418,13 @@ func (m *manager) loadOrStoreInstanceLock(id string) (*sync.RWMutex, bool) {
 }
 
 // maybePersistExitInfo persists exit info to metadata under the instance write lock.
-// Called from read paths when in-memory exit info was parsed but not yet persisted.
-func (m *manager) maybePersistExitInfo(ctx context.Context, id string) {
-	unlock, err := m.lockUnlessExporting(id)
+func (m *manager) maybePersistExitInfo(ctx context.Context, inst *Instance) {
+	unlock, err := m.lockUnlessExporting(inst.Id)
 	if err != nil {
 		return
 	}
 	defer unlock()
-	m.persistExitInfo(ctx, id)
+	m.persistExitInfo(ctx, inst)
 }
 
 // maybePersistBootMarkers persists boot markers to metadata under lock.
@@ -443,8 +442,8 @@ func (m *manager) maybePersistBootMarkers(ctx context.Context, id string) {
 }
 
 func (m *manager) finalizeResolvedInstance(ctx context.Context, inst *Instance) {
-	if inst.State == StateStopped && inst.ExitCode != nil {
-		m.maybePersistExitInfo(ctx, inst.Id)
+	if inst.State == StateStopped && (inst.ExitCode != nil || inst.hasOpenBootPhase()) {
+		m.maybePersistExitInfo(ctx, inst)
 	}
 	if (inst.State == StateRunning || inst.State == StateInitializing) && inst.BootMarkersHydrated {
 		m.maybePersistBootMarkers(ctx, inst.Id)
@@ -728,6 +727,9 @@ func (m *manager) StopInstance(ctx context.Context, id string, req StopInstanceR
 		return nil, err
 	}
 	if current.State == StateStopped {
+		if current.hasOpenBootPhase() {
+			m.persistExitInfo(ctx, current)
+		}
 		if err := m.markRestartManualStopLocked(ctx, id); err != nil {
 			return nil, err
 		}

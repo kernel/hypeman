@@ -705,6 +705,7 @@ func TestApplyForkTargetStateStoppedRefreshesSnapshotForkCID(t *testing.T) {
 	updated, err := manager.loadMetadata(forkID)
 	require.NoError(t, err)
 	assert.Equal(t, generateVsockCID(forkID), updated.StoredMetadata.VsockCID)
+	assert.Equal(t, phasetracking.PhaseStopped, updated.Phases.Current)
 }
 
 func TestCloneStoredMetadataForFork_DeepCopiesReferenceFields(t *testing.T) {

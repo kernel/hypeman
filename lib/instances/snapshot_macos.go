@@ -117,16 +117,10 @@ func (m *manager) validateMacOSSnapshotSchedule(ctx context.Context, meta *metad
 	return nil
 }
 
-func prepareMacOSSnapshotRestoreMetadata(restored *StoredMetadata, source *StoredMetadata, kind SnapshotKind, target State) {
-	restored.Phases = source.Phases
-	phase := phasetracking.PhaseStopped
+func prepareMacOSSnapshotRestoreMetadata(restored *StoredMetadata, kind SnapshotKind, target State) {
 	if kind == SnapshotKindStandby {
 		restored.StopGraceful = false
-		if target != StateStopped {
-			phase = phasetracking.PhaseStandby
-		}
 	}
-	restored.Phases.Record(phase, time.Now().UTC())
 	// A restored VM is a new run, so it must not inherit the source's restart block.
 	restored.RestartStatus = restartpolicy.Status{}
 	if target == StateStopped {
@@ -253,8 +247,6 @@ func (m *manager) saveMacOSSnapshotFork(ctx context.Context, meta *metadata) err
 	meta.ProgramStartedAt = nil
 	meta.GuestAgentReadyAt = nil
 	meta.GuestAgent = nil
-	meta.Phases.Reset()
-	meta.Phases.Record(phasetracking.PhaseStopped, meta.CreatedAt)
 	return m.saveForkMetadata(ctx, meta)
 }
 
