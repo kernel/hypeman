@@ -115,6 +115,9 @@ func (c *controller) reconcile(ctx context.Context, req reconcileRequest) (Manua
 	}
 	defer func() { state.mu <- struct{}{} }()
 
+	// Stays false if the pass fails, so the next poll runs another one.
+	state.settled = false
+
 	now := time.Now()
 	sampleCtx, sampleSpan := c.startChildSpan(ctx, "guestmemory.sample_host_pressure")
 	sample, err := c.sampler.Sample(sampleCtx)

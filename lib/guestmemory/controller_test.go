@@ -347,3 +347,19 @@ func TestPollKeepsCheckingAfterVMError(t *testing.T) {
 	c.poll(t.Context())
 	require.Equal(t, 2, src.lists)
 }
+
+func TestPollKeepsCheckingAfterFailedPass(t *testing.T) {
+	src := &stubSource{}
+	c := NewControllerWithSampler(Policy{Enabled: true, ReclaimEnabled: true}, ActiveBallooningConfig{Enabled: true}, src, &stubSampler{sample: HostPressureSample{TotalBytes: 4 << 30, AvailableBytes: 2 << 30, AvailablePercent: 50}}, slog.New(slog.DiscardHandler)).(*controller)
+	c.poll(t.Context())
+	c.poll(t.Context())
+	require.Equal(t, 1, src.lists, "the host is idle")
+
+	// The hold outlives the failed request, so the next poll has to apply it.
+	src.err = errors.New("list failed")
+	_, err := c.TriggerReclaim(t.Context(), ManualReclaimRequest{ReclaimBytes: 1 << 30, HoldFor: time.Minute})
+	require.Error(t, err)
+	src.err = nil
+	c.poll(t.Context())
+	require.Equal(t, 3, src.lists)
+}
