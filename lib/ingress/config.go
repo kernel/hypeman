@@ -26,6 +26,12 @@ const (
 	DNSProviderCloudflare DNSProvider = "cloudflare"
 )
 
+// streamCloseDelay keeps WebSockets and other upgraded streams open across a
+// config reload, which every ingress create and delete triggers. Caddy starts
+// the delay at the reload and closes the streams still open when it ends, so it
+// has to be longer than streams normally live.
+const streamCloseDelay = "24h"
+
 // Caddy DNS module provider names (used in Caddy JSON config).
 // These map our DNSProvider constants to the names expected by caddy-dns modules.
 const (
@@ -301,6 +307,7 @@ func (g *CaddyConfigGenerator) buildConfig(ctx context.Context, ingresses []Ingr
 						"addresses": []string{fmt.Sprintf("127.0.0.1:%d", g.dnsResolverPort)},
 					},
 				},
+				"stream_close_delay": streamCloseDelay,
 			}
 
 			matcher := map[string]interface{}{"host": []string{hostnameMatch}}
@@ -376,6 +383,7 @@ func (g *CaddyConfigGenerator) buildConfig(ctx context.Context, ingresses []Ingr
 			"upstreams": []map[string]interface{}{
 				{"dial": fmt.Sprintf("127.0.0.1:%d", g.apiIngress.Port)},
 			},
+			"stream_close_delay": streamCloseDelay,
 		}
 
 		apiRoute := map[string]interface{}{

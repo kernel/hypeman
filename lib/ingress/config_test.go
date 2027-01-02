@@ -987,6 +987,7 @@ func TestGenerateConfig_PortIsolation(t *testing.T) {
 	handle443 := route443["handle"].([]interface{})[0].(map[string]interface{})
 	dynamicUpstreams443 := handle443["dynamic_upstreams"].(map[string]interface{})
 	assert.Equal(t, "80", dynamicUpstreams443["port"])
+	assert.Equal(t, streamCloseDelay, handle443["stream_close_delay"])
 
 	// Verify server for port 3000 exists and routes to port 3000
 	server3000 := servers["ingress-3000"].(map[string]interface{})
