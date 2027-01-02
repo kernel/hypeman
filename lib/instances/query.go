@@ -177,7 +177,16 @@ func hypervisorGone(stored *StoredMetadata, err error) bool {
 // nothing else owns its control socket. Uncertain ownership counts as running.
 func hypervisorExited(stored *StoredMetadata) bool {
 	pid, err := resolveLiveHypervisorPID(stored.HypervisorProcessIdentity, stored.SocketPath)
-	return err == nil && pid == 0
+	if err != nil || pid != 0 {
+		return false
+	}
+	if stored.HypervisorType != hypervisor.TypeFirecracker {
+		return true
+	}
+	// macOS also refuses connections to a live hypervisor whose backlog is full,
+	// so a refusal there does not prove that the socket has no owner.
+	pids, err := hypervisor.FirecrackerPIDs(stored.SocketPath)
+	return err == nil && len(pids) == 0
 }
 
 // stateWithoutHypervisor is the state of a guest whose hypervisor died. A standby

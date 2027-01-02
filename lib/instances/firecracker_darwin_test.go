@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -105,6 +106,15 @@ func TestFirecrackerDarwin(t *testing.T) {
 	assert.Equal(t, download, firecrackerRxLimit(t, restored.SocketPath))
 	check(restored)
 	check(child)
+
+	require.NoError(t, syscall.Kill(*restored.HypervisorPID, syscall.SIGKILL))
+	_, err = waitForInstanceState(ctx, mgr, src.Id, StateStopped, 10*time.Second)
+	require.NoError(t, err)
+	_, err = mgr.StartInstance(ctx, src.Id, StartInstanceRequest{})
+	require.NoError(t, err)
+	restored, err = waitForInstanceState(ctx, mgr, src.Id, StateRunning, 10*time.Second)
+	require.NoError(t, err)
+	check(restored)
 
 	// Simulate losing the recorded PID between VMM launch and metadata save.
 	forgetPID := func(inst *Instance) int {
