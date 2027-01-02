@@ -123,3 +123,12 @@ func TestRestoreSnapshotCanceledBeforePublication(t *testing.T) {
 	_, err = m.RestoreSnapshot(t.Context(), snap.SourceInstanceID, snap.Id, RestoreSnapshotRequest{})
 	require.NoError(t, err)
 }
+
+// Embedding network.Manager must be enough for a wrapper to restore guests.
+func TestRestoreSnapshotWithWrappedNetworkManager(t *testing.T) {
+	m, snap := snapshotWithPreviousAddress(t, SnapshotKindStopped)
+	m.networkManager = struct{ network.Manager }{m.networkManager}
+	restored, err := m.RestoreSnapshot(t.Context(), snap.SourceInstanceID, snap.Id, RestoreSnapshotRequest{TargetState: StateStopped})
+	require.NoError(t, err)
+	require.Equal(t, "10.64.0.2", restored.IP)
+}

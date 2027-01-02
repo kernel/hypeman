@@ -43,18 +43,84 @@ func TestIdentityIndexTracksPublishedMetadata(t *testing.T) {
 	require.NoError(t, m.checkForkName(ctx, meta.Name, "snapshot_create", true))
 }
 
-func TestIdentityIndexFallsBackOnIncompleteInventory(t *testing.T) {
-	p := paths.New(t.TempDir())
-	require.NoError(t, os.MkdirAll(p.InstanceDir("unreadable"), 0755))
-	require.NoError(t, os.WriteFile(p.InstanceMetadata("unreadable"), []byte("{"), 0644))
-	m := newForkAdmissionManager(p)
-	require.Nil(t, m.identities)
-	meta := &metadata{StoredMetadata: StoredMetadata{Id: "unreadable", Name: "repaired", NetworkEnabled: true, IP: "10.64.0.2", MAC: "02:00:00:00:00:01"}}
-	require.NoError(t, writeMetadataFile(p.InstanceMetadata(meta.Id), meta))
-	require.ErrorIs(t, m.checkForkName(t.Context(), meta.Name, "snapshot_create", false), ErrAlreadyExists)
-	exists, err := m.networkManager.NameExists(t.Context(), meta.Name, "")
+// requireIdentityTaken checks every admission path that can hand out a name or address.
+func requireIdentityTaken(t *testing.T, m *manager, taken bool) {
+	t.Helper()
+	ctx := t.Context()
+	exists, err := m.networkManager.NameExists(ctx, "guest", "")
 	require.NoError(t, err)
-	require.True(t, exists)
+	require.Equal(t, taken, exists)
+	release, err := m.networkManager.ReserveSnapshotIdentity(ctx, network.Allocation{InstanceID: "new", InstanceName: "new", IP: "10.64.0.2", MAC: "02:00:00:00:00:09"})
+	if taken {
+		require.ErrorIs(t, err, network.ErrIdentityInUse)
+		require.ErrorIs(t, m.checkForkName(ctx, "guest", "snapshot_create", false), ErrAlreadyExists)
+		return
+	}
+	require.NoError(t, err)
+	release()
+	require.NoError(t, m.checkForkName(ctx, "guest", "snapshot_create", false))
+}
+
+func TestIdentityIndexRechecksDamagedRecords(t *testing.T) {
+	const good = `{"Id":"one","Name":"guest","NetworkEnabled":true,"IP":"10.64.0.2","MAC":"02:00:00:00:00:01"}`
+	const otherID = `{"Id":"two","Name":"guest","NetworkEnabled":true,"IP":"10.64.0.2","MAC":"02:00:00:00:00:01"}`
+	write := func(t *testing.T, m *manager, record string) {
+		require.NoError(t, os.WriteFile(m.paths.InstanceMetadata("one"), []byte(record), 0644))
+	}
+	for _, tc := range []struct {
+		name, record string
+		taken        bool // Before the change.
+		change       func(*testing.T, *manager)
+		takenAfter   bool
+	}{
+		{"truncated, repaired", good[:20], false, func(t *testing.T, m *manager) { write(t, m, good) }, true},
+		{"other ID, record replaced in two steps", otherID, true, func(t *testing.T, m *manager) {
+			require.NoError(t, os.Remove(m.paths.InstanceMetadata("one")))
+			requireIdentityTaken(t, m, false)
+			write(t, m, good)
+		}, true},
+		{"truncated, deleted", good[:20], false, func(t *testing.T, m *manager) { require.NoError(t, m.deleteInstanceData("one")) }, false},
+		{"truncated, removed by hand", good[:20], false, func(t *testing.T, m *manager) { require.NoError(t, os.RemoveAll(m.paths.InstanceDir("one"))) }, false},
+		{"damage elsewhere, repaired", good[:len(good)-1] + `,"Vcpus":"x"}`, true, func(t *testing.T, m *manager) { write(t, m, good) }, true},
+		{"damage elsewhere, deleted", good[:len(good)-1] + `,"Vcpus":"x"}`, true, func(t *testing.T, m *manager) { require.NoError(t, m.deleteInstanceData("one")) }, false},
+		{"other ID, corrected", otherID, true, func(t *testing.T, m *manager) { write(t, m, good) }, true},
+		{"other ID, directory renamed", otherID, true, func(t *testing.T, m *manager) {
+			require.NoError(t, os.Rename(m.paths.InstanceDir("one"), m.paths.InstanceDir("two")))
+		}, true},
+		{"other ID, directory copied then deleted", otherID, true, func(t *testing.T, m *manager) {
+			require.NoError(t, os.CopyFS(m.paths.InstanceDir("two"), os.DirFS(m.paths.InstanceDir("one"))))
+			require.NoError(t, m.deleteInstanceData("one"))
+		}, true},
+		{"other ID, deleted", otherID, true, func(t *testing.T, m *manager) { require.NoError(t, m.deleteInstanceData("one")) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := paths.New(t.TempDir())
+			for id, record := range map[string]string{"one": tc.record, "healthy": `{"Id":"healthy","Name":"healthy"}`} {
+				require.NoError(t, os.MkdirAll(p.InstanceDir(id), 0755))
+				require.NoError(t, os.WriteFile(p.InstanceMetadata(id), []byte(record), 0644))
+			}
+			m := newForkAdmissionManager(p)
+			require.NotNil(t, m.identities)
+			require.Equal(t, 1, m.identities.names["healthy"])
+			requireIdentityTaken(t, m, tc.taken)
+			require.Contains(t, m.identities.unsettled, "one")
+			tc.change(t, m)
+			requireIdentityTaken(t, m, tc.takenAfter)
+			require.Empty(t, m.identities.unsettled)
+		})
+	}
+}
+
+// A manager write settles a record without waiting for the next check.
+func TestIdentityIndexSettlesRecordOnWrite(t *testing.T) {
+	p := paths.New(t.TempDir())
+	require.NoError(t, os.MkdirAll(p.InstanceDir("one"), 0755))
+	require.NoError(t, os.WriteFile(p.InstanceMetadata("one"), nil, 0644))
+	m := newForkAdmissionManager(p)
+	require.Contains(t, m.identities.unsettled, "one")
+	require.NoError(t, m.saveMetadata(&metadata{StoredMetadata: StoredMetadata{Id: "one", Name: "guest"}}))
+	require.Empty(t, m.identities.unsettled)
+	require.True(t, m.identities.hasName("guest"))
 }
 
 func TestIdentityIndexIncludesPendingNetworkNames(t *testing.T) {

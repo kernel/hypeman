@@ -2,12 +2,17 @@ package instances
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"os"
+	"slices"
 	"sync"
 
+	"github.com/kernel/hypeman/lib/hypervisor"
+	"github.com/kernel/hypeman/lib/logger"
 	"github.com/kernel/hypeman/lib/network"
+	"github.com/kernel/hypeman/lib/paths"
 )
 
 type instanceIdentity struct {
@@ -16,58 +21,156 @@ type instanceIdentity struct {
 	mac  string
 }
 
+func newInstanceIdentity(name string, networkEnabled bool, ip, mac string) instanceIdentity {
+	if !networkEnabled || ip == "" || mac == "" {
+		return instanceIdentity{name: name}
+	}
+	return instanceIdentity{name: name, ip: ip, mac: mac}
+}
+
 // identityIndex contains only committed metadata. Network reservations that
 // have not reached disk yet are still owned by the network manager.
 type identityIndex struct {
+	paths *paths.Paths
 	mu    sync.RWMutex
-	byID  map[string]instanceIdentity
-	names map[string]int // Older hosts can already have duplicates.
+	byID  map[string]instanceIdentity // Keyed by guest directory.
+	names map[string]int              // Older hosts can already have duplicates.
+	// Directories whose record was damaged or named another guest at startup,
+	// with the ID it named. Every check rereads them until they are repaired.
+	unsettled map[string]string
 }
 
-// Build before background writers start. Never enable a partial index: a
-// missing identity could make an occupied name or address look available.
+var errNoGuestDirectory = errors.New("guest directory does not exist")
+
+// Build before background writers start.
 func (m *manager) initIdentityIndex() error {
-	files, err := m.listMetadataFilesStrict()
-	if err != nil {
-		return err
+	entries, err := os.ReadDir(m.paths.GuestsDir())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read guests directory: %w", err)
 	}
 	index := &identityIndex{
-		byID:  make(map[string]instanceIdentity, len(files)),
-		names: make(map[string]int, len(files)),
+		paths:     m.paths,
+		byID:      make(map[string]instanceIdentity, len(entries)),
+		names:     make(map[string]int, len(entries)),
+		unsettled: make(map[string]string),
 	}
-	for _, file := range files {
-		id := filepath.Base(filepath.Dir(file))
-		meta, err := m.loadMetadata(id)
-		if err != nil {
-			return fmt.Errorf("load identity for %s: %w", id, err)
+	for _, entry := range entries {
+		dir := entry.Name()
+		identity, recordID, err := index.read(dir)
+		switch {
+		case errors.Is(err, errNoGuestDirectory), errors.Is(err, os.ErrNotExist):
+			continue
+		case err != nil:
+			index.unsettled[dir] = ""
+		default:
+			index.putLocked(dir, identity, recordID)
 		}
-		if meta.Id != id {
-			return fmt.Errorf("metadata ID mismatch for %s", id)
+		if _, ok := index.unsettled[dir]; ok {
+			logger.FromContext(context.Background()).WarnContext(context.Background(),
+				"guest metadata is damaged or names another guest; rereading it on every name and address check",
+				"instance_id", dir, "record_id", recordID, "error", err)
 		}
-		index.store(&meta.StoredMetadata)
 	}
 	m.identities = index
-	if n, ok := m.networkManager.(network.IdentityManager); ok {
-		n.SetIdentitySource(index)
+	if m.networkManager != nil {
+		m.networkManager.SetIdentitySource(index)
 	}
 	return nil
+}
+
+// read returns what the record in a guest directory claims and the ID it names.
+// The ID is empty if the rest of the record is damaged.
+func (i *identityIndex) read(dir string) (instanceIdentity, string, error) {
+	if err := paths.ValidatePathComponent(dir); err != nil {
+		return instanceIdentity{}, "", errNoGuestDirectory
+	}
+	unlockAliasReaders := hypervisor.LockSnapshotSourceAliasReaders()
+	defer unlockAliasReaders()
+
+	info, err := os.Lstat(i.paths.InstanceDir(dir))
+	if errors.Is(err, os.ErrNotExist) || (err == nil && !info.IsDir()) {
+		return instanceIdentity{}, "", errNoGuestDirectory
+	}
+	if err != nil {
+		return instanceIdentity{}, "", err
+	}
+	data, err := os.ReadFile(i.paths.InstanceMetadata(dir))
+	if err != nil {
+		return instanceIdentity{}, "", err
+	}
+	var meta metadata
+	if json.Unmarshal(data, &meta) == nil {
+		return newInstanceIdentity(meta.Name, meta.NetworkEnabled, meta.IP, meta.MAC), meta.Id, nil
+	}
+	// The damage may be in a field that does not matter here.
+	var partial struct {
+		Name           string
+		NetworkEnabled bool
+		IP, MAC        string
+	}
+	if err := json.Unmarshal(data, &partial); err != nil {
+		return instanceIdentity{}, "", err
+	}
+	return newInstanceIdentity(partial.Name, partial.NetworkEnabled, partial.IP, partial.MAC), "", nil
+}
+
+// recheck picks up repairs made to unsettled records since the last check.
+func (i *identityIndex) recheck() {
+	var checked []string
+	for {
+		dir, ok := i.nextUnsettled(checked)
+		if !ok {
+			return
+		}
+		checked = append(checked, dir)
+		identity, recordID, err := i.read(dir)
+
+		i.mu.Lock()
+		if _, ok := i.unsettled[dir]; ok { // Not written or deleted since.
+			switch {
+			case err == nil:
+				i.putLocked(dir, identity, recordID)
+			case errors.Is(err, errNoGuestDirectory):
+				i.removeLocked(dir)
+			case errors.Is(err, os.ErrNotExist):
+				i.dropLocked(dir) // Keep watching for a replacement.
+			}
+		}
+		i.mu.Unlock()
+	}
+}
+
+func (i *identityIndex) nextUnsettled(checked []string) (string, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	for dir := range i.unsettled {
+		if !slices.Contains(checked, dir) {
+			return dir, true
+		}
+	}
+	return "", false
 }
 
 func (i *identityIndex) store(stored *StoredMetadata) {
 	if i == nil {
 		return
 	}
-	next := instanceIdentity{name: stored.Name}
-	if stored.NetworkEnabled && stored.IP != "" && stored.MAC != "" {
-		next.ip, next.mac = stored.IP, stored.MAC
-	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if old, ok := i.byID[stored.Id]; ok && old == next {
+	i.putLocked(stored.Id, newInstanceIdentity(stored.Name, stored.NetworkEnabled, stored.IP, stored.MAC), stored.Id)
+}
+
+func (i *identityIndex) putLocked(dir string, next instanceIdentity, recordID string) {
+	if recordID == dir {
+		delete(i.unsettled, dir)
+	} else {
+		i.unsettled[dir] = recordID
+	}
+	if old, ok := i.byID[dir]; ok && old == next {
 		return
 	}
-	i.removeLocked(stored.Id)
-	i.byID[stored.Id] = next
+	i.dropLocked(dir)
+	i.byID[dir] = next
 	i.names[next.name]++
 }
 
@@ -80,9 +183,19 @@ func (i *identityIndex) remove(id string) {
 	i.removeLocked(id)
 }
 
-func (i *identityIndex) removeLocked(id string) {
-	if old, ok := i.byID[id]; ok {
-		delete(i.byID, id)
+func (i *identityIndex) removeLocked(dir string) {
+	recordID := i.unsettled[dir]
+	delete(i.unsettled, dir)
+	i.dropLocked(dir)
+	// The record may have been moved to the directory it names.
+	if _, known := i.byID[recordID]; recordID != "" && !known {
+		i.unsettled[recordID] = ""
+	}
+}
+
+func (i *identityIndex) dropLocked(dir string) {
+	if old, ok := i.byID[dir]; ok {
+		delete(i.byID, dir)
 		i.names[old.name]--
 		if i.names[old.name] == 0 {
 			delete(i.names, old.name)
@@ -91,12 +204,14 @@ func (i *identityIndex) removeLocked(id string) {
 }
 
 func (i *identityIndex) hasName(name string) bool {
+	i.recheck()
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.names[name] > 0
 }
 
 func (i *identityIndex) NetworkNameExists(name, excludeID string) bool {
+	i.recheck()
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	if i.names[name] == 0 {
@@ -111,6 +226,7 @@ func (i *identityIndex) NetworkNameExists(name, excludeID string) bool {
 }
 
 func (i *identityIndex) NetworkIdentities() []network.Allocation {
+	i.recheck()
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	result := make([]network.Allocation, 0, len(i.byID))
@@ -126,11 +242,7 @@ func (i *identityIndex) NetworkIdentities() []network.Allocation {
 // must not be assigned the checkpoint's address while the index still lists
 // this instance at its previous address.
 func (m *manager) reserveSnapshotIdentity(ctx context.Context, target *StoredMetadata) (func(), error) {
-	n, ok := m.networkManager.(network.IdentityManager)
-	if !ok {
-		return nil, fmt.Errorf("%w: network manager cannot reserve snapshot addresses", ErrNotSupported)
-	}
-	release, err := n.ReserveSnapshotIdentity(ctx, network.Allocation{
+	release, err := m.networkManager.ReserveSnapshotIdentity(ctx, network.Allocation{
 		InstanceID: target.Id, InstanceName: target.Name, IP: target.IP, MAC: target.MAC,
 	})
 	if errors.Is(err, network.ErrIdentityInUse) {

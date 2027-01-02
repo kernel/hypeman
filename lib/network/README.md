@@ -130,17 +130,20 @@ Forks and standby imports check guest names again under the same lock when
 publishing their metadata. This includes stopped guests without an address.
 
 The instance manager indexes names and assigned IP/MAC pairs from guest metadata
-at startup, then updates the index on metadata writes, imports and deletes. If
-it cannot load the full inventory, admission falls back to disk scans. Network
-reservations not yet in metadata are checked under the allocation mutex. The
-public allocation list still derives live state and traffic classes from disk.
+at startup, then updates the index on metadata writes, imports and deletes. A
+record that is damaged, or whose ID is not its directory name, is read again on
+every check until it is repaired or deleted, and holds whatever name and address
+can be read from it. Other metadata edits made outside the API need a restart.
+Network reservations not yet in metadata are checked under the allocation mutex.
+The public allocation list still derives live state and traffic classes from disk.
 
 An in-place Linux restore reserves the snapshot's exact IP and MAC before replacing
-files. A pair that conflicts with another guest or a pending allocation returns
-`409 invalid_state`. Both the current and incoming addresses stay occupied until
-publication. If the index still has the old address during that handoff, the
-allocator rechecks just the restoring guest on disk. An unreadable identity
-after a failed restore keeps the reservation until cleanup or restart.
+files. If another guest or a pending allocation holds either one, a restore with
+saved memory returns `409 invalid_state`; a cold boot gets a new address. Both
+the current and incoming addresses stay occupied until publication. If the index
+still has the old address during that handoff, the allocator rechecks just the
+restoring guest on disk. An unreadable identity after a failed restore keeps the
+reservation until cleanup or restart.
 
 ### DNS Configuration
 

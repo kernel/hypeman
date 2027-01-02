@@ -20,6 +20,11 @@ type Manager interface {
 	// Instance allocation operations (called by instance manager)
 	CreateAllocation(ctx context.Context, req AllocateRequest) (*NetworkConfig, error)
 	ReserveIdentity(ctx context.Context, req AllocateRequest) (*NetworkConfig, func(), error)
+	// ReserveSnapshotIdentity holds the exact IP and MAC an in-place restore will
+	// publish. It returns ErrIdentityInUse if another guest has either of them.
+	ReserveSnapshotIdentity(ctx context.Context, target Allocation) (release func(), err error)
+	// SetIdentitySource makes admission use an index instead of scanning metadata.
+	SetIdentitySource(IdentitySource)
 	RecreateAllocation(ctx context.Context, instanceID string, downloadBps, uploadBps int64) error
 	// UpdateRateLimits replaces the bandwidth limits on an instance's existing TAP.
 	UpdateRateLimits(ctx context.Context, instanceID string, downloadBps, uploadBps int64) error
@@ -66,12 +71,6 @@ type Manager interface {
 type IdentitySource interface {
 	NetworkNameExists(name, excludeID string) bool
 	NetworkIdentities() []Allocation
-}
-
-// IdentityManager supports indexed admission and in-place network restores.
-type IdentityManager interface {
-	SetIdentitySource(IdentitySource)
-	ReserveSnapshotIdentity(ctx context.Context, target Allocation) (release func(), err error)
 }
 
 // manager implements the Manager interface

@@ -3,6 +3,7 @@ package instances
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -68,9 +69,16 @@ func newForkAdmissionManager(p *paths.Paths) *manager {
 // Exercise the name precheck and the address reservation used by a networked
 // fork, without timing snapshot I/O, TAP creation or a hypervisor.
 func BenchmarkSnapshotForkAdmission(b *testing.B) {
-	for _, count := range []int{25, 250} {
-		b.Run(fmt.Sprintf("guests-%d", count), func(b *testing.B) {
-			m := newForkAdmissionManager(paths.New(b.TempDir()))
+	for _, tc := range []struct{ count, damaged int }{{25, 0}, {250, 0}, {250, 3}} {
+		count := tc.count
+		b.Run(fmt.Sprintf("guests-%d-damaged-%d", count, tc.damaged), func(b *testing.B) {
+			p := paths.New(b.TempDir())
+			for i := range tc.damaged {
+				id := fmt.Sprintf("damaged-%d", i)
+				require.NoError(b, os.MkdirAll(p.InstanceDir(id), 0755))
+				require.NoError(b, os.WriteFile(p.InstanceMetadata(id), []byte("{"), 0644))
+			}
+			m := newForkAdmissionManager(p)
 			for i := range count {
 				id := fmt.Sprintf("instance-%d", i)
 				require.NoError(b, m.ensureDirectories(id))
