@@ -2,6 +2,7 @@ package instances
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"syscall"
@@ -48,6 +49,9 @@ func (m *manager) deleteInstanceWithOptions(
 
 	// 1. Load instance
 	meta, err := m.loadMetadata(id)
+	if errors.Is(err, errCorruptMetadata) {
+		return m.deleteUnreadableInstance(ctx, id, err)
+	}
 	if err != nil {
 		log.ErrorContext(ctx, "failed to load instance metadata", "instance_id", id, "error", err)
 		return err
@@ -179,33 +183,13 @@ func (m *manager) deleteInstanceWithOptions(
 		}
 	}
 
-	// 7. Detach and auto-unbind devices from VFIO
-	if len(inst.Devices) > 0 && m.deviceManager != nil {
-		for _, deviceID := range inst.Devices {
-			log.DebugContext(ctx, "detaching device", "id", id, "device", deviceID)
-			// Mark device as detached
-			if err := m.deviceManager.MarkDetached(ctx, deviceID); err != nil {
-				log.WarnContext(ctx, "failed to mark device as detached", "id", id, "device", deviceID, "error", err)
-			}
-			// Auto-unbind from VFIO so native driver can reclaim it
-			log.InfoContext(ctx, "auto-unbinding device from VFIO", "id", id, "device", deviceID)
-			if err := m.deviceManager.UnbindFromVFIO(ctx, deviceID); err != nil {
-				// Log but continue - device might already be unbound or in use by another instance
-				log.WarnContext(ctx, "failed to unbind device from VFIO", "id", id, "device", deviceID, "error", err)
-			}
-		}
+	// 7. Detach devices and volumes
+	m.detachDevices(ctx, id, inst.Devices)
+	volumeIDs := make([]string, 0, len(inst.Volumes))
+	for _, vol := range inst.Volumes {
+		volumeIDs = append(volumeIDs, vol.VolumeID)
 	}
-
-	// 7b. Detach volumes
-	if len(inst.Volumes) > 0 {
-		log.DebugContext(ctx, "detaching volumes", "instance_id", id, "count", len(inst.Volumes))
-		for _, volAttach := range inst.Volumes {
-			if err := m.volumeManager.DetachVolume(ctx, volAttach.VolumeID, id); err != nil {
-				// Log error but continue with cleanup
-				log.WarnContext(ctx, "failed to detach volume, continuing with cleanup", "instance_id", id, "volume_id", volAttach.VolumeID, "error", err)
-			}
-		}
-	}
+	m.detachVolumes(ctx, id, volumeIDs)
 
 	// 8. Hold a private subnet guest's address before its data goes, so it is not reused while
 	// ingress may still route to it.
@@ -231,6 +215,97 @@ func (m *manager) deleteInstanceWithOptions(
 
 	log.InfoContext(ctx, "instance deleted successfully", "instance_id", id)
 	return nil
+}
+
+// deleteUnreadableInstance deletes a guest whose metadata is corrupt, as after a
+// host crash. What it held is looked up by instance ID. A vGPU it claimed is left
+// to the vGPU reconciler, which cannot run until every record is readable.
+func (m *manager) deleteUnreadableInstance(ctx context.Context, id string, loadErr error) error {
+	log := logger.FromContext(ctx)
+	log.WarnContext(ctx, "deleting instance with unreadable metadata", "instance_id", id, "error", loadErr)
+
+	for hvType := range m.vmStarters {
+		socketPath := m.paths.InstanceSocket(id, hypervisor.SocketNameForType(hvType))
+		pid, err := resolveLiveHypervisorPID(HypervisorProcessIdentity{}, socketPath)
+		if err != nil {
+			return fmt.Errorf("instance metadata is unreadable and its hypervisor may be running: %w", err)
+		}
+		if pid != 0 {
+			return fmt.Errorf("%w: instance metadata is unreadable and hypervisor process %d is still running", ErrInvalidState, pid)
+		}
+	}
+
+	// Look these up before removing anything, so a failed lookup can be retried.
+	var deviceIDs, volumeIDs []string
+	if m.deviceManager != nil {
+		all, err := m.deviceManager.ListDevices(ctx)
+		if err != nil {
+			return fmt.Errorf("list devices: %w", err)
+		}
+		for _, device := range all {
+			if device.AttachedTo != nil && *device.AttachedTo == id {
+				deviceIDs = append(deviceIDs, device.Id)
+			}
+		}
+	}
+	if m.volumeManager != nil {
+		all, err := m.volumeManager.ListVolumes(ctx)
+		if err != nil {
+			return fmt.Errorf("list volumes: %w", err)
+		}
+		for _, volume := range all {
+			for _, attachment := range volume.Attachments {
+				if attachment.InstanceID == id {
+					volumeIDs = append(volumeIDs, volume.Id)
+				}
+			}
+		}
+	}
+
+	if _, err := m.cancelAndWaitCompressionJob(ctx, m.snapshotJobKeyForInstance(id)); err != nil {
+		return fmt.Errorf("wait for instance compression to stop: %w", err)
+	}
+	m.unregisterEgressProxyInstance(ctx, id)
+	if err := m.networkManager.ReleaseByInstanceID(ctx, id); err != nil {
+		log.WarnContext(ctx, "failed to release network, continuing with cleanup", "instance_id", id, "error", err)
+	}
+	m.detachDevices(ctx, id, deviceIDs)
+	m.detachVolumes(ctx, id, volumeIDs)
+	if err := m.deleteInstanceData(id); err != nil {
+		return fmt.Errorf("delete instance data: %w", err)
+	}
+	m.removeStandbyImportRecord(id)
+	return nil
+}
+
+// detachDevices marks a deleted guest's devices as detached and unbinds them from
+// VFIO so the native driver can reclaim them.
+func (m *manager) detachDevices(ctx context.Context, id string, deviceIDs []string) {
+	if m.deviceManager == nil {
+		return
+	}
+	log := logger.FromContext(ctx)
+	for _, deviceID := range deviceIDs {
+		log.DebugContext(ctx, "detaching device", "id", id, "device", deviceID)
+		if err := m.deviceManager.MarkDetached(ctx, deviceID); err != nil {
+			log.WarnContext(ctx, "failed to mark device as detached", "id", id, "device", deviceID, "error", err)
+		}
+		log.InfoContext(ctx, "auto-unbinding device from VFIO", "id", id, "device", deviceID)
+		if err := m.deviceManager.UnbindFromVFIO(ctx, deviceID); err != nil {
+			// Log but continue - device might already be unbound or in use by another instance
+			log.WarnContext(ctx, "failed to unbind device from VFIO", "id", id, "device", deviceID, "error", err)
+		}
+	}
+}
+
+func (m *manager) detachVolumes(ctx context.Context, id string, volumeIDs []string) {
+	log := logger.FromContext(ctx)
+	for _, volumeID := range volumeIDs {
+		if err := m.volumeManager.DetachVolume(ctx, volumeID, id); err != nil {
+			// Log error but continue with cleanup
+			log.WarnContext(ctx, "failed to detach volume, continuing with cleanup", "instance_id", id, "volume_id", volumeID, "error", err)
+		}
+	}
 }
 
 // resolveDeleteStopTimeout returns the stop timeout (seconds) capped to the

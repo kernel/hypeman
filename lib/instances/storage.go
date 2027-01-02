@@ -63,6 +63,10 @@ func (m *manager) ensureDirectories(id string) error {
 	return nil
 }
 
+// errCorruptMetadata means metadata.json was read but does not parse, so
+// retrying cannot help.
+var errCorruptMetadata = errors.New("unmarshal metadata")
+
 // loadMetadata loads instance metadata from disk
 func (m *manager) loadMetadata(id string) (*metadata, error) {
 	return m.loadMetadataTimed(id, nil)
@@ -94,7 +98,7 @@ func (m *manager) loadMetadataTimed(id string, timings *metadataScanTimings) (*m
 	err = json.Unmarshal(data, &meta)
 	timings.lap(metadataScanStepDecode, id, start)
 	if err != nil {
-		return nil, fmt.Errorf("unmarshal metadata: %w", err)
+		return nil, fmt.Errorf("%w: %w", errCorruptMetadata, err)
 	}
 
 	return &meta, nil

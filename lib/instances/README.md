@@ -100,6 +100,8 @@ Any State → Stopped
 2. Delete all instance data
 ```
 
+A guest whose `metadata.json` no longer parses, as after a host crash, is listed as `Unknown` and can be deleted by its ID. Its TAP, devices and volumes are looked up by that ID. The delete is refused while any process still owns one of its hypervisor sockets.
+
 ## Snapshot Optimization (standby.go, restore.go)
 
 **Reduce snapshot size:**
