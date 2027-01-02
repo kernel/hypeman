@@ -246,21 +246,8 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 		return nil, false, err
 	}
 
-	existsByMetadata, err := m.instanceNameExists(ctx, req.Name, "fork_precheck")
-	if err != nil {
-		return nil, false, fmt.Errorf("check instance name availability: %w", err)
-	}
-	if existsByMetadata {
-		return nil, false, fmt.Errorf("%w: instance name '%s' already exists", ErrAlreadyExists, req.Name)
-	}
-	if stored.usesLinuxNetwork() {
-		exists, err := m.networkManager.NameExists(ctx, req.Name, "")
-		if err != nil {
-			return nil, false, fmt.Errorf("check instance name availability: %w", err)
-		}
-		if exists {
-			return nil, false, fmt.Errorf("%w: instance name '%s' already exists in network", ErrAlreadyExists, req.Name)
-		}
+	if err := m.checkForkName(ctx, req.Name, "fork_precheck", stored.usesLinuxNetwork()); err != nil {
+		return nil, false, err
 	}
 
 	forkID := cuid2.Generate()
@@ -383,11 +370,30 @@ func (m *manager) forkInstanceFromStoppedOrStandby(ctx context.Context, id strin
 	return &forked, restoreNeedsSourceLock, nil
 }
 
-func (m *manager) saveForkMetadata(ctx context.Context, meta *metadata) error {
+func (m *manager) checkForkName(ctx context.Context, name, caller string, networkEnabled bool) error {
+	existsByMetadata, err := m.instanceNameExists(ctx, name, caller)
+	if err != nil {
+		return fmt.Errorf("check instance name availability: %w", err)
+	}
+	if existsByMetadata {
+		return fmt.Errorf("%w: instance name '%s' already exists", ErrAlreadyExists, name)
+	}
+	if networkEnabled {
+		exists, err := m.networkManager.NameExists(ctx, name, "")
+		if err != nil {
+			return fmt.Errorf("check instance name availability: %w", err)
+		}
+		if exists {
+			return fmt.Errorf("%w: instance name '%s' already exists in network", ErrAlreadyExists, name)
+		}
+	}
+	return nil
+}
+
+func (m *manager) saveForkMetadata(ctx context.Context, meta *metadata) (retErr error) {
 	ctx, span := m.tracerOrDefault().Start(ctx, "instances.fork_metadata.save",
 		trace.WithAttributes(attribute.String("operation", "save_fork_metadata")),
 	)
-	var retErr error
 	defer func() { finishInstancesSpan(span, retErr) }()
 
 	lockCtx, lockWaitSpan := m.tracerOrDefault().Start(ctx, "instances.fork_metadata.lock_wait",
@@ -405,34 +411,14 @@ func (m *manager) saveForkMetadata(ctx context.Context, meta *metadata) error {
 	// Earlier name checks are advisory so callers can fail before doing fork
 	// work when possible. This is the serialized admission point for fork
 	// metadata, so concurrent forks re-check names immediately before save.
-	name := meta.Name
-	existsByMetadata, err := m.instanceNameExists(holdCtx, name, "fork_admission")
-	if err != nil {
-		retErr = fmt.Errorf("check instance name availability: %w", err)
-		return retErr
-	}
-	if existsByMetadata {
-		retErr = fmt.Errorf("%w: instance name '%s' already exists", ErrAlreadyExists, name)
-		return retErr
-	}
-	if meta.usesLinuxNetwork() {
-		exists, err := m.networkManager.NameExists(holdCtx, name, "")
-		if err != nil {
-			retErr = fmt.Errorf("check instance name availability: %w", err)
-			return retErr
-		}
-		if exists {
-			retErr = fmt.Errorf("%w: instance name '%s' already exists in network", ErrAlreadyExists, name)
-			return retErr
-		}
+	if err := m.checkForkName(holdCtx, meta.Name, "fork_admission", meta.usesLinuxNetwork()); err != nil {
+		return err
 	}
 	if err := m.assignMacOSCloneMAC(&meta.StoredMetadata); err != nil {
-		retErr = err
-		return retErr
+		return err
 	}
 	if err := m.saveMetadata(meta); err != nil {
-		retErr = fmt.Errorf("save fork metadata: %w", err)
-		return retErr
+		return fmt.Errorf("save fork metadata: %w", err)
 	}
 	return nil
 }

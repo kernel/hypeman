@@ -66,6 +66,7 @@ func (m *manager) ensureAdmissionAllocations() error {
 }
 
 func (m *manager) syncAdmissionAllocation(meta *metadata) {
+	m.identities.store(&meta.StoredMetadata)
 	allocation := m.allocationFromStoredMetadata(&meta.StoredMetadata, admissionMetadataActive(&meta.StoredMetadata))
 
 	m.admissionAllocationsMu.Lock()

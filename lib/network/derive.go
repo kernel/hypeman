@@ -16,6 +16,7 @@ import (
 // instanceMetadata is the minimal metadata we need to derive allocations
 // Field names match StoredMetadata in lib/instances/types.go
 type instanceMetadata struct {
+	Id             string
 	Name           string
 	NetworkEnabled bool
 	HypervisorType string
@@ -101,7 +102,8 @@ func (m *manager) GetAllocation(ctx context.Context, instanceID string) (*Alloca
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if pending, ok := m.pendingAllocations[instanceID]; ok {
+	// A snapshot reservation is not a live allocation until its files are published.
+	if pending, ok := m.pendingAllocations[instanceID]; ok && !pending.restoring {
 		alloc := pending.allocation
 		if alloc.ClassID == "" {
 			alloc.ClassID = m.loadClassID(instanceID)
@@ -149,6 +151,15 @@ func (m *manager) NameExists(ctx context.Context, name string, excludeInstanceID
 		checkSpanEnd(checkErr)
 	}()
 
+	if m.identities != nil {
+		for id, pending := range m.pendingAllocations {
+			if id != excludeInstanceID && pending.allocation.InstanceName == name {
+				return true, nil
+			}
+		}
+		return m.identities.NetworkNameExists(name, excludeInstanceID), nil
+	}
+
 	listCtx, listSpanEnd := startNetworkStep(checkCtx, "network.list_allocations",
 		attribute.String("operation", "list_allocations"),
 		attribute.String("caller", "name_exists"),
@@ -164,27 +175,46 @@ func (m *manager) NameExists(ctx context.Context, name string, excludeInstanceID
 }
 
 func (m *manager) listAllocationsWithPendingLocked(ctx context.Context) ([]Allocation, error) {
-	allocations, err := m.ListAllocations(ctx)
-	if err != nil {
-		return nil, err
+	var allocations []Allocation
+	if m.identities != nil {
+		allocations = m.identities.NetworkIdentities()
+	} else {
+		var err error
+		allocations, err = m.ListAllocations(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
+	visible := allocations[:0]
+	for _, committed := range allocations {
+		pending, ok := m.pendingAllocations[committed.InstanceID]
+		switch {
+		case pending.restoring:
+			// The restore holds the target until it explicitly releases it.
+			if sameIdentity(committed, pending.allocation) || m.restorePublished(pending.allocation) {
+				continue
+			}
+		case ok && sameIdentity(committed, pending.allocation):
+			// An old pair for this ID does not complete a cold start's reservation.
+			delete(m.pendingAllocations, committed.InstanceID)
+		}
+		visible = append(visible, committed)
+	}
+	for _, pending := range m.pendingAllocations {
+		visible = append(visible, pending.allocation)
+	}
+	return visible, nil
+}
 
-	seen := make(map[string]struct{}, len(allocations))
-	for _, alloc := range allocations {
-		seen[alloc.InstanceID] = struct{}{}
-		delete(m.pendingAllocations, alloc.InstanceID)
-	}
-	for id, pending := range m.pendingAllocations {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		alloc := pending.allocation
-		if alloc.ClassID == "" {
-			alloc.ClassID = m.loadClassID(id)
-		}
-		allocations = append(allocations, alloc)
-	}
-	return allocations, nil
+func sameIdentity(a, b Allocation) bool {
+	return a.IP == b.IP && a.MAC == b.MAC
+}
+
+// While the directory has changed but the index hasn't, keep the reserved
+// address and drop the stale one. Only the guest being restored needs a read.
+func (m *manager) restorePublished(target Allocation) bool {
+	meta, err := m.loadInstanceMetadata(target.InstanceID)
+	return err == nil && meta.Id == target.InstanceID && meta.NetworkEnabled && meta.IP == target.IP && meta.MAC == target.MAC
 }
 
 func (m *manager) rememberPendingAllocationLocked(alloc Allocation) {

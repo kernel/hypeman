@@ -20,6 +20,11 @@ type Manager interface {
 	// Instance allocation operations (called by instance manager)
 	CreateAllocation(ctx context.Context, req AllocateRequest) (*NetworkConfig, error)
 	ReserveIdentity(ctx context.Context, req AllocateRequest) (*NetworkConfig, func(), error)
+	// ReserveSnapshotIdentity holds the exact IP and MAC an in-place restore will
+	// publish. It returns ErrIdentityInUse if another guest has either of them.
+	ReserveSnapshotIdentity(ctx context.Context, target Allocation) (release func(), err error)
+	// SetIdentitySource makes admission use an index instead of scanning metadata.
+	SetIdentitySource(IdentitySource)
 	RecreateAllocation(ctx context.Context, instanceID string, downloadBps, uploadBps int64) error
 	// UpdateRateLimits replaces the bandwidth limits on an instance's existing TAP.
 	UpdateRateLimits(ctx context.Context, instanceID string, downloadBps, uploadBps int64) error
@@ -61,6 +66,13 @@ type Manager interface {
 	GetDownloadBurstMultiplier() int
 }
 
+// IdentitySource supplies persisted identities for admission. NetworkIdentities
+// returns a fresh slice with only instance IDs, names, IPs and MACs.
+type IdentitySource interface {
+	NetworkNameExists(name, excludeID string) bool
+	NetworkIdentities() []Allocation
+}
+
 // manager implements the Manager interface
 type manager struct {
 	paths              *paths.Paths
@@ -69,6 +81,7 @@ type manager struct {
 	networkMu          sync.RWMutex
 	defaultNetwork     *Network
 	pendingAllocations map[string]pendingAllocation
+	identities         IdentitySource
 	tcMu               sync.Mutex // Serializes shared bridge tc mutations.
 	neighMu            sync.Mutex // Serializes pinning and unpinning guest neighbor entries.
 	metrics            *Metrics
@@ -80,6 +93,7 @@ type manager struct {
 
 type pendingAllocation struct {
 	allocation Allocation
+	restoring  bool
 }
 
 // NewManager creates a new network manager.
@@ -100,6 +114,12 @@ func NewManager(p *paths.Paths, cfg *config.Config, meter metric.Meter) Manager 
 	}
 
 	return m
+}
+
+func (m *manager) SetIdentitySource(source IdentitySource) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.identities = source
 }
 
 // Initialize initializes the network manager and creates default network.

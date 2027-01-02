@@ -140,9 +140,11 @@ func (m *manager) cloneGuestDirectoryForFork(ctx context.Context, srcDir, dstDir
 		}
 	}
 
-	copyOptions := forkvm.CopyOptions{}
+	// Do not expose a second copy of the source identity before the fork
+	// has passed name admission and published its own metadata.
+	copyOptions := forkvm.CopyOptions{SkipRelativePaths: map[string]struct{}{"metadata.json": {}}}
 	if shareMemFile {
-		copyOptions.SkipRelativePaths = map[string]struct{}{firecrackerSnapshotMemoryRelPath: {}}
+		copyOptions.SkipRelativePaths[firecrackerSnapshotMemoryRelPath] = struct{}{}
 	}
 	if err := forkvm.CopyGuestDirectoryWithOptions(srcDir, dstDir, copyOptions); err != nil {
 		return err
