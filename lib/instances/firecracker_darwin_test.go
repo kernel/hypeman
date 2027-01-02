@@ -121,6 +121,16 @@ func TestFirecrackerDarwin(t *testing.T) {
 	_, err = mgr.StopInstance(ctx, restored.Id, StopInstanceRequest{})
 	require.NoError(t, err)
 	assert.False(t, ProcessExists(pid), "stop left Firecracker running")
+
+	// A lost record must not let delete remove the files of a live VM.
+	metaPath := mgr.paths.InstanceMetadata(child.Id)
+	saved, err := os.ReadFile(metaPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(metaPath, nil, 0600))
+	assert.ErrorIs(t, mgr.DeleteInstance(ctx, child.Id), ErrInvalidState)
+	require.NoError(t, os.WriteFile(metaPath, saved, 0600))
+	check(child)
+
 	pid = forgetPID(child)
 	require.NoError(t, deleteTestInstanceNow(ctx, mgr, child.Id))
 	childDeleted = true

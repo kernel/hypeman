@@ -331,6 +331,11 @@ func (m *manager) ResolveInstanceIdentity(ctx context.Context, lookup string) (*
 	if errors.Is(err, ErrNotFound) {
 		meta, err = m.findInstanceMetadataByNameOrIDPrefix(ctx, lookup, 1)
 	}
+	if errors.Is(err, errCorruptMetadata) {
+		// List shows this guest under its directory's ID, so let delete find it.
+		inst := m.unknownInstance(lookup, err)
+		return &inst, nil
+	}
 	if err != nil {
 		return nil, err
 	}
