@@ -105,6 +105,10 @@ download-firecracker-macos: | $(BIN_DIR)
 # Caddy version and modules
 CADDY_VERSION := v2.10.2
 CADDY_DNS_MODULES := --with github.com/caddy-dns/cloudflare
+# Caddy 2.10.2 panics at startup on hypeman's config when built with Go 1.27 or
+# newer. xcaddy ignores this repo's go.mod, so without this it uses whichever Go
+# is installed. Caddy 2.11 has the fix.
+CADDY_GO_TOOLCHAIN ?= go1.26.10
 
 # Build Caddy with DNS modules using xcaddy
 # xcaddy builds Caddy from source with the specified modules
@@ -113,11 +117,11 @@ build-caddy-binaries: $(XCADDY)
 	@mkdir -p lib/ingress/binaries/caddy/$(CADDY_VERSION)/x86_64
 	@mkdir -p lib/ingress/binaries/caddy/$(CADDY_VERSION)/aarch64
 	@echo "Building Caddy $(CADDY_VERSION) for x86_64..."
-	GOOS=linux GOARCH=amd64 $(XCADDY) build $(CADDY_VERSION) \
+	GOTOOLCHAIN=$(CADDY_GO_TOOLCHAIN) GOOS=linux GOARCH=amd64 $(XCADDY) build $(CADDY_VERSION) \
 		$(CADDY_DNS_MODULES) \
 		--output lib/ingress/binaries/caddy/$(CADDY_VERSION)/x86_64/caddy
 	@echo "Building Caddy $(CADDY_VERSION) for aarch64..."
-	GOOS=linux GOARCH=arm64 $(XCADDY) build $(CADDY_VERSION) \
+	GOTOOLCHAIN=$(CADDY_GO_TOOLCHAIN) GOOS=linux GOARCH=arm64 $(XCADDY) build $(CADDY_VERSION) \
 		$(CADDY_DNS_MODULES) \
 		--output lib/ingress/binaries/caddy/$(CADDY_VERSION)/aarch64/caddy
 	@chmod +x lib/ingress/binaries/caddy/$(CADDY_VERSION)/*/caddy
@@ -126,7 +130,7 @@ build-caddy-binaries: $(XCADDY)
 # Build Caddy with the same DNS modules for macOS hosts, which find it next to
 # hypeman (bin/caddy) or on PATH instead of embedding it.
 build-caddy-darwin: $(XCADDY) | $(BIN_DIR)
-	GOOS=darwin GOARCH=arm64 $(XCADDY) build $(CADDY_VERSION) \
+	GOTOOLCHAIN=$(CADDY_GO_TOOLCHAIN) GOOS=darwin GOARCH=arm64 $(XCADDY) build $(CADDY_VERSION) \
 		$(CADDY_DNS_MODULES) \
 		--output $(BIN_DIR)/caddy
 
@@ -144,7 +148,7 @@ build-caddy: $(XCADDY)
 		echo "Unsupported architecture: $$ARCH"; exit 1; \
 	fi; \
 	mkdir -p lib/ingress/binaries/caddy/$(CADDY_VERSION)/$$CADDY_ARCH; \
-	GOOS=linux GOARCH=$$GOARCH $(XCADDY) build $(CADDY_VERSION) \
+	GOTOOLCHAIN=$(CADDY_GO_TOOLCHAIN) GOOS=linux GOARCH=$$GOARCH $(XCADDY) build $(CADDY_VERSION) \
 		$(CADDY_DNS_MODULES) \
 		--output lib/ingress/binaries/caddy/$(CADDY_VERSION)/$$CADDY_ARCH/caddy; \
 	chmod +x lib/ingress/binaries/caddy/$(CADDY_VERSION)/$$CADDY_ARCH/caddy
