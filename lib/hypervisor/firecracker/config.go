@@ -309,6 +309,13 @@ func loadRestoreMetadata(instanceDir string) (*restoreMetadata, error) {
 	return &meta, nil
 }
 
+// ValidateRestoreMetadata reports whether RestoreVM can parse the metadata in
+// instanceDir. Like RestoreVM, it accepts a missing file.
+func ValidateRestoreMetadata(instanceDir string) error {
+	_, err := loadRestoreMetadata(instanceDir)
+	return err
+}
+
 func bytesToMiB(bytes int64) int64 {
 	if bytes <= 0 {
 		return 128

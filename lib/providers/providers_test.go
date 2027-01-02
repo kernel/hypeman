@@ -1,9 +1,11 @@
 package providers
 
 import (
+	"os"
 	"testing"
 
 	"github.com/kernel/hypeman/cmd/api/config"
+	"github.com/kernel/hypeman/lib/paths"
 	snapshotstore "github.com/kernel/hypeman/lib/snapshot"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -68,4 +70,20 @@ func TestSnapshotDefaultsFromConfigKeepsZstdLevel(t *testing.T) {
 
 func intPtr(v int) *int {
 	return &v
+}
+
+func TestInstanceManagerCleansInterruptedSnapshotRestore(t *testing.T) {
+	p := paths.New(t.TempDir())
+	stage := paths.New(p.SnapshotRestoreStagingDir())
+	for _, dir := range []*paths.Paths{p, stage} {
+		require.NoError(t, os.MkdirAll(dir.InstanceDir("instance"), 0755))
+		require.NoError(t, os.WriteFile(dir.InstanceOverlay("instance"), []byte("disk"), 0600))
+	}
+	cfg := &config.Config{}
+	cfg.Limits.MaxOverlaySize = "1GB"
+	cfg.Network.MacOSSubnetCIDR = "192.0.2.0/24"
+	_, err := ProvideInstanceManager(p, cfg, nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+	require.NoDirExists(t, p.SnapshotRestoreStagingDir())
+	require.FileExists(t, p.InstanceOverlay("instance"))
 }

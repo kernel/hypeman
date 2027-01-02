@@ -278,6 +278,9 @@ func TestRestoreSnapshotCancelsSourceInstanceCompressionJob(t *testing.T) {
 	snapshotID := "snapshot-restore-race"
 
 	createStandbySnapshotSourceFixture(t, mgr, sourceID, "snapshot-restore-src", hvType)
+	writeGuestFiles(t, mgr.paths.InstanceSnapshotLatest(sourceID), map[string]string{
+		"config.json": "{}", "state.json": "{}", "memory-ranges": "memory",
+	})
 
 	snapshotGuestDir := mgr.paths.SnapshotGuestDir(snapshotID)
 	require.NoError(t, os.MkdirAll(mgr.paths.SnapshotDir(snapshotID), 0755))
@@ -365,6 +368,9 @@ func TestRestoreSnapshotRunningMissingImageReturnsNotFoundFast(t *testing.T) {
 	snapshotID := "snapshot-restore-missing-image"
 
 	createStandbySnapshotSourceFixture(t, mgr, sourceID, "snapshot-restore-missing-image-src", hvType)
+	writeGuestFiles(t, mgr.paths.InstanceSnapshotLatest(sourceID), map[string]string{
+		"config.json": "{}", "state.json": "{}", "memory-ranges": "memory",
+	})
 
 	snapshotGuestDir := mgr.paths.SnapshotGuestDir(snapshotID)
 	require.NoError(t, os.MkdirAll(mgr.paths.SnapshotDir(snapshotID), 0755))

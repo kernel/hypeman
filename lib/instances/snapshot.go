@@ -287,6 +287,9 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 	if err != nil {
 		return nil, err
 	}
+	if sourceMeta.Id != id {
+		return nil, fmt.Errorf("%w: source metadata does not belong to instance %s", ErrInvalidState, id)
+	}
 	if err := validateMacOSSnapshotRestore(sourceMeta, rec); err != nil {
 		return nil, err
 	}
@@ -385,31 +388,23 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 			return nil, fmt.Errorf("release guest address: %w", err)
 		}
 	}
+	restoredMeta := &metadata{StoredMetadata: restored}
 	if restored.MacOS != nil {
-		if err := m.replaceMacOSInstanceWithSnapshotPayload(snapshotID, &metadata{StoredMetadata: restored}); err != nil {
+		if err := m.replaceMacOSInstanceWithSnapshotPayload(snapshotID, restoredMeta); err != nil {
 			return nil, err
 		}
-	} else if err := m.replaceInstanceWithSnapshotPayload(snapshotID, id); err != nil {
-		return nil, err
-	}
-
-	// The macOS staged metadata is already the committed record. Writing it again
-	// after the swap could fail a restore that already happened.
-	if restored.MacOS == nil {
-		if err := m.saveMetadata(&metadata{StoredMetadata: restored}); err != nil {
-			return nil, fmt.Errorf("save restored metadata: %w", err)
+		m.syncAdmissionAllocation(restoredMeta)
+	} else {
+		keepMemory := rec.Snapshot.Kind == SnapshotKindStandby && targetState != StateStopped
+		if err := m.replaceInstanceWithSnapshotPayload(ctx, snapshotID, restoredMeta, keepMemory); err != nil {
+			return nil, err
 		}
 	}
 
 	switch rec.Snapshot.Kind {
 	case SnapshotKindStandby:
 		switch targetState {
-		case StateStandby:
-			return m.getInstance(ctx, id)
-		case StateStopped:
-			if err := os.RemoveAll(m.paths.InstanceSnapshotLatest(id)); err != nil {
-				return nil, fmt.Errorf("remove instance snapshot: %w", err)
-			}
+		case StateStandby, StateStopped:
 			return m.getInstance(ctx, id)
 		case StateRunning:
 			inst, err := m.restoreInstance(ctx, id)
@@ -424,7 +419,6 @@ func (m *manager) restoreSnapshot(ctx context.Context, id string, snapshotID str
 	case SnapshotKindStopped:
 		switch targetState {
 		case StateStopped:
-			_ = os.RemoveAll(m.paths.InstanceSnapshotLatest(id))
 			return m.getInstance(ctx, id)
 		case StateRunning:
 			inst, err := m.startInstance(ctx, id, StartInstanceRequest{})
@@ -592,20 +586,6 @@ func (m *manager) copySnapshotPayload(sourceInstanceID, snapshotGuestDir string)
 			return fmt.Errorf("snapshot requires sparse-capable filesystem (SEEK_DATA/SEEK_HOLE unsupported): %w", err)
 		}
 		return fmt.Errorf("copy guest directory into snapshot: %w", err)
-	}
-	return nil
-}
-
-func (m *manager) replaceInstanceWithSnapshotPayload(snapshotID, instanceID string) error {
-	instanceDir := m.paths.InstanceDir(instanceID)
-	if err := os.RemoveAll(instanceDir); err != nil {
-		return fmt.Errorf("clear instance directory: %w", err)
-	}
-	if err := forkvm.CopyGuestDirectory(m.paths.SnapshotGuestDir(snapshotID), instanceDir); err != nil {
-		if errors.Is(err, forkvm.ErrSparseCopyUnsupported) {
-			return fmt.Errorf("restore requires sparse-capable filesystem (SEEK_DATA/SEEK_HOLE unsupported): %w", err)
-		}
-		return fmt.Errorf("restore snapshot payload: %w", err)
 	}
 	return nil
 }

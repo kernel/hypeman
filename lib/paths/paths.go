@@ -374,6 +374,12 @@ func (p *Paths) GuestsDir() string {
 	return filepath.Join(p.dataDir, "guests")
 }
 
+// SnapshotRestoreStagingDir keeps restore copies on the guest filesystem but
+// out of the per-instance metadata scan.
+func (p *Paths) SnapshotRestoreStagingDir() string {
+	return filepath.Join(p.GuestsDir(), ".snapshot-restores")
+}
+
 // SnapshotStoreDir returns the root directory for centrally managed snapshots.
 func (p *Paths) SnapshotStoreDir() string {
 	return filepath.Join(p.dataDir, "snapshots")
