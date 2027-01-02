@@ -641,6 +641,18 @@ func (m *manager) persistExitInfo(ctx context.Context, inst *Instance) {
 			meta.HypervisorProcessIdentity.Clear()
 			inst.HypervisorProcessIdentity.Clear()
 		}
+		// The guest may have become ready and exited before anything read its markers.
+		if meta.Phases.Current == phasetracking.PhaseInitializing {
+			programStartedAt, guestAgentReadyAt := m.parseBootMarkers(ctx, inst.Id, true, meta.GuestAgentEnabled(), meta.StartedAt)
+			if meta.ProgramStartedAt == nil {
+				meta.ProgramStartedAt = programStartedAt
+			}
+			if meta.GuestAgentReadyAt == nil {
+				meta.GuestAgentReadyAt = guestAgentReadyAt
+			}
+			advancePhaseIfRunning(&meta.StoredMetadata)
+			inst.ProgramStartedAt, inst.GuestAgentReadyAt = meta.ProgramStartedAt, meta.GuestAgentReadyAt
+		}
 		now := m.nowUTC()
 		meta.Phases.Record(phasetracking.PhaseStopped, now)
 		meta.StoppedAt = &now

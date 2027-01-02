@@ -2,6 +2,7 @@ package instances
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -68,7 +69,7 @@ func TestRestoreSnapshotKeepsInstancePhaseHistory(t *testing.T) {
 }
 
 func TestRestoreSnapshotExcludesTimeAfterObservedExit(t *testing.T) {
-	for _, read := range []string{"get", "list", "stop"} {
+	for _, read := range []string{"get", "list", "stop", "schedule"} {
 		t.Run(read, func(t *testing.T) {
 			m, _ := setupTestManager(t)
 			ctx := t.Context()
@@ -100,6 +101,16 @@ func TestRestoreSnapshotExcludesTimeAfterObservedExit(t *testing.T) {
 			case "stop":
 				stopped, err = m.StopInstance(ctx, id, StopInstanceRequest{})
 				require.NoError(t, err)
+			case "schedule":
+				_, err = m.SetSnapshotSchedule(ctx, id, SetSnapshotScheduleRequest{
+					Interval:  time.Hour,
+					Retention: SnapshotScheduleRetention{MaxCount: 1},
+				})
+				require.NoError(t, err)
+				markSnapshotScheduleDue(t, m, id)
+				require.NoError(t, m.RunSnapshotSchedules(ctx))
+				stopped, err = m.currentInstanceWithoutHydration(ctx, id)
+				require.NoError(t, err)
 			}
 			require.Equal(t, StateStopped, stopped.State)
 			require.Equal(t, phasetracking.PhaseStopped, stopped.Phases.Current)
@@ -110,6 +121,39 @@ func TestRestoreSnapshotExcludesTimeAfterObservedExit(t *testing.T) {
 			require.Equal(t, int64(10000), restored.Phases.Cumulative[phasetracking.PhaseRunning])
 			require.Equal(t, int64(300000), restored.Phases.Cumulative[phasetracking.PhaseStopped])
 		})
+	}
+}
+
+func TestExitBeforeFirstReadCountsRunningTime(t *testing.T) {
+	const id = "short-run"
+	m, _ := newMetadataScanTestManager(t, id)
+	meta, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	start := time.Now().UTC().Add(-time.Minute)
+	ready := start.Add(2 * time.Second)
+	meta.StartedAt = &start
+	meta.Phases.Record(phasetracking.PhaseInitializing, start)
+	require.NoError(t, m.saveMetadata(meta))
+	logPath := m.paths.InstanceAppLog(id)
+	require.NoError(t, os.MkdirAll(filepath.Dir(logPath), 0755))
+	require.NoError(t, os.WriteFile(logPath, []byte(
+		"HYPEMAN-PROGRAM-START ts="+start.Add(time.Second).Format(time.RFC3339Nano)+" mode=exec\n"+
+			"HYPEMAN-AGENT-READY ts="+ready.Format(time.RFC3339Nano)+"\n"+
+			"HYPEMAN-EXIT code=0\n"), 0644))
+	now := ready.Add(10 * time.Second)
+	m.now = func() time.Time { return now }
+
+	inst, err := m.GetInstance(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, StateStopped, inst.State)
+	latest, err := m.loadMetadata(id)
+	require.NoError(t, err)
+	for _, stored := range []*StoredMetadata{&inst.StoredMetadata, &latest.StoredMetadata} {
+		require.Equal(t, phasetracking.PhaseStopped, stored.Phases.Current)
+		require.Equal(t, now, stored.Phases.Since)
+		require.Equal(t, int64(2000), stored.Phases.Cumulative[phasetracking.PhaseInitializing])
+		require.Equal(t, int64(10000), stored.Phases.Cumulative[phasetracking.PhaseRunning])
+		require.Equal(t, &ready, stored.GuestAgentReadyAt)
 	}
 }
 
