@@ -504,6 +504,8 @@ func (s *Starter) StartVM(ctx context.Context, p *paths.Paths, version string, s
 		}
 	}
 
+	config.GuestMemory = usableBalloonFeatures(config)
+
 	// Some distro QEMU builds may not support newer balloon sub-options.
 	// Retry with progressively more conservative balloon args before failing.
 	attempts := []hypervisor.VMConfig{config}
@@ -577,6 +579,20 @@ func (s *Starter) StartVM(ctx context.Context, p *paths.Paths, version string, s
 
 	cu.Release()
 	return pid, hv, nil
+}
+
+// usableBalloonFeatures drops balloon features that QEMU rejects or ignores for a
+// guest. A rejected feature fails the launch, and the retry drops the others too.
+func usableBalloonFeatures(config hypervisor.VMConfig) hypervisor.GuestMemoryConfig {
+	features := config.GuestMemory
+	// Hinting skips free pages while a running guest migrates, and QEMU rejects it
+	// without an iothread. Hypeman pauses a guest before migrating it to a snapshot.
+	features.FreePageHinting = false
+	// VFIO pins guest memory, so QEMU cannot give reported pages back to the host.
+	if len(config.PCIDevices) > 0 || config.VGPUDevicePath != "" {
+		features.FreePageReporting = false
+	}
+	return features
 }
 
 func appendVMMLog(err error, logsDir string) error {
